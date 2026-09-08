@@ -27,6 +27,10 @@ thread_local! {
     static RNG_STATE: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) };
     /// runtime 的计时起点（首次调用时初始化）
     static T0: RefCell<Option<Instant>> = const { RefCell::new(None) };
+    /// require 已加载的模块（按全局环境区分）：同一环境里重复 require
+    /// 直接跳过、不重复求值模块文件；新环境（Weak 失效）重新加载。
+    static LOADED_MODULES: RefCell<Vec<(std::rc::Weak<Env>, String)>> =
+        const { RefCell::new(Vec::new()) };
 }
 
 pub fn global_env() -> Rc<Env> {
@@ -249,22 +253,23 @@ pub const PRIMITIVES: &[&str] = &[
     "require",
 ];
 
+/// caar..cddddr：c 与 r 之间 2-4 个 a/d 的全部 28 个组合（静态表，
+/// 避免每次 standard_env() 都 Box::leak 一批字符串）。
+const CXR_NAMES: &[&str] = &[
+    "caar", "cdar", "cadr", "cddr", //
+    "caaar", "cdaar", "cadar", "cddar", "caadr", "cdadr", "caddr", "cdddr", //
+    "caaaar", "cdaaar", "cadaar", "cddaar", "caadar", "cdadar", "caddar", "cdddar", //
+    "caaadr", "cdaadr", "cadadr", "cddadr", "caaddr", "cdaddr", "cadddr", "cddddr",
+];
+
 pub fn standard_env() -> Rc<Env> {
     let env = Env::new(None);
     for name in PRIMITIVES {
         env.define(intern(name), Value::Primitive(name));
     }
     // caar..cddddr (all 28 combinations of 2-4 a/d letters)
-    for len in 2..=4usize {
-        for bits in 0..(1u32 << len) {
-            let mut middle = String::new();
-            for i in 0..len {
-                middle.push(if bits & (1 << i) != 0 { 'd' } else { 'a' });
-            }
-            // leak to get &'static str; done once at startup
-            let name: &'static str = Box::leak(format!("c{}r", middle).into_boxed_str());
-            env.define(intern(name), Value::Primitive(name));
-        }
+    for name in CXR_NAMES {
+        env.define(intern(name), Value::Primitive(name));
     }
     GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     env
@@ -346,6 +351,28 @@ fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
     }
 }
 
+/// 参数个数需在 [lo, hi] 区间内；hi 传 usize::MAX 表示"至少 lo 个"。
+/// 措辞与 arity() 一致。
+fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> Result<(), String> {
+    if args.len() < lo || args.len() > hi {
+        let want = if hi == usize::MAX {
+            format!("at least {}", lo)
+        } else if lo == hi {
+            lo.to_string()
+        } else {
+            format!("{} to {}", lo, hi)
+        };
+        Err(format!(
+            "{}: expected {} args, got {}",
+            name,
+            want,
+            args.len()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn want_pair(name: &str, v: &Value) -> Result<Rc<RefCell<Pair>>, String> {
     match v {
         Value::Pair(p) => Ok(p.clone()),
@@ -368,11 +395,16 @@ fn want_char(name: &str, v: &Value) -> Result<char, String> {
 }
 
 fn want_usize(name: &str, v: &Value) -> Result<usize, String> {
+    want_usize_as(name, "bad index", v)
+}
+
+/// 转 usize；what 是失败措辞（"bad index"/"bad length"/"bad code point" 等），
+/// 让调用点报出与语义相符的错误。
+fn want_usize_as(name: &str, what: &str, v: &Value) -> Result<usize, String> {
     match v {
-        Value::Int(i) => i
-            .to_string()
-            .parse::<usize>()
-            .map_err(|_| format!("{}: bad index: {}", name, i)),
+        Value::Int(i) => {
+            num_traits::ToPrimitive::to_usize(i).ok_or_else(|| format!("{}: {}: {}", name, what, i))
+        }
         _ => Err(format!("{}: not an integer: {}", name, write_to_string(v))),
     }
 }
@@ -416,6 +448,19 @@ fn boolv(b: bool) -> Value {
 
 fn make_string(s: String) -> Value {
     Value::Str(Rc::new(RefCell::new(s)))
+}
+
+/// char/string 比较谓词共用：suffix 是 "=?"/"<?"/">?"/"<=?"/">=?"。
+fn cmp_ord(suffix: &str, ord: std::cmp::Ordering) -> bool {
+    use std::cmp::Ordering::*;
+    match suffix {
+        "=?" => ord == Equal,
+        "<?" => ord == Less,
+        ">?" => ord == Greater,
+        "<=?" => ord != Greater,
+        ">=?" => ord != Less,
+        _ => unreachable!(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -500,15 +545,14 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Real(f))
         }
         "atan" => {
+            arity_range(name, &args, 1, 2)?;
             if args.len() == 2 {
                 let y = number::to_f64(&args[0])?;
                 let x = number::to_f64(&args[1])?;
                 ret(Value::Real(y.atan2(x)))
-            } else if args.len() == 1 {
+            } else {
                 let x = number::to_f64(&args[0])?;
                 ret(Value::Real(x.atan()))
-            } else {
-                Err("atan: needs 1 or 2 args".into())
             }
         }
         "exact->inexact" => {
@@ -520,9 +564,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(number::inexact_to_exact(&args[0])?)
         }
         "number->string" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("number->string: needs 1 or 2 args".into());
-            }
+            arity_range(name, &args, 1, 2)?;
             let radix = if args.len() == 2 {
                 want_radix(name, &args[1])?
             } else {
@@ -531,9 +573,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(make_string(number::number_to_string(&args[0], radix)?))
         }
         "string->number" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("string->number: needs 1 or 2 args".into());
-            }
+            arity_range(name, &args, 1, 2)?;
             let s = want_str(name, &args[0])?;
             let radix = if args.len() == 2 {
                 want_radix(name, &args[1])?
@@ -561,14 +601,17 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 "exact?" => number::is_exact(v),
                 "inexact?" => matches!(v, Value::Real(_)),
                 "zero?" => {
+                    number::want_num(name, v)?;
                     number::compare("=", &[v.clone(), Value::Int(num_bigint::BigInt::from(0))])?
                         .is_truthy()
                 }
                 "positive?" => {
+                    number::want_num(name, v)?;
                     number::compare(">", &[v.clone(), Value::Int(num_bigint::BigInt::from(0))])?
                         .is_truthy()
                 }
                 "negative?" => {
+                    number::want_num(name, v)?;
                     number::compare("<", &[v.clone(), Value::Int(num_bigint::BigInt::from(0))])?
                         .is_truthy()
                 }
@@ -678,7 +721,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     }
                     ret(out)
                 }
-                None => Err("reverse: improper list".into()),
+                None => Err("reverse: improper or circular list".into()),
             }
         }
         "list-tail" => {
@@ -800,29 +843,21 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 return ret(Value::Bool(true));
             }
             let ci = name.starts_with("char-ci");
-            let norm = |c: char| -> String {
-                if ci {
-                    c.to_lowercase().collect()
-                } else {
-                    c.to_string()
-                }
-            };
+            let suffix = name
+                .trim_start_matches("char-ci")
+                .trim_start_matches("char");
             let mut result = true;
             for w in args.windows(2) {
-                let a = norm(want_char(name, &w[0])?);
-                let b = norm(want_char(name, &w[1])?);
-                let suffix = name
-                    .trim_start_matches("char-ci")
-                    .trim_start_matches("char");
-                let ok = match suffix {
-                    "=?" => a == b,
-                    "<?" => a < b,
-                    ">?" => a > b,
-                    "<=?" => a <= b,
-                    ">=?" => a >= b,
-                    _ => unreachable!(),
+                let a = want_char(name, &w[0])?;
+                let b = want_char(name, &w[1])?;
+                let ord = if ci {
+                    let la: String = a.to_lowercase().collect();
+                    let lb: String = b.to_lowercase().collect();
+                    la.cmp(&lb)
+                } else {
+                    a.cmp(&b)
                 };
-                result = result && ok;
+                result = result && cmp_ord(suffix, ord);
             }
             ret(boolv(result))
         }
@@ -846,7 +881,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         "integer->char" => {
             arity(name, &args, 1)?;
-            let n = want_usize(name, &args[0])?;
+            let n = want_usize_as(name, "bad code point", &args[0])?;
             match u32::try_from(n).ok().and_then(char::from_u32) {
                 Some(c) => ret(Value::Char(c)),
                 None => Err("integer->char: bad code point".into()),
@@ -869,10 +904,8 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(boolv(matches!(args[0], Value::Str(_))))
         }
         "make-string" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("make-string: bad args".into());
-            }
-            let k = want_usize(name, &args[0])?;
+            arity_range(name, &args, 1, 2)?;
+            let k = want_usize_as(name, "bad length", &args[0])?;
             let fill = if args.len() == 2 {
                 want_char(name, &args[1])?
             } else {
@@ -922,27 +955,19 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 return ret(Value::Bool(true));
             }
             let ci = name.starts_with("string-ci");
-            let norm = |v: &Value| -> Result<String, String> {
-                let s = want_str(name, v)?;
-                let b = s.borrow();
-                Ok(if ci { b.to_lowercase() } else { b.clone() })
-            };
+            let suffix = name
+                .trim_start_matches("string-ci")
+                .trim_start_matches("string");
             let mut result = true;
             for w in args.windows(2) {
-                let a = norm(&w[0])?;
-                let b = norm(&w[1])?;
-                let suffix = name
-                    .trim_start_matches("string-ci")
-                    .trim_start_matches("string");
-                let ok = match suffix {
-                    "=?" => a == b,
-                    "<?" => a < b,
-                    ">?" => a > b,
-                    "<=?" => a <= b,
-                    ">=?" => a >= b,
-                    _ => unreachable!(),
+                let sa = want_str(name, &w[0])?;
+                let sb = want_str(name, &w[1])?;
+                let ord = if ci {
+                    sa.borrow().to_lowercase().cmp(&sb.borrow().to_lowercase())
+                } else {
+                    sa.borrow().as_str().cmp(sb.borrow().as_str())
                 };
-                result = result && ok;
+                result = result && cmp_ord(suffix, ord);
             }
             ret(boolv(result))
         }
@@ -1001,10 +1026,8 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(boolv(matches!(args[0], Value::Vector(_))))
         }
         "make-vector" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("make-vector: bad args".into());
-            }
-            let k = want_usize(name, &args[0])?;
+            arity_range(name, &args, 1, 2)?;
+            let k = want_usize_as(name, "length", &args[0])?;
             let fill = if args.len() == 2 {
                 args[1].clone()
             } else {
@@ -1070,9 +1093,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             )))
         }
         "apply" => {
-            if args.len() < 2 {
-                return Err("apply: needs at least 2 args".into());
-            }
+            arity_range(name, &args, 2, usize::MAX)?;
             let proc = args[0].clone();
             let mut call_args: Vec<Value> = args[1..args.len() - 1].to_vec();
             match list_to_vec(args.last().unwrap()) {
@@ -1087,9 +1108,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             Ok(State::Apply(proc, call_args))
         }
         "map" | "for-each" => {
-            if args.len() < 2 {
-                return Err(format!("{}: needs at least 2 args", name));
-            }
+            arity_range(name, &args, 2, usize::MAX)?;
             let f = args[0].clone();
             let lists: Vec<Value> = args[1..].to_vec();
             crate::eval::kick_map(m, f, lists, name == "map")
@@ -1192,8 +1211,14 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 1)?;
             ret(boolv(matches!(&args[0], Value::Port(p) if p.output)))
         }
-        "current-input-port" => ret(Value::Port(port::current_input())),
-        "current-output-port" => ret(Value::Port(port::current_output())),
+        "current-input-port" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(port::current_input()))
+        }
+        "current-output-port" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(port::current_output()))
+        }
         "open-input-file" => {
             arity(name, &args, 1)?;
             let s = want_str(name, &args[0])?;
@@ -1206,15 +1231,18 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let path = s.borrow().clone();
             ret(Value::Port(Port::open_output_file(&path)?))
         }
-        "close-input-port" | "close-output-port" => {
+        "close-input-port" => {
             arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Port(p) => p.close(),
-                _ => return Err(format!("{}: not a port", name)),
-            }
+            want_port_in(name, &args[0])?.close();
+            ret(Value::Unspecified)
+        }
+        "close-output-port" => {
+            arity(name, &args, 1)?;
+            want_port_out(name, &args[0])?.close();
             ret(Value::Unspecified)
         }
         "read" => {
+            arity_range(name, &args, 0, 1)?;
             let p = if args.is_empty() {
                 port::current_input()
             } else {
@@ -1231,6 +1259,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             }
         }
         "read-char" => {
+            arity_range(name, &args, 0, 1)?;
             let p = if args.is_empty() {
                 port::current_input()
             } else {
@@ -1245,6 +1274,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             }
         }
         "peek-char" => {
+            arity_range(name, &args, 0, 1)?;
             let p = if args.is_empty() {
                 port::current_input()
             } else {
@@ -1263,6 +1293,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(boolv(matches!(args[0], Value::Eof)))
         }
         "char-ready?" => {
+            arity_range(name, &args, 0, 1)?;
             let _p = if args.is_empty() {
                 port::current_input()
             } else {
@@ -1271,9 +1302,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Bool(true))
         }
         "write" | "display" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err(format!("{}: needs 1 or 2 args", name));
-            }
+            arity_range(name, &args, 1, 2)?;
             let p = if args.len() >= 2 {
                 want_port_out(name, &args[1])?
             } else {
@@ -1288,6 +1317,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Unspecified)
         }
         "newline" => {
+            arity_range(name, &args, 0, 1)?;
             let p = if args.is_empty() {
                 port::current_output()
             } else {
@@ -1297,9 +1327,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Unspecified)
         }
         "write-char" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err("write-char: needs 1 or 2 args".into());
-            }
+            arity_range(name, &args, 1, 2)?;
             let c = want_char(name, &args[0])?;
             let p = if args.len() >= 2 {
                 want_port_out(name, &args[1])?
@@ -1376,7 +1404,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let t = s.borrow().clone();
             ret(Value::Port(Port::open_input_string(&t)))
         }
-        "open-output-string" => ret(Value::Port(Port::open_output_string())),
+        "open-output-string" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(Port::open_output_string()))
+        }
         "get-output-string" => {
             arity(name, &args, 1)?;
             match &args[0] {
@@ -1391,6 +1422,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             Ok(State::Apply(args[0].clone(), vec![Value::Port(p)]))
         }
         "flush-output" => {
+            arity_range(name, &args, 0, 1)?;
             let p = if args.is_empty() {
                 port::current_output()
             } else {
@@ -1452,9 +1484,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 1)?;
             match &args[0] {
                 Value::Int(n) => {
-                    let s = num_traits::ToPrimitive::to_i128(n)
-                        .map(|x| x as u64)
-                        .unwrap_or(0x9E37_79B9_7F4A_7C15);
+                    let x = num_traits::ToPrimitive::to_i128(n)
+                        .ok_or_else(|| format!("random-seed: seed out of range: {}", n))?;
+                    let s = x as u64;
                     RNG_STATE.with(|r| r.set(if s == 0 { 1 } else { s }));
                     ret(Value::Unspecified)
                 }
@@ -1488,9 +1520,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Unspecified)
         }
         "pretty-print" => {
-            if args.is_empty() || args.len() > 2 {
-                return Err(format!("{}: needs 1 or 2 args", name));
-            }
+            arity_range(name, &args, 1, 2)?;
             let p = if args.len() >= 2 {
                 want_port_out(name, &args[1])?
             } else {
@@ -1515,15 +1545,31 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             if module.contains('/') || module.contains('\\') || module.contains("..") {
                 return Err(format!("require: invalid module name: {}", module));
             }
+            let env = global_env();
+            // 记忆化：本环境已加载过的模块直接跳过，不重复求值文件
+            if LOADED_MODULES.with(|l| {
+                l.borrow()
+                    .iter()
+                    .any(|(e, m)| *m == module && e.upgrade().is_some_and(|e| Rc::ptr_eq(&e, &env)))
+            }) {
+                return ret(Value::Unspecified);
+            }
             let src = load_module(&module)?;
             let mut forms = reader::read_all_strict(&src).map_err(|e| match e {
                 reader::ReadError::Eof => format!("require: {}: unexpected eof", module),
                 reader::ReadError::Msg(m) => format!("require: {}: {}", module, m),
             })?;
+            // 读入并解析成功即标记已加载（求值是 trampoline 异步完成的，
+            // dispatch 里拿不到求值结果；同时让自引用 require 立即终止）。
+            // 顺带清理已失效环境的条目。
+            LOADED_MODULES.with(|l| {
+                let mut l = l.borrow_mut();
+                l.retain(|(e, _)| e.strong_count() > 0);
+                l.push((Rc::downgrade(&env), module.clone()));
+            });
             if forms.is_empty() {
                 return ret(Value::Unspecified);
             }
-            let env = global_env();
             let first = forms.remove(0);
             m.push(ContKind::Load {
                 rest: forms,
@@ -1538,7 +1584,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     crate::eval::trace_clear();
                     return ret(Value::Unspecified);
                 }
-                return Err("trace: needs at least one argument".into());
+                return Err("trace: expected at least 1 args, got 0".into());
             }
             for a in &args {
                 let (proc, label) = match a {
