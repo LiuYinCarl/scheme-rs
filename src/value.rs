@@ -12,6 +12,16 @@
 //!   标识符替换成新鲜符号（名字里带空格，reader 永远读不出来，不会与
 //!   用户符号冲突），并在此登记 (原符号, 定义处环境)，供 env.rs 解析时
 //!   回退使用。
+//!
+//! # 已知的代价取舍（如实记录，暂不改实现）
+//!
+//! - interner 双份存储：每个符号名在 `map` 的 key 和 `names` 里各存一
+//!   份；`sym_str` 每次调用都克隆出一个新 `String`。符号总量小、
+//!   `sym_str` 集中在错误与打印路径，换来的是实现简单；若成为热点可改
+//!   为返回 `Rc<str>` 或加缓存。
+//! - `RENAMES` 表与 gensym 计数器只增不删：宏展开产生的 fresh 符号及
+//!   其 (原符号, 定义环境) 登记终身驻留，长会话 REPL 会缓慢涨内存。
+//!   正确回收需要追踪展开产物的存活，复杂度不抵当前收益。
 
 use num_bigint::BigInt;
 use num_rational::BigRational;
@@ -86,11 +96,12 @@ pub fn get_rename(s: Sym) -> Option<(Sym, Rc<Env>)> {
 
 /// Human-readable name for error messages: follows the rename chain back to
 /// the original identifier (renames come from hygienic macro expansion).
-/// 纯显示用途：链异常长时（上限同 env.rs 的 MAX_RENAME_CHAIN）就截断显示
-/// 当前名字，不报错——语义判定请走 aux_name，那里触顶会显式报错。
+/// 纯显示用途：链异常长时（上限即 env.rs 的 MAX_RENAME_CHAIN，同一常
+/// 量）就截断显示当前名字，不报错——语义判定请走 aux_name，那里触顶会
+/// 显式报错。
 pub fn display_name(s: Sym) -> String {
     let mut cur = s;
-    for _ in 0..1000 {
+    for _ in 0..crate::env::MAX_RENAME_CHAIN {
         match get_rename(cur) {
             Some((orig, _)) => cur = orig,
             None => break,
@@ -212,12 +223,6 @@ impl Value {
     pub fn is_nil(&self) -> bool {
         matches!(self, Value::Nil)
     }
-    pub fn pair_ptr(&self) -> Option<usize> {
-        match self {
-            Value::Pair(p) => Some(Rc::as_ptr(p) as usize),
-            _ => None,
-        }
-    }
 }
 
 pub fn cons(a: Value, d: Value) -> Value {
@@ -272,7 +277,9 @@ fn num_eqv(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Int(x), Int(y)) => x == y,
         (Int(x), Rational(y)) | (Rational(y), Int(x)) => {
-            &BigRational::from_integer(x.clone()) == y.as_ref()
+            // Rational 恒为约分形式：整数比较只需看分母是否为 1 再比分子，
+            // 避免每次克隆 BigInt 构造 BigRational。
+            y.is_integer() && y.numer() == x
         }
         (Rational(x), Rational(y)) => x == y,
         (Real(x), Real(y)) => x == y,
@@ -307,11 +314,21 @@ pub fn scm_eqv(a: &Value, b: &Value) -> bool {
     use Value::*;
     match (a, b) {
         (Int(_), _) | (Rational(_), _) | (Real(_), _) => num_eqv(a, b),
-        (Str(_), Str(_)) => false, // eqv? on distinct strings is #f unless eq?
+        // R5RS §6.1：同一 string 对象（same location）eqv? 为 #t；不同
+        // 对象即使内容相同也是 #f——即 identity，与 eq? 一致。
+        (Str(x), Str(y)) => Rc::ptr_eq(x, y),
         _ => scm_eq(a, b),
     }
 }
 
+/// 结构相等（R5RS equal?），环形结构按"同构假设"判定回边。
+///
+/// 两处已知的代价（如实记录，暂未改实现）：
+/// - 仅 cdr 方向做了迭代；car 方向仍是递归且深度无界，深嵌套的 car 树
+///   可能撑爆 Rust 栈（实践中罕见）。
+/// - visited 是"当前递归路径"语义，离开路径即移除；因此对全共享 DAG
+///   （无环但大量共享子结构）同一子树会被反复比较，最坏是指数复杂度。
+///   全局记忆化可解，但与环的路径语义有冲突，需要更谨慎的设计。
 pub fn scm_equal(a: &Value, b: &Value) -> bool {
     let mut visited: HashMap<usize, usize> = HashMap::new();
     equal_go(a, b, &mut visited)

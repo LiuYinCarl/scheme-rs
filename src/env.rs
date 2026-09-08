@@ -23,10 +23,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::syntax_rules::Transformer;
-use crate::value::{get_rename, intern, Sym, Value};
+use crate::value::{get_rename, Sym, Value};
 
 pub struct Env {
+    /// 变量命名空间：符号 → location。字段 pub 仅因个别调用方（如 repl）
+    /// 需要直接读取；任何**变更**都应走 define/define_loc，以维持"同帧
+    /// vars/macros 互斥"的不变量（直接 insert 不会清同名宏绑定）。
     pub vars: RefCell<HashMap<Sym, Rc<RefCell<Value>>>>,
+    /// 宏命名空间。变更应走 define_macro（会清掉同帧同名变量绑定）。
     pub macros: RefCell<HashMap<Sym, Rc<Transformer>>>,
     pub parent: Option<Rc<Env>>,
 }
@@ -56,6 +60,11 @@ impl Env {
         }
     }
 
+    /// Define in *this* frame with a freshly allocated location, returning it.
+    ///
+    /// 前提：**仅用于全新帧**（调用方保证同帧尚无同名绑定）。与 define
+    /// 不同，它不做互斥维护（不清同帧同名宏绑定），且同名 location 已存在
+    /// 时是整体替换而非原地更新——已捕获旧 location 的闭包将看不到新值。
     pub fn define_loc(&self, s: Sym, v: Value) -> Rc<RefCell<Value>> {
         let loc = Rc::new(RefCell::new(v));
         self.vars.borrow_mut().insert(s, loc.clone());
@@ -75,7 +84,8 @@ pub enum Meaning {
     Unbound,
 }
 
-const KEYWORDS: &[&str] = &[
+/// 内建特殊形式关键字表。pub 供 REPL 补全等复用；判定入口是 is_keyword。
+pub const KEYWORDS: &[&str] = &[
     "quote",
     "lambda",
     "if",
@@ -103,70 +113,91 @@ pub fn is_keyword(s: Sym) -> bool {
 
 /// Look up a variable location, following renames for hygienic identifiers.
 pub fn lookup_var(env: &Rc<Env>, s: Sym) -> Option<Rc<RefCell<Value>>> {
-    let mut e = env.clone();
-    loop {
-        if let Some(l) = e.vars.borrow().get(&s) {
-            return Some(l.clone());
+    let (mut env, mut s) = (env.clone(), s);
+    // rename 回退改迭代：链长即宏展开嵌套深度，递归会在失控的宏上撑爆
+    // Rust 栈。上限 MAX_RENAME_CHAIN，与 aux_name 一致。
+    for _ in 0..MAX_RENAME_CHAIN {
+        let mut e = env.clone();
+        loop {
+            if let Some(l) = e.vars.borrow().get(&s) {
+                return Some(l.clone());
+            }
+            match &e.parent {
+                Some(p) => e = p.clone(),
+                None => break,
+            }
         }
-        match &e.parent {
-            Some(p) => e = p.clone(),
-            None => break,
+        match get_rename(s) {
+            Some((orig, denv)) => {
+                env = denv;
+                s = orig;
+            }
+            None => return None,
         }
     }
-    if let Some((orig, denv)) = get_rename(s) {
-        return lookup_var(&denv, orig);
-    }
+    // 链长触顶（宏展开失控）：此处无错误通道，退化为未命中，由调用方报
+    // unbound；需要显式链长报错的语义判定走 aux_name（文案见那里）。
     None
 }
 
 pub fn lookup_macro(env: &Rc<Env>, s: Sym) -> Option<Rc<Transformer>> {
-    let mut e = env.clone();
-    loop {
-        if let Some(t) = e.macros.borrow().get(&s) {
-            return Some(t.clone());
+    let (mut env, mut s) = (env.clone(), s);
+    for _ in 0..MAX_RENAME_CHAIN {
+        let mut e = env.clone();
+        loop {
+            if let Some(t) = e.macros.borrow().get(&s) {
+                return Some(t.clone());
+            }
+            match &e.parent {
+                Some(p) => e = p.clone(),
+                None => break,
+            }
         }
-        match &e.parent {
-            Some(p) => e = p.clone(),
-            None => break,
+        match get_rename(s) {
+            Some((orig, denv)) => {
+                env = denv;
+                s = orig;
+            }
+            None => return None,
         }
     }
-    if let Some((orig, denv)) = get_rename(s) {
-        return lookup_macro(&denv, orig);
-    }
+    // 触顶退化同 lookup_var。
     None
 }
 
 /// Resolve an identifier to its meaning: variable, macro, builtin keyword, or
 /// unbound. Variable/macro bindings shadow keywords.
 pub fn resolve(env: &Rc<Env>, s: Sym) -> Meaning {
-    let mut e = env.clone();
-    loop {
-        if let Some(l) = e.vars.borrow().get(&s) {
-            return Meaning::Var(l.clone());
+    let (mut env, mut s) = (env.clone(), s);
+    for _ in 0..MAX_RENAME_CHAIN {
+        let mut e = env.clone();
+        loop {
+            if let Some(l) = e.vars.borrow().get(&s) {
+                return Meaning::Var(l.clone());
+            }
+            if let Some(t) = e.macros.borrow().get(&s) {
+                return Meaning::Macro(t.clone());
+            }
+            match &e.parent {
+                Some(p) => e = p.clone(),
+                None => break,
+            }
         }
-        if let Some(t) = e.macros.borrow().get(&s) {
-            return Meaning::Macro(t.clone());
-        }
-        match &e.parent {
-            Some(p) => e = p.clone(),
+        match get_rename(s) {
+            Some((orig, denv)) => {
+                env = denv;
+                s = orig;
+            }
             None => break,
         }
     }
-    if let Some((orig, denv)) = get_rename(s) {
-        return resolve(&denv, orig);
-    }
+    // rename 链触顶时同样落到这里：按最后到达的名字判定（退化说明见
+    // lookup_var）。
     if is_keyword(s) {
         Meaning::Keyword(s)
     } else {
         Meaning::Unbound
     }
-}
-
-/// Is this identifier "auxiliary syntax" (unbound / keyword) in this env, or
-/// has it been rebound locally (shadowed)?
-pub fn is_locally_bound(env: &Rc<Env>, name: &str) -> bool {
-    let s = intern(name);
-    matches!(resolve(env, s), Meaning::Var(_) | Meaning::Macro(_))
 }
 
 /// free-identifier=? : do two identifiers refer to the same binding?
@@ -185,7 +216,7 @@ pub fn free_id_eq(s1: Sym, env1: &Rc<Env>, s2: Sym, env2: &Rc<Env>) -> bool {
 /// rename 链长度上限。链是严格无环的（每环都是新 gensym），长度即宏
 /// 展开的嵌套深度；触顶说明宏递归过深，必须显式报错——静默返回中间名
 /// 会让 else/=>/unquote 的判定悄悄出错。
-const MAX_RENAME_CHAIN: usize = 1000;
+pub(crate) const MAX_RENAME_CHAIN: usize = 1000;
 
 /// Resolve an identifier to its "auxiliary syntax" name, following renames.
 /// Returns None if the identifier is bound (shadowed) and thus no longer
