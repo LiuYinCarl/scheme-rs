@@ -163,13 +163,13 @@ impl Closure {
     }
 }
 
+/// 重入检测不在此计数：force 时（builtins.rs）改数当前续延链上本
+/// promise 的 Force 帧数——求值报错或 call/cc 逃逸时帧随机器丢弃，
+/// 计数天然不泄漏。R5RS 的 make-promise 参考实现允许有进展的重入
+/// （count 示例），`(delay (force p))` 这种无进展自引用由帧数上限
+/// （MAX_FORCE_DEPTH）变成错误。
 pub struct Promise {
     pub forced: bool,
-    /// 正在 forcing 的重入深度（0 = 未被 force）。R5RS 的 make-promise
-    /// 参考实现允许重入（例如报告的 count/(force p) 示例），但
-    /// `(delay (force p))` 这种无进展自引用必须能终止：用深度上限把
-    /// 真死循环变成错误。
-    pub forcing: u32,
     pub value: Value,
     pub expr: Value,
     pub env: Rc<Env>,

@@ -634,7 +634,6 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
             // （哪怕它本身是另一个 promise——不做链式塌缩），且外层 promise
             // 一定在这里被标记 forced，保证"一个 promise 只求值一次"。
             let mut pb = promise.borrow_mut();
-            pb.forcing = pb.forcing.saturating_sub(1);
             pb.forced = true;
             pb.value = v.clone();
             Ok(State::Return(v))
@@ -1164,7 +1163,6 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
             Ok(State::Return(Value::Promise(Rc::new(RefCell::new(
                 Promise {
                     forced: false,
-                    forcing: 0,
                     value: Value::Unspecified,
                     expr: args[0].clone(),
                     env,

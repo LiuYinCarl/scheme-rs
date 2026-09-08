@@ -1102,15 +1102,25 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                         ret(p.borrow().value.clone())
                     } else {
                         // R5RS 允许 forcing 中重入（参考实现的 count 示例），
-                        // 但深度超限即无进展自引用，报错终止。
-                        {
-                            let mut b = p.borrow_mut();
-                            if b.forcing >= crate::value::MAX_FORCE_DEPTH {
-                                return Err(
-                                    "force: re-entrant promise (forcing in progress)".into()
-                                );
+                        // 但深度超限即无进展自引用，报错终止。重入深度数当前
+                        // 续延链上本 promise 的 Force 帧，而不是存在 Promise 里
+                        // 的持久计数：求值报错或 call/cc 逃逸时帧随机器一起被
+                        // 丢弃，计数不会泄漏成误报。
+                        let mut depth = 0u32;
+                        let mut cur = &m.cont;
+                        while let Some(frame) = cur {
+                            if let ContKind::Force { promise } = &frame.kind {
+                                if Rc::ptr_eq(promise, p) {
+                                    depth += 1;
+                                    if depth >= crate::value::MAX_FORCE_DEPTH {
+                                        return Err(
+                                            "force: re-entrant promise (forcing in progress)"
+                                                .into(),
+                                        );
+                                    }
+                                }
                             }
-                            b.forcing += 1;
+                            cur = &frame.parent;
                         }
                         let (expr, env) = {
                             let b = p.borrow();
