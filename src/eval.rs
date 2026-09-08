@@ -319,6 +319,18 @@ pub fn run(state: State) -> Result<Value, String> {
         state = match step {
             Ok(s) => s,
             Err(e) => {
+                // 求值中途出错时 Scheme 层的 dynamic-wind after thunk 无法安全
+                // 执行（机器已不可继续），但原生端口钩子必须补上：否则
+                // with-output-to-file/with-input-from-file 内出错后 current
+                // port 仍指向出错文件（且文件不被关闭），端口状态泄漏到后续
+                // 求值（REPL 的下一次输出会写进那个文件）。
+                let mut w = m.winds.clone();
+                while let Some(n) = w {
+                    if matches!(n.wind.after, WindHook::PortLeave(_)) {
+                        apply_hook(&n.wind.after);
+                    }
+                    w = n.parent.clone();
+                }
                 print_trace(&m.cont);
                 return Err(e);
             }
@@ -337,8 +349,10 @@ fn proc_label(p: &Value) -> String {
         Value::Continuation(_) => "#<continuation>".into(),
         other => {
             let s = write_to_string(other);
-            if s.len() > 40 {
-                format!("{}…", &s[..40])
+            // 按字符截断而非按字节：&s[..40] 在多字节字符边界上会 panic。
+            if s.chars().count() > 40 {
+                let prefix: String = s.chars().take(40).collect();
+                format!("{}…", prefix)
             } else {
                 s
             }
@@ -602,6 +616,12 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
         ContKind::DynWindBody { wind } => {
             // leave the dynamic extent
             if let Some(n) = &m.winds {
+                // 弹出的必须正是本帧对应的 wind；不匹配说明 wind 链与续延栈
+                // 已脱节（dynamic-wind 动态环境恢复的 invariant 被破坏）。
+                debug_assert!(
+                    Rc::ptr_eq(&n.wind, wind),
+                    "DynWindBody: winds stack out of sync"
+                );
                 m.winds = n.parent.clone();
             }
             m.push(ContKind::DynWindAfter { value: v });
@@ -683,18 +703,19 @@ fn advance_map(
     collected: Vec<Value>,
     is_map: bool,
 ) -> Result<State, String> {
+    let name = if is_map { "map" } else { "for-each" };
     let mut new_lists = Vec::with_capacity(lists.len());
     let mut cars = Vec::with_capacity(lists.len());
+    // R5RS 要求所有列表等长：任一列表先结束时，若还有列表未结束，
+    // 必须报错而不是像过去那样静默截断。
+    let mut saw_end = false;
     for l in lists {
         match l {
-            Value::Nil => {
-                return Ok(State::Return(if is_map {
-                    list_from_vec(collected)
-                } else {
-                    Value::Unspecified
-                }))
-            }
+            Value::Nil => saw_end = true,
             Value::Pair(p) => {
+                if saw_end {
+                    return Err(format!("{}: lists must have the same length", name));
+                }
                 let (a, d) = {
                     let b = p.borrow();
                     (b.0.clone(), b.1.clone())
@@ -702,8 +723,18 @@ fn advance_map(
                 cars.push(a);
                 new_lists.push(d);
             }
-            _ => return Err("map/for-each: improper list".into()),
+            _ => return Err(format!("{}: argument must be a proper list", name)),
         }
+    }
+    if saw_end {
+        if !cars.is_empty() {
+            return Err(format!("{}: lists must have the same length", name));
+        }
+        return Ok(State::Return(if is_map {
+            list_from_vec(collected)
+        } else {
+            Value::Unspecified
+        }));
     }
     if is_map {
         m.push(ContKind::Map {
@@ -990,7 +1021,13 @@ pub fn parse_define(items: &[Value]) -> Result<(Sym, Value), String> {
     }
     match &items[0] {
         Value::Symbol(s) => {
-            let expr = if items.len() >= 2 {
+            // (define x) 无右值是给交互式 REPL 的宽松行为（先声明名字、
+            // 之后再 set!），予以保留；但多于一个表达式过去会被静默丢弃，
+            // 属于明确的用法错误，必须报出来。
+            if items.len() > 2 {
+                return Err("define: too many expressions".into());
+            }
+            let expr = if items.len() == 2 {
                 items[1].clone()
             } else {
                 Value::Unspecified
@@ -1188,16 +1225,26 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
 
 fn parse_params(v: &Value) -> Result<(Vec<Sym>, Option<Sym>), String> {
     let (items, rest) = list_to_vec(v).ok_or_else(|| "lambda: circular params".to_string())?;
-    let mut fixed = Vec::new();
+    let mut fixed: Vec<Sym> = Vec::new();
     for it in items {
         match it {
-            Value::Symbol(s) => fixed.push(s),
+            Value::Symbol(s) => {
+                if fixed.contains(&s) {
+                    return Err(format!("lambda: duplicate parameter: {}", sym_str(s)));
+                }
+                fixed.push(s);
+            }
             _ => return Err("lambda: parameter must be identifier".into()),
         }
     }
     let rest = match rest {
         Value::Nil => None,
-        Value::Symbol(s) => Some(s),
+        Value::Symbol(s) => {
+            if fixed.contains(&s) {
+                return Err(format!("lambda: duplicate parameter: {}", sym_str(s)));
+            }
+            Some(s)
+        }
         _ => return Err("lambda: bad rest parameter".into()),
     };
     Ok((fixed, rest))
@@ -1260,7 +1307,14 @@ fn parse_bindings(v: &Value) -> Result<(Vec<Sym>, Vec<Value>), String> {
             return Err(format!("bad binding: {} ({})", write_to_string(&b), WANT));
         }
         match &pair[0] {
-            Value::Symbol(s) => vars.push(*s),
+            Value::Symbol(s) => {
+                // R5RS：同一批绑定里名字重复是错误（let/letrec/named let
+                // 都经过这里；let* 不走本函数，其嵌套语义允许重名）。
+                if vars.contains(s) {
+                    return Err(format!("duplicate binding name: {}", sym_str(*s)));
+                }
+                vars.push(*s);
+            }
             _ => {
                 return Err(format!(
                     "binding name must be identifier: {}",
@@ -1319,14 +1373,9 @@ fn desugar_letstar(args: &[Value]) -> Result<Value, String> {
         return Ok(vl(vec![lam]));
     }
     let first = bs[0].clone();
-    let rest = &args[0];
-    let rest_bindings = match list_to_vec(rest) {
-        Some((mut items, _)) => {
-            items.remove(0);
-            list_from_vec(items)
-        }
-        None => return Err("let*: bad bindings".into()),
-    };
+    // bs 已是 proper_list 解析出的完整绑定列表，直接取尾部重建即可，
+    // 无需对 args[0] 再做一次 list_to_vec。
+    let rest_bindings = list_from_vec(bs[1..].to_vec());
     let inner = vl(vec![vs("let*"), rest_bindings]).append_body(body);
     Ok(vl(vec![vs("let"), vl(vec![first]), inner]))
 }
@@ -1426,59 +1475,75 @@ fn desugar_do(args: &[Value]) -> Result<Value, String> {
 }
 
 fn desugar_cond(clauses: &[Value], env: &Rc<Env>) -> Result<Value, String> {
-    if clauses.is_empty() {
-        return Ok(Value::Unspecified);
-    }
-    let clause = proper_list(&clauses[0]).ok_or_else(|| "cond: bad clause".to_string())?;
-    if clause.is_empty() {
-        return Err("cond: empty clause".into());
-    }
-    let rest = desugar_cond(&clauses[1..], env)?;
-    let first = &clause[0];
-    // else clause
-    if let Value::Symbol(s) = first {
-        if aux_name(env, *s)?.as_deref() == Some("else") {
-            if clauses.len() != 1 {
+    // 先正向校验全部子句（尤其 else 必须在最后），再反向迭代构建嵌套
+    // if：既避免递归深度随子句数增长，也保证 `(cond (else 1) bad)` 报
+    // "else must be last" 而不是被内层递归抢先报成 "bad clause"。
+    for (i, c) in clauses.iter().enumerate() {
+        let clause = proper_list(c).ok_or_else(|| "cond: bad clause".to_string())?;
+        if clause.is_empty() {
+            return Err("cond: empty clause".into());
+        }
+        if let Value::Symbol(s) = &clause[0] {
+            if aux_name(env, *s)?.as_deref() == Some("else") && i + 1 != clauses.len() {
                 return Err("cond: else must be last".into());
             }
-            if clause.len() == 1 {
-                return Ok(Value::Bool(true));
-            }
-            return Ok(vl(vec![vs("begin")]).append_body(clause[1..].to_vec()));
         }
     }
-    if clause.len() == 1 {
-        let g = gensym("t");
-        return Ok(vl(vec![
-            vs("let"),
-            vl(vec![vl(vec![Value::Symbol(g), first.clone()])]),
-            vl(vec![vs("if"), Value::Symbol(g), Value::Symbol(g), rest]),
-        ]));
-    }
-    if let Value::Symbol(s) = &clause[1] {
-        if aux_name(env, *s)?.as_deref() == Some("=>") {
-            if clause.len() != 3 {
-                return Err("cond: bad => clause".into());
+    let mut rest = Value::Unspecified;
+    for c in clauses.iter().rev() {
+        // 第一遍已校验过，这里必然是正确的子句列表。
+        let clause = proper_list(c).expect("cond clause validated above");
+        let first = &clause[0];
+        // else clause
+        if let Value::Symbol(s) = first {
+            if aux_name(env, *s)?.as_deref() == Some("else") {
+                rest = if clause.len() == 1 {
+                    Value::Bool(true)
+                } else {
+                    vl(vec![vs("begin")]).append_body(clause[1..].to_vec())
+                };
+                continue;
             }
+        }
+        if clause.len() == 1 {
             let g = gensym("t");
-            return Ok(vl(vec![
+            rest = vl(vec![
                 vs("let"),
                 vl(vec![vl(vec![Value::Symbol(g), first.clone()])]),
-                vl(vec![
-                    vs("if"),
-                    Value::Symbol(g),
-                    vl(vec![clause[2].clone(), Value::Symbol(g)]),
-                    rest,
-                ]),
-            ]));
+                vl(vec![vs("if"), Value::Symbol(g), Value::Symbol(g), rest]),
+            ]);
+            continue;
+        }
+        let mut handled = false;
+        if let Value::Symbol(s) = &clause[1] {
+            if aux_name(env, *s)?.as_deref() == Some("=>") {
+                if clause.len() != 3 {
+                    return Err("cond: bad => clause".into());
+                }
+                let g = gensym("t");
+                rest = vl(vec![
+                    vs("let"),
+                    vl(vec![vl(vec![Value::Symbol(g), first.clone()])]),
+                    vl(vec![
+                        vs("if"),
+                        Value::Symbol(g),
+                        vl(vec![clause[2].clone(), Value::Symbol(g)]),
+                        rest,
+                    ]),
+                ]);
+                handled = true;
+            }
+        }
+        if !handled {
+            rest = vl(vec![
+                vs("if"),
+                first.clone(),
+                vl(vec![vs("begin")]).append_body(clause[1..].to_vec()),
+                rest,
+            ]);
         }
     }
-    Ok(vl(vec![
-        vs("if"),
-        first.clone(),
-        vl(vec![vs("begin")]).append_body(clause[1..].to_vec()),
-        rest,
-    ]))
+    Ok(rest)
 }
 
 fn desugar_case(key: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, String> {
@@ -1492,50 +1557,68 @@ fn desugar_case(key: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, 
 }
 
 fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, String> {
-    if clauses.is_empty() {
-        return Ok(Value::Unspecified);
-    }
-    let clause = proper_list(&clauses[0]).ok_or_else(|| "case: bad clause".to_string())?;
-    if clause.is_empty() {
-        return Err("case: empty clause".into());
-    }
-    let rest = case_chain(k, &clauses[1..], env)?;
-    // else clause
-    if let Value::Symbol(s) = &clause[0] {
-        if aux_name(env, *s)?.as_deref() == Some("else") {
-            if clauses.len() != 1 {
+    // 与 desugar_cond 同理：先正向校验（else 必须在最后），再反向迭代
+    // 构建，避免深递归以及错误消息被内层递归抢先。
+    for (i, c) in clauses.iter().enumerate() {
+        let clause = proper_list(c).ok_or_else(|| "case: bad clause".to_string())?;
+        if clause.is_empty() {
+            return Err("case: empty clause".into());
+        }
+        if let Value::Symbol(s) = &clause[0] {
+            if aux_name(env, *s)?.as_deref() == Some("else") && i + 1 != clauses.len() {
                 return Err("case: else must be last".into());
             }
-            if clause.len() >= 2 {
-                if let Value::Symbol(a) = &clause[1] {
-                    if aux_name(env, *a)?.as_deref() == Some("=>") && clause.len() == 3 {
-                        return Ok(vl(vec![clause[2].clone(), k.clone()]));
+        }
+    }
+    let mut rest = Value::Unspecified;
+    for c in clauses.iter().rev() {
+        // 第一遍已校验过，这里必然是正确的子句列表。
+        let clause = proper_list(c).expect("case clause validated above");
+        // else clause
+        if let Value::Symbol(s) = &clause[0] {
+            if aux_name(env, *s)?.as_deref() == Some("else") {
+                if clause.len() == 3 {
+                    if let Value::Symbol(a) = &clause[1] {
+                        if aux_name(env, *a)?.as_deref() == Some("=>") {
+                            rest = vl(vec![clause[2].clone(), k.clone()]);
+                            continue;
+                        }
                     }
                 }
-            }
-            return Ok(vl(vec![vs("begin")]).append_body(clause[1..].to_vec()));
-        }
-    }
-    let datums = clause[0].clone();
-    // => variant
-    if clause.len() == 3 {
-        if let Value::Symbol(a) = &clause[1] {
-            if aux_name(env, *a)?.as_deref() == Some("=>") {
-                return Ok(vl(vec![
-                    vs("if"),
-                    vl(vec![vs("memv"), k.clone(), vl(vec![vs("quote"), datums])]),
-                    vl(vec![clause[2].clone(), k.clone()]),
-                    rest,
-                ]));
+                rest = vl(vec![vs("begin")]).append_body(clause[1..].to_vec());
+                continue;
             }
         }
+        let datums = clause[0].clone();
+        // => variant
+        let mut handled = false;
+        if clause.len() == 3 {
+            if let Value::Symbol(a) = &clause[1] {
+                if aux_name(env, *a)?.as_deref() == Some("=>") {
+                    rest = vl(vec![
+                        vs("if"),
+                        vl(vec![
+                            vs("memv"),
+                            k.clone(),
+                            vl(vec![vs("quote"), datums.clone()]),
+                        ]),
+                        vl(vec![clause[2].clone(), k.clone()]),
+                        rest,
+                    ]);
+                    handled = true;
+                }
+            }
+        }
+        if !handled {
+            rest = vl(vec![
+                vs("if"),
+                vl(vec![vs("memv"), k.clone(), vl(vec![vs("quote"), datums])]),
+                vl(vec![vs("begin")]).append_body(clause[1..].to_vec()),
+                rest,
+            ]);
+        }
     }
-    Ok(vl(vec![
-        vs("if"),
-        vl(vec![vs("memv"), k.clone(), vl(vec![vs("quote"), datums])]),
-        vl(vec![vs("begin")]).append_body(clause[1..].to_vec()),
-        rest,
-    ]))
+    Ok(rest)
 }
 
 // ---------------------------------------------------------------------------
@@ -1687,47 +1770,15 @@ pub fn eval_str(s: &str, env: &Rc<Env>) -> Result<Value, String> {
 }
 
 /// Start a map/for-each: evaluate (f car...) with a frame collecting results.
+///
+/// Thin pub wrapper over advance_map for the call site in builtins.rs.
 pub fn kick_map(
     m: &mut Machine,
     f: Value,
     lists: Vec<Value>,
     is_map: bool,
 ) -> Result<State, String> {
-    let mut new_lists = Vec::with_capacity(lists.len());
-    let mut cars = Vec::with_capacity(lists.len());
-    for l in &lists {
-        match l {
-            Value::Nil => {
-                return Ok(State::Return(if is_map {
-                    Value::Nil
-                } else {
-                    Value::Unspecified
-                }))
-            }
-            Value::Pair(p) => {
-                let (a, d) = {
-                    let b = p.borrow();
-                    (b.0.clone(), b.1.clone())
-                };
-                cars.push(a);
-                new_lists.push(d);
-            }
-            _ => return Err("map/for-each: not a list".into()),
-        }
-    }
-    if is_map {
-        m.push(ContKind::Map {
-            f: f.clone(),
-            lists: new_lists,
-            collected: Vec::new(),
-        });
-    } else {
-        m.push(ContKind::ForEach {
-            f: f.clone(),
-            lists: new_lists,
-        });
-    }
-    Ok(State::Apply(f, cars))
+    advance_map(m, &f, &lists, vec![], is_map)
 }
 
 /// Construct a Pair value (used by builtins).
