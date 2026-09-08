@@ -61,9 +61,10 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    match eval::eval_program(forms, env) {
-        Ok(_) => ExitCode::SUCCESS,
-        Err(e) => {
+    // 与 REPL 同一层 panic 兜底：解释器内部 bug 降级为普通错误，非零退出
+    match repl::catch_internal(|| eval::eval_program(forms, env)) {
+        Ok(Ok(_)) => ExitCode::SUCCESS,
+        Ok(Err(e)) | Err(e) => {
             eprintln!("Error: {}", e);
             ExitCode::FAILURE
         }

@@ -12,7 +12,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -221,6 +221,7 @@ fn untracked_names(env: &Rc<Env>, defs: &[(Sym, String)]) -> Vec<String> {
     while let Some(p) = root.parent.clone() {
         root = p;
     }
+    let tracked: HashSet<Sym> = defs.iter().map(|(d, _)| *d).collect();
     let mut out: Vec<String> = Vec::new();
     for (s, loc) in root.vars.borrow().iter() {
         let name = sym_str(*s);
@@ -230,7 +231,7 @@ fn untracked_names(env: &Rc<Env>, defs: &[(Sym, String)]) -> Vec<String> {
         if matches!(&*loc.borrow(), Value::Primitive(_)) {
             continue; // 内建过程
         }
-        if defs.iter().any(|(d, _)| *d == *s) {
+        if tracked.contains(s) {
             continue;
         }
         out.push(name);
@@ -377,9 +378,10 @@ pub fn completion_words(env: &Rc<Env>) -> Vec<String> {
         root = p;
     }
     let mut words: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
     let mut collect = |s: Sym| {
         let name = sym_str(s);
-        if !name.contains(' ') && !words.contains(&name) {
+        if !name.contains(' ') && seen.insert(name.clone()) {
             words.push(name);
         }
     };
@@ -389,34 +391,13 @@ pub fn completion_words(env: &Rc<Env>) -> Vec<String> {
     for s in root.macros.borrow().keys() {
         collect(*s);
     }
-    // 常用特殊形式（is_keyword 覆盖全部内建关键字）
-    for kw in [
-        "quote",
-        "quasiquote",
-        "unquote",
-        "lambda",
-        "if",
-        "define",
-        "set!",
-        "begin",
-        "cond",
-        "case",
-        "and",
-        "or",
-        "let",
-        "let*",
-        "letrec",
-        "do",
-        "delay",
-        "define-syntax",
-        "let-syntax",
-        "letrec-syntax",
-        "else",
-        "=>",
-    ] {
-        let s = crate::value::intern(kw);
-        // 上面的列表含 else/=> 等非 is_keyword 的语法关键字，无条件收集
-        collect(s);
+    // 内建特殊形式关键字直接复用 env.rs 的 KEYWORDS（与 is_keyword 同一张表），
+    // 另补 KEYWORDS 不覆盖的语法关键字 unquote/else/=>。
+    for kw in crate::env::KEYWORDS
+        .iter()
+        .chain(["unquote", "else", "=>"].iter())
+    {
+        collect(crate::value::intern(kw));
     }
     words.sort();
     words
@@ -540,7 +521,7 @@ fn highlight_line(line: &str, env: &Rc<Env>) -> String {
 }
 
 fn highlight_token(out: &mut String, tok: &str, env: &Rc<Env>) {
-    if number::parse_number(tok).is_some() || tok.starts_with("#t") || tok.starts_with("#f") {
+    if number::parse_number(tok).is_some() || tok == "#t" || tok == "#f" {
         hl_paint(out, "33", tok); // 数字、布尔
         return;
     }
@@ -688,7 +669,8 @@ fn history_file() -> Option<PathBuf> {
 
 /// 兜底：解释器内部的任何 panic 都降级为普通错误，REPL 不退出。
 /// panic hook（见 run）会在 stderr 留下位置信息，便于报告 bug。
-fn catch_internal<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+/// 文件执行模式（main.rs）也复用同一层兜底。
+pub fn catch_internal<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
         let msg = if let Some(s) = p.downcast_ref::<&str>() {
             (*s).to_string()
@@ -705,6 +687,8 @@ fn catch_internal<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 /// 出错时打印（红色）并中止本单元剩余 datum，与 Jupyter 单元行为一致。
 /// defs 累积本会话求值成功的顶层 define/define-syntax，供 (view) 使用；
 /// loads 记录顶层 load 的绑定快照，供 (unload)/(reload) 回滚。
+/// 返回 true 表示求值到 (exit)：主循环应当 break（走统一收尾路径，
+/// 如保存历史），而不是在这里直接退出进程。
 fn eval_forms(
     forms: &[Value],
     env: &Rc<Env>,
@@ -712,13 +696,15 @@ fn eval_forms(
     n: usize,
     defs: &mut Vec<(Sym, String)>,
     loads: &mut HashMap<String, LoadRecord>,
-) {
-    if forms.iter().any(is_exit_form) {
-        println!("bye~");
-        std::process::exit(0);
-    }
+) -> bool {
     let mut last: Option<Value> = None;
     for f in forms {
+        // (exit) 是 REPL 内建退出指令（不经求值器）：逐条求值到它时才退出，
+        // 之前的 form 照常求值，之后的不再执行
+        if is_exit_form(f) {
+            println!("bye~");
+            return true;
+        }
         // REPL 层的 (view ...)：高亮查看代码，不求值
         if let Some(req) = view_form_of(f) {
             handle_view(req, defs, env, colors);
@@ -751,7 +737,7 @@ fn eval_forms(
                     // 即使中途出错也保留快照，之后仍可 unload 回滚部分定义
                     loads.insert(path, snap);
                     println!("{}", colors.error(&format!("Error: {}", e)));
-                    return;
+                    return false;
                 }
             }
             continue;
@@ -761,9 +747,10 @@ fn eval_forms(
             Some(inner) => (inner, true),
             None => (f.clone(), false),
         };
-        // 顶层 load 的绑定快照必须在求值前（旧绑定随后就被覆盖了）
-        let pending =
-            load_path_of(f).map(|p| (p.clone(), snapshot_bindings(env, file_define_names(&p))));
+        // 顶层 load 的绑定快照必须在求值前（旧绑定随后就被覆盖了）。
+        // 检测对象是实际求值的 target：(time (load "x")) 的内层也是 load。
+        let pending = load_path_of(&target)
+            .map(|p| (p.clone(), snapshot_bindings(env, file_define_names(&p))));
         let t0 = std::time::Instant::now();
         match catch_internal(|| eval::eval_program(vec![target], env)) {
             Ok(Ok(v)) => {
@@ -793,13 +780,14 @@ fn eval_forms(
                     loads.insert(path, snap);
                 }
                 println!("{}", colors.error(&format!("Error: {}", e)));
-                return;
+                return false;
             }
         }
     }
     if let Some(v) = last {
         println!("{}{}", colors.out_tag(n), colors.result(&v));
     }
+    false
 }
 
 fn print_banner() {
@@ -874,7 +862,10 @@ fn run_interactive(env: &Rc<Env>, highlight: bool, hint: bool) {
                 };
                 match status {
                     InputStatus::Complete(forms) => {
-                        eval_forms(&forms, env, colors, n, &mut defs, &mut loads);
+                        // (exit)：break 后走下面统一的 save_history 收尾
+                        if eval_forms(&forms, env, colors, n, &mut defs, &mut loads) {
+                            break;
+                        }
                         n += 1;
                     }
                     // Validator 已拦截这两类，理论上到不了；兜底报告即可
@@ -904,6 +895,7 @@ fn run_interactive(env: &Rc<Env>, highlight: bool, hint: bool) {
 }
 
 /// 非 TTY 退化模式：保留 Jupyter 风格提示与续行判断，无颜色无行编辑。
+/// 提示符打到 stderr，避免污染管道里的 stdout 数据（Out[n]: 结果仍在 stdout）。
 fn run_plain(env: &Rc<Env>) {
     use std::io::Write as _;
     let colors = Colors(false);
@@ -914,15 +906,15 @@ fn run_plain(env: &Rc<Env>) {
     let mut loads: HashMap<String, LoadRecord> = HashMap::new(); // load 快照，供 (unload)/(reload)
     loop {
         if buffer.is_empty() {
-            print!("{}", colors.in_prompt(n));
+            eprint!("{}", colors.in_prompt(n));
         } else {
-            print!("{}", colors.cont_prompt(n));
+            eprint!("{}", colors.cont_prompt(n));
         }
-        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
         let mut line = String::new();
         match stdin.read_line(&mut line) {
             Ok(0) => {
-                println!();
+                eprintln!();
                 return;
             }
             Ok(_) => {
@@ -934,12 +926,14 @@ fn run_plain(env: &Rc<Env>) {
                 match status {
                     InputStatus::Incomplete => {}
                     InputStatus::Error(m) => {
-                        println!("{}", colors.error(&format!("Read error: {}", m)));
+                        eprintln!("{}", colors.error(&format!("Read error: {}", m)));
                         buffer.clear();
                     }
                     InputStatus::Complete(forms) => {
                         buffer.clear();
-                        eval_forms(&forms, env, colors, n, &mut defs, &mut loads);
+                        if eval_forms(&forms, env, colors, n, &mut defs, &mut loads) {
+                            return;
+                        }
                         n += 1;
                     }
                 }
@@ -1154,5 +1148,117 @@ mod tests {
         ] {
             assert_eq!(strip_ansi(&highlight_line(line, &env)), line);
         }
+    }
+
+    #[test]
+    fn exit_form_detection() {
+        let read = |s: &str| reader::read_all_strict(s).unwrap();
+        assert!(is_exit_form(&read("(exit)")[0]));
+        assert!(!is_exit_form(&read("(exit 1)")[0]));
+        assert!(!is_exit_form(&read("exit")[0]));
+        assert!(!is_exit_form(&read("(display 1)")[0]));
+    }
+
+    #[test]
+    fn exit_form_stops_evaluation_in_order() {
+        let env = standard_env();
+        let mut defs = Vec::new();
+        let mut loads = HashMap::new();
+        // (exit) 之前的 form 照常求值，之后的不执行；返回退出标志而不是退出进程
+        let forms = reader::read_all_strict("(define exit-test-x 1) (exit) (define exit-test-y 2)")
+            .unwrap();
+        assert!(eval_forms(
+            &forms,
+            &env,
+            Colors(false),
+            1,
+            &mut defs,
+            &mut loads
+        ));
+        assert_eq!(
+            write_to_string(&crate::eval::eval_str("exit-test-x", &env).unwrap()),
+            "1"
+        );
+        assert!(crate::eval::eval_str("exit-test-y", &env).is_err());
+        // 不含 (exit) 时返回 false，求值继续
+        let forms = reader::read_all_strict("(+ 1 2)").unwrap();
+        assert!(!eval_forms(
+            &forms,
+            &env,
+            Colors(false),
+            1,
+            &mut defs,
+            &mut loads
+        ));
+    }
+
+    #[test]
+    fn time_load_records_snapshot() {
+        // (time (load "x")) 的快照要基于内层 load 检测，否则 unload 找不到记录
+        std::fs::create_dir_all("target/tmp").unwrap();
+        let path = "target/tmp/repl-time-load-test.scm";
+        std::fs::write(path, "(define tl-snap-x 42)").unwrap();
+        let env = standard_env();
+        let mut defs = Vec::new();
+        let mut loads = HashMap::new();
+        let forms = reader::read_all_strict(&format!("(time (load \"{}\"))", path)).unwrap();
+        assert!(!eval_forms(
+            &forms,
+            &env,
+            Colors(false),
+            1,
+            &mut defs,
+            &mut loads
+        ));
+        // 快照已记录，绑定生效，且 (unload) 能回滚
+        assert!(loads.contains_key(path));
+        assert_eq!(
+            write_to_string(&crate::eval::eval_str("tl-snap-x", &env).unwrap()),
+            "42"
+        );
+        assert_eq!(unload_file(path, &env, &mut loads, &mut defs), Ok(1));
+        assert!(crate::eval::eval_str("tl-snap-x", &env).is_err());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn completion_keywords_from_env() {
+        let env = standard_env();
+        let words = completion_words(&env);
+        // KEYWORDS 里的内建关键字（与 env.rs 同一张表，不重复硬编码）
+        for kw in crate::env::KEYWORDS {
+            assert!(words.contains(&kw.to_string()), "missing keyword {}", kw);
+        }
+        // KEYWORDS 之外的补充语法关键字
+        for kw in ["unquote", "else", "=>"] {
+            assert!(words.contains(&kw.to_string()), "missing {}", kw);
+        }
+        // 无重复项（HashSet 去重）
+        let mut sorted = words.clone();
+        sorted.dedup();
+        assert_eq!(words, sorted);
+    }
+
+    #[test]
+    fn untracked_names_excludes_recorded_defs() {
+        let env = standard_env();
+        crate::eval::eval_str("(define tracked-x 1) (define untracked-y 2)", &env).unwrap();
+        let defs = vec![(intern("tracked-x"), "(define tracked-x 1)".to_string())];
+        let names = untracked_names(&env, &defs);
+        assert!(names.contains(&"untracked-y".to_string()));
+        assert!(!names.contains(&"tracked-x".to_string()));
+        // 内建过程不出现
+        assert!(!names.contains(&"car".to_string()));
+    }
+
+    #[test]
+    fn highlight_boolean_exact_match() {
+        let env = standard_env();
+        let s = highlight_line("#t #f", &env);
+        assert!(s.contains("\x1b[33m#t\x1b[0m"));
+        assert!(s.contains("\x1b[33m#f\x1b[0m"));
+        // #tfoo / #falsehood 是未绑定符号，不能漆成布尔
+        assert_eq!(highlight_line("#tfoo", &env), "#tfoo");
+        assert_eq!(highlight_line("#falsehood", &env), "#falsehood");
     }
 }
