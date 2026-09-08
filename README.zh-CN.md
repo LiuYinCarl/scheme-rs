@@ -47,8 +47,8 @@ asciinema + agg；见 `scripts/demos/*.demo`）。如何重新录制或新增演
 | SISC R5RS pitfalls（`tests/scm/r5rs_pitfall.scm`） | **22/22**（letrec+call/cc、多射续延、卫生宏、TCO 等最刁钻用例） |
 | R5RS 报告示例提取套件（`tests/scm/r5rs-examples.scm`） | **253/253** |
 | 真实程序（`tests/scm/programs/`：11 个 Gabriel 基准 + SICP mceval/amb/regmach + Schelog） | **15/15 全过**，含 nboyer 精确命中 **95024 rewrites**、SICP 第 5 章编译器、Prolog 嵌入 |
-| Rust 单元 + 集成测试 | **84 个**（55 scheme_units + 20 r5rs_suites + 9 crate 内单元；统一入口 `scripts/test.sh`） |
-| 行覆盖率（cargo-llvm-cov） | **75.17%**（CI 门禁 70） |
+| Rust 单元 + 集成测试 | **172 个**（55 scheme_units + 20 r5rs_suites + 82 边界测试（7 个 `*_edge.rs` 文件）+ 15 crate 内单元；统一入口 `scripts/test.sh`） |
+| 行覆盖率（cargo-llvm-cov） | **82.55%**（CI 门禁 70） |
 | CI | fmt / clippy / test（**Ubuntu + macOS**）/ coverage / bench 全绿 |
 
 性能参考（criterion，2026-08-30 实测，Apple M5 / arm64 / 24GB / macOS 26.6，
@@ -215,6 +215,16 @@ distinguished except within character and string constants"），**reader
   位置的尾调用、multi-shot `call/cc`、`dynamic-wind` 逃逸/重入、宏卫生
   （定义处解析、无捕获、嵌套 ellipsis、`(... ...)` 转义）、嵌套
   quasiquote、等价谓词、大小写折叠、字符串端口、`values`。
+- `tests/*_edge.rs`（7 个文件，82 个测试），按模块一一对应的边界套件：
+  `builtins_edge.rs`（arity 检查与错误文案、端口方向、promise forcing
+  记账、`require` 记忆化与路径穿越拒绝）、`eval_edge.rs`（错误消息
+  正确性、重复形参/绑定名拒绝、出错时原生端口钩子清理、
+  `map`/`for-each` 等长检查）、`io_edge.rs`（quote 缩写环检测、NUL
+  转义、多字节字符的 pretty 宽度、宽松符号 token、有损 UTF-8 解码）、
+  `libs_edge.rs`（标准库错误分支）、`number_edge.rs`（`expt` 溢出/除零、
+  `rationalize` 负误差、数字前缀解析）、`syntax_edge.rs`（datum 模式、
+  宏生成宏的 aux literal、定义期 pattern 校验、并行 ellipsis 展开）、
+  `value_env_edge.rs`（`eqv?`/`equal?` 边界、rename 链解析与深度上限）。
 - `tests/scm/libs/*-test.scm`：`src/libs/` 中每个标准库模块（
   list/string/option/result/vector/stream/map/set/format/buffer）对应
   一个 Scheme 测试文件，由 `tests/r5rs_suites.rs` 中的

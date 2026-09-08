@@ -47,8 +47,8 @@ asciinema + agg; see `scripts/demos/*.demo`). How to re-record or add demos:
 | SISC R5RS pitfalls (`tests/scm/r5rs_pitfall.scm`) | **22/22** (the trickiest cases: letrec+call/cc, multi-shot continuations, hygienic macros, TCO, etc.) |
 | R5RS report examples extraction suite (`tests/scm/r5rs-examples.scm`) | **253/253** |
 | Real programs (`tests/scm/programs/`: 11 Gabriel benchmarks + SICP mceval/amb/regmach + Schelog) | **15/15 pass**, including nboyer hitting exactly **95024 rewrites**, the SICP chapter-5 compiler, and an embedded Prolog |
-| Rust unit + integration tests | **84** (55 scheme_units + 20 r5rs_suites + 9 in-crate unit tests; single entry point `scripts/test.sh`) |
-| Line coverage (cargo-llvm-cov) | **75.17%** (CI gate: 70) |
+| Rust unit + integration tests | **172** (55 scheme_units + 20 r5rs_suites + 82 edge-case tests in 7 `*_edge.rs` files + 15 in-crate unit tests; single entry point `scripts/test.sh`) |
+| Line coverage (cargo-llvm-cov) | **82.55%** (CI gate: 70) |
 | CI | fmt / clippy / test (**Ubuntu + macOS**) / coverage / bench all green |
 
 Performance reference (criterion, measured 2026-08-30, Apple M5 / arm64 / 24GB / macOS 26.6,
@@ -229,6 +229,20 @@ whitelist (see `tests/r5rs_suites.rs`).
   hygiene (definition-site resolution, no capture, nested ellipsis,
   `(... ...)` escape), nested quasiquote, equivalence predicates, case
   folding, string ports, `values`.
+- `tests/*_edge.rs` (7 files, 82 tests), one edge-case suite per module:
+  `builtins_edge.rs` (arity checks and error wording, port direction,
+  promise forcing bookkeeping, `require` memoization and path-traversal
+  rejection), `eval_edge.rs` (error-message correctness, duplicate
+  parameter/binding rejection, native port-hook cleanup on error,
+  `map`/`for-each` equal-length check), `io_edge.rs` (cycle detection
+  through quote abbreviations, NUL escaping, pretty-printer width with
+  multibyte chars, lenient symbol tokens, lossy UTF-8 decoding),
+  `libs_edge.rs` (stdlib error branches), `number_edge.rs` (`expt`
+  overflow/division-by-zero, `rationalize` negative epsilon, numeric prefix
+  parsing), `syntax_edge.rs` (datum patterns, aux literals in
+  macro-generating macros, define-time pattern validation, parallel
+  ellipsis expansion), `value_env_edge.rs` (`eqv?`/`equal?` corner cases,
+  rename-chain resolution and depth cap).
 - `tests/scm/libs/*-test.scm`: one Scheme test file per stdlib module in
   `src/libs/` (list/string/option/result/vector/stream/map/set/format/
   buffer), driven by the `libs::scheme_libs` test in `tests/r5rs_suites.rs`

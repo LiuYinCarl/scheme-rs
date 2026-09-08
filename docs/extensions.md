@@ -18,7 +18,7 @@
 | `(file-exists? path)` | 路径是否存在 |
 | `(delete-file path)` | 删除文件，失败报错 |
 | `(pretty-print obj [port])` | 带换行缩进地打印嵌套结构（超 60 列自动展开），惯例同 `write` |
-| `(trace 'f)` / `(trace f)` | 跟踪过程调用：入口打印 `(f 参数...)`，返回打印结果，`\|` 缩进表示嵌套深度。支持闭包与内建过程，符号参数在全局环境解析 |
+| `(trace 'f)` / `(trace f)` | 跟踪过程调用：入口打印 `(f 参数...)`，返回打印结果，`\|` 缩进表示嵌套深度。支持闭包与内建过程，符号参数在全局环境解析。输出走真实 stdout（`println!`），不经过 `current-output-port`——`with-output-to-file` 内 trace 仍打到终端 |
 | `(untrace 'f)` / `(untrace)` | 取消单个跟踪 / 清空全部跟踪 |
 
 trace 输出示例：
@@ -41,11 +41,15 @@ trace 输出示例：
 ## 模块库（src/libs/*.scm）
 
 借自 SRFI-1 / OCaml / Python / Ruby 标准库的常用工具，纯 R5RS 实现，
-**运行时从磁盘加载**（不内嵌进二进制，改了 .scm 文件直接生效）。
+**运行时从磁盘加载**（不内嵌进二进制，改了 .scm 文件无需重新编译）。
 搜索路径按优先级：可执行文件旁的 `lib/`（release 包布局）、当前目录
 的 `lib/`、当前目录的 `src/libs/`（仓库内开发布局）。
 **必须主动加载**：`(require '模块名)`，不加载就
 不会占用全局环境里的任何名字，不会和你的同名定义冲突。
+`require` 按全局环境**记忆化**：同一全局环境内重复 `require` 同一模块
+直接跳过、不再重新求值文件（也让模块自引用 require 立即终止）。因此
+同一会话里修改 .scm 后再 `require` 不会重载——需要新会话/新环境
+（如 `(reload)` 之于 `load` 那样想要重载语义时，目前只能重开 REPL）。
 
 ### `(require 'list)` — 列表工具
 
@@ -149,7 +153,10 @@ buffer（OCaml Buffer，字符串输出端口的薄封装）：`make-buffer`
 
 ## REPL 专属（src/repl.rs）
 
-只在交互层识别，不是求值器的特殊形式，脚本里写同名表达式不受影响：
+只在交互层识别，不是求值器的特殊形式，脚本里写同名表达式不受影响。
+注意拦截**优先于求值**：REPL 里如果用户定义了同名的 `time`/`view`/
+`unload`/`reload`/`exit`，顶层输入 `(time ...)` 这样的形状仍按伪指令
+处理，同名定义被遮蔽（在脚本/文件里则不存在这层拦截）：
 
 - `(time expr)` — 求值 expr 并打印 `; time: X.XXX ms`
 - `(load "path")` 成功时打印 `; loaded path`（嵌套 load 不打印）
@@ -162,3 +169,7 @@ buffer（OCaml Buffer，字符串输出端口的薄封装）：`make-buffer`
   覆盖的旧绑定（变量与宏两张表都处理）。只回滚命名空间，文件里的副作用
   （`set!` 已有变量、I/O）不撤销；中途失败的 load 也可 unload 掉部分定义
 - `(reload "path")` — 先回滚再重新 load（没有加载记录也能直接加载）
+- `(exit)` — 退出 REPL；与 Ctrl-D 走同一收尾路径，历史正常保存
+
+非 TTY 退化模式（管道/重定向）下 `In[n]:`/`....:` 提示符打到 **stderr**，
+stdout 上只有 `Out[n]:` 结果，管道场景拿到的输出不受提示符污染。

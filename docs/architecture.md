@@ -80,6 +80,12 @@ resume 一个帧时**从不原地修改它**：需要更新状态时（比如 Ar
   因为恢复续延 = 把机器的 `cont` 指针换成快照里的那根，谁也不欠谁
   （pitfall 7.1–7.3 的交错重入就是这样过的）。
 
+代价也如实记录：resume 全克隆意味着 ArgDone/Begin/And/Or/Map 这类帧
+每推进一步都要克隆 `collected`/`pending` 等 Vec——n 元素序列是
+O(n²) 次克隆。`ContKind::Load` 同理：每求值一个顶层 form 克隆一次
+`rest`，load 一个文件是文件规模的 O(n²)。这是刻意用简单性换的
+（独占时可用 `Rc::try_unwrap` 原地化优化，目前未做）。
+
 ### 尾调用如何落在常数栈内
 
 两个配合点：

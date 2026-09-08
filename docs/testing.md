@@ -144,17 +144,34 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
   卫生（定义处解析、不捕获、嵌套/零次重复 ellipsis、`(... ...)`）、
   嵌套 quasiquote、等价谓词（含环形结构）、promise 缓存与重入、
   字符串端口、`values`、脚本未闭合报错（子进程）。
-- crate 内 `#[cfg(test)]`（9 个，含 `src/repl.rs` 的 3 个：datum 完整性
-  判断、补全词表生成、补全起点计算）。
+- 边界套件 7 个文件（82 个），按模块一一对应：
+  `tests/builtins_edge.rs`（16 个：arity 检查与错误文案、端口方向校验、
+  promise forcing 记账、require 记忆化与路径穿越拒绝）、
+  `tests/eval_edge.rs`（15 个：错误消息正确性、重复形参/绑定名拒绝、
+  出错时原生端口钩子清理、map/for-each 等长检查）、
+  `tests/io_edge.rs`（11 个：quote 缩写环检测、NUL 转义、多字节字符的
+  pretty 宽度、宽松符号 token、文件端口有损 UTF-8 解码）、
+  `tests/libs_edge.rs`（4 个：stdlib 错误分支——tests/scm/libs/ 的
+  套件只能断言成功路径，error 分支在这里用 "ERROR: msg" 约定断言）、
+  `tests/number_edge.rs`（8 个：expt 溢出/除零、rationalize 负误差、
+  数字前缀解析、gcd/lcm、精确算术错误信息）、
+  `tests/syntax_edge.rs`（17 个：datum 模式、宏生成宏的 aux literal、
+  定义期 pattern 校验、并行 ellipsis 展开）、
+  `tests/value_env_edge.rs`（11 个：同一字符串对象的 eqv?、
+  Int↔Rational 的 eqv?、环形/共享结构的 equal?、rename 链解析与
+  深度上限）。
+- crate 内 `#[cfg(test)]`（15 个，全部在 `src/repl.rs`：datum 完整性
+  判断、补全词表与 KEYWORDS 同步、`(exit)` 识别与顺序求值、
+  `(time (load ...))` 的快照记录、untracked 名单、布尔高亮精确匹配等）。
 
-合计 84 个测试（55 scheme_units + 20 r5rs_suites + 9 crate 内单元），
-CI 在 Ubuntu 与 macOS 双平台运行。
+合计 172 个测试（55 scheme_units + 20 r5rs_suites + 82 边界套件 +
+15 crate 内单元），CI 在 Ubuntu 与 macOS 双平台运行。
 
 ## 覆盖率
 
-- 本地实测（cargo-llvm-cov 0.9）：**行覆盖率 75.17%**（3918 行）。
-  低分项是 `port.rs`/`repl.rs`（I/O 与交互路径难单测），核心求值与
-  数字模块在 84–87%。
+- 本地实测（cargo-llvm-cov）：**行覆盖率 82.55%**（10250 行）。
+  低分项是 `main.rs`/`repl.rs`（I/O 与交互路径难单测，65–68%），
+  核心求值与数字模块在 87–88%。
 - CI（`.github/workflows/ci.yml` 的 coverage job）：
   `cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info`
   + `--summary-only` + `--fail-under-lines 70`（比实测低约 5 个百分点，
