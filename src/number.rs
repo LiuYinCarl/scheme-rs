@@ -14,6 +14,7 @@
 //! - 数字字面量里的 `#` 是"未指定数字"（6.2.4），出现即为 inexact。
 
 use num_bigint::BigInt;
+use num_integer::Integer;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
@@ -44,8 +45,23 @@ pub fn to_exact(v: &Value) -> Option<BigRational> {
     }
 }
 
+/// 精确算术路径的参数检查；错误信息与 inexact 路径（to_f64）一样带出错值。
+fn want_exact(name: &str, v: &Value) -> Result<BigRational, String> {
+    to_exact(v).ok_or_else(|| {
+        format!(
+            "{}: not a number: {}",
+            name,
+            crate::printer::write_to_string(v)
+        )
+    })
+}
+
 pub fn to_f64(v: &Value) -> Result<f64, String> {
     match v {
+        // unwrap_or 的回退实际不可达：num-bigint 的 to_f64 溢出时按符号
+        // 饱和为 ±INFINITY（始终返回 Some）；num-rational 走 ratio_to_f64
+        // 按位缩放后再相除，对合法（已约分、分母非零）有理数也不会返回
+        // None。保留 unwrap_or 只是为了让类型匹配。
         Value::Int(i) => Ok(i.to_f64().unwrap_or(f64::INFINITY)),
         Value::Rational(r) => Ok(r.to_f64().unwrap_or(f64::INFINITY)),
         Value::Real(f) => Ok(*f),
@@ -58,6 +74,7 @@ pub fn to_f64(v: &Value) -> Result<f64, String> {
 
 fn to_f64_lossy(v: &Value) -> f64 {
     match v {
+        // Int/Rational 的 unwrap_or 回退与 to_f64 同样不可达（见上）
         Value::Int(i) => i.to_f64().unwrap_or(f64::INFINITY),
         Value::Rational(r) => r.to_f64().unwrap_or(f64::INFINITY),
         Value::Real(f) => *f,
@@ -90,7 +107,7 @@ pub fn add(args: &[Value]) -> Result<Value, String> {
     }
     let mut s = BigRational::zero();
     for a in args {
-        s += to_exact(a).ok_or_else(|| "+: not a number".to_string())?;
+        s += want_exact("+", a)?;
     }
     Ok(norm(s))
 }
@@ -110,13 +127,13 @@ pub fn sub(args: &[Value]) -> Result<Value, String> {
         }
         return Ok(Value::Real(s));
     }
-    let first = to_exact(&args[0]).ok_or("-: not a number")?;
+    let first = want_exact("-", &args[0])?;
     if args.len() == 1 {
         return Ok(norm(-first));
     }
     let mut s = first;
     for a in &args[1..] {
-        s -= to_exact(a).ok_or("-: not a number")?;
+        s -= want_exact("-", a)?;
     }
     Ok(norm(s))
 }
@@ -131,7 +148,7 @@ pub fn mul(args: &[Value]) -> Result<Value, String> {
     }
     let mut s = BigRational::one();
     for a in args {
-        s *= to_exact(a).ok_or("*: not a number")?;
+        s *= want_exact("*", a)?;
     }
     Ok(norm(s))
 }
@@ -151,10 +168,10 @@ pub fn div(args: &[Value]) -> Result<Value, String> {
         }
         return Ok(Value::Real(s));
     }
-    let first = to_exact(&args[0]).ok_or("/: not a number")?;
+    let first = want_exact("/", &args[0])?;
     let mut s = first;
     let divide = |s: BigRational, a: &Value| -> Result<BigRational, String> {
-        let d = to_exact(a).ok_or("/: not a number")?;
+        let d = want_exact("/", a)?;
         if d.is_zero() {
             return Err("/: division by zero".into());
         }
@@ -172,10 +189,6 @@ pub fn div(args: &[Value]) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 // Comparisons
 
-fn cmp_exact(a: &BigRational, b: &BigRational) -> std::cmp::Ordering {
-    a.cmp(b)
-}
-
 pub fn compare(op: &str, args: &[Value]) -> Result<Value, String> {
     if args.len() < 2 {
         return Ok(Value::Bool(true));
@@ -188,10 +201,7 @@ pub fn compare(op: &str, args: &[Value]) -> Result<Value, String> {
         let ord = if inexact {
             to_f64_lossy(&w[0]).partial_cmp(&to_f64_lossy(&w[1]))
         } else {
-            Some(cmp_exact(
-                &to_exact(&w[0]).unwrap(),
-                &to_exact(&w[1]).unwrap(),
-            ))
+            Some(to_exact(&w[0]).unwrap().cmp(&to_exact(&w[1]).unwrap()))
         };
         // NaN 参与比较时 partial_cmp 为 None：按 IEEE 语义所有比较均为 #f
         let ok = match ord {
@@ -274,23 +284,14 @@ pub fn modulo(args: &[Value]) -> Result<Value, String> {
     Ok(int_result(m, ia || ib))
 }
 
-fn gcd2(a: BigInt, b: BigInt) -> BigInt {
-    let (mut a, mut b) = (a.abs(), b.abs());
-    while !b.is_zero() {
-        let t = &a % &b;
-        a = b;
-        b = t;
-    }
-    a
-}
-
 pub fn gcd(args: &[Value]) -> Result<Value, String> {
     let mut g = BigInt::zero();
     let mut inexact = false;
     for a in args {
         let (v, i) = want_integer("gcd", a)?;
         inexact = inexact || i;
-        g = gcd2(g, v);
+        // num_integer::Integer::gcd，结果非负
+        g = g.gcd(&v);
     }
     Ok(int_result(g, inexact))
 }
@@ -304,8 +305,8 @@ pub fn lcm(args: &[Value]) -> Result<Value, String> {
         if v.is_zero() {
             return Ok(int_result(BigInt::zero(), inexact));
         }
-        let g = gcd2(l.clone(), v.clone());
-        l = (l / g) * v.abs();
+        // num_integer::Integer::lcm，结果非负
+        l = l.lcm(&v);
     }
     Ok(int_result(l, inexact))
 }
@@ -371,14 +372,15 @@ pub fn rationalize(x: &Value, e: &Value) -> Result<Value, String> {
     // simplest rational within e of x
     if matches!(x, Value::Real(_)) || matches!(e, Value::Real(_)) {
         let xf = to_f64(x)?;
-        let ef = to_f64(e)?;
+        // 误差按绝对值处理：负误差与对应正误差等价
+        let ef = to_f64(e)?.abs();
         let lo = BigRational::from_float(xf - ef).ok_or("rationalize: bad range")?;
         let hi = BigRational::from_float(xf + ef).ok_or("rationalize: bad range")?;
         let r = simplest_between(&lo, &hi);
         return Ok(Value::Real(r.to_f64().unwrap_or(f64::NAN)));
     }
     let xe = to_exact(x).ok_or("rationalize: not a number")?;
-    let ee = to_exact(e).ok_or("rationalize: not a number")?;
+    let ee = to_exact(e).ok_or("rationalize: not a number")?.abs();
     let lo = &xe - &ee;
     let hi = &xe + &ee;
     Ok(norm(simplest_between(&lo, &hi)))
@@ -428,7 +430,9 @@ pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, String> {
         if matches!(a, Value::Real(_)) {
             inexact = true;
         }
-        let ord = if inexact || matches!(a, Value::Real(_)) || matches!(best, Value::Real(_)) {
+        // a 为 Real 时上方已把 inexact 置 true；best 为 Real 只在更早的
+        // 迭代中发生过，那时 inexact 也已为 true，故只需看 inexact
+        let ord = if inexact {
             to_f64_lossy(a)
                 .partial_cmp(&to_f64_lossy(&best))
                 .unwrap_or(std::cmp::Ordering::Equal)
@@ -451,6 +455,12 @@ pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, String> {
     }
 }
 
+/// 精确幂结果的位数上限（bit）。BigInt 精确幂的内存与时间随结果位数
+/// 线性增长，不设上限时 (expt 2 2147483647) 会精确算出约 256MB 的整数，
+/// 等同于把解释器挂住。R5RS 6.2.3 允许实现限制可表示的数值范围，
+/// 超过即报实现限制错误。100 万 bit ≈ 128KB 整数，足够正常使用。
+const EXPT_MAX_RESULT_BITS: u64 = 1_000_000;
+
 pub fn expt(args: &[Value]) -> Result<Value, String> {
     let base = &args[0];
     let exp = &args[1];
@@ -470,8 +480,29 @@ pub fn expt(args: &[Value]) -> Result<Value, String> {
                 .to_u32()
                 .filter(|&n| n <= i32::MAX as u32)
                 .ok_or_else(|| "expt: exponent too large".to_string())?;
+            // 结果位数估算：|base|^n 的位数 ≈ max(分子, 分母位数) * n
+            // （负指数时分母同样膨胀）。先估后算，避免构造超大 BigInt。
+            // base ∈ {0, ±1} 时结果不随指数增长，无需限制。
+            let grows = !(b.denom().is_one() && b.numer().bits() <= 1);
+            if grows {
+                let est = b
+                    .numer()
+                    .bits()
+                    .max(b.denom().bits())
+                    .checked_mul(u64::from(n));
+                if est.is_none_or(|bits| bits > EXPT_MAX_RESULT_BITS) {
+                    return Err("expt: result too large (implementation limit)".into());
+                }
+            }
             let r = b.pow(n as i32);
-            return Ok(norm(if neg { BigRational::one() / r } else { r }));
+            if neg {
+                // (expt 0 -1)：0 的负指数幂等价于除以零
+                if r.is_zero() {
+                    return Err("expt: division by zero".into());
+                }
+                return Ok(norm(BigRational::one() / r));
+            }
+            return Ok(norm(r));
         }
     }
     let b = to_f64(base)?;
@@ -601,18 +632,33 @@ pub fn parse_number(s: &str) -> Option<Value> {
 pub fn parse_number_radix(s: &str, default_radix: u32) -> Option<Value> {
     let mut radix = default_radix;
     let mut exactness: Option<bool> = None; // true = exact
+    let mut radix_seen = false;
     let mut rest = s;
     // up to two prefixes
     for _ in 0..2 {
         if rest.len() >= 2 && rest.starts_with('#') {
             let c = rest.chars().nth(1)?.to_ascii_lowercase();
             match c {
-                'b' => radix = 2,
-                'o' => radix = 8,
-                'd' => radix = 10,
-                'x' => radix = 16,
-                'e' => exactness = Some(true),
-                'i' => exactness = Some(false),
+                // R5RS 7.1.1：radix 前缀与 exactness 前缀各至多一个，
+                // 同类重复（#x#x10、#e#i1）不是合法数字
+                'b' | 'o' | 'd' | 'x' => {
+                    if radix_seen {
+                        return None;
+                    }
+                    radix_seen = true;
+                    radix = match c {
+                        'b' => 2,
+                        'o' => 8,
+                        'd' => 10,
+                        _ => 16,
+                    };
+                }
+                'e' | 'i' => {
+                    if exactness.is_some() {
+                        return None;
+                    }
+                    exactness = Some(c == 'e');
+                }
                 _ => break,
             }
             rest = &rest[2..];
@@ -685,9 +731,11 @@ fn parse_real_body(s: &str, radix: u32) -> Option<Value> {
     if radix != 10 {
         return None;
     }
-    // validate scheme-ish float: digits with optional single dot and exponent
+    // 能走到这里，s 必含 '.' 或指数标记（上方 has_point/has_exp 分支），
+    // 因此 Rust f64 解析额外接受的 "inf"/"nan"/"infinity" 等裸词在
+    // BigInt::parse_bytes 处就已被拒绝，到不了这里；s.parse::<f64>()
+    // 本身再做一次严格校验（多余的小数点、残缺指数等都返回 Err）。
     let f: f64 = s.parse().ok()?;
-    // Ensure it looked like a number (e.g. not "abc" parsed via inf)
     Some(Value::Real(f))
 }
 

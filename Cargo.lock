@@ -576,6 +576,7 @@ version = "0.2.1"
 dependencies = [
  "criterion",
  "num-bigint",
+ "num-integer",
  "num-rational",
  "num-traits",
  "rustyline",
