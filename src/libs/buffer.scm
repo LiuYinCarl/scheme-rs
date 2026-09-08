@@ -19,10 +19,13 @@
 (define (buffer-newline buf)
   (newline buf))
 
-;;; 取走全部内容（行为同 get-output-string：本实现中读后内容仍在）
+;;; 读出全部内容（行为同 get-output-string：本实现不 drain，读后内容仍在；
+;;; "取走"仅指语义上取回，缓冲本身不会被清空。每次调用都是一次 O(n) 全量拷贝）
 (define (buffer-contents buf)
   (get-output-string buf))
 
 ;;; 当前内容长度（不清空缓冲）
+;;; 注意：get-output-string 不 drain，每次调用都先 O(n) 全量拷贝内容再测长，
+;;; 在循环里反复调用会退化成 O(n^2)；需要追踪长度时请自己维护计数器
 (define (buffer-length buf)
   (string-length (get-output-string buf)))

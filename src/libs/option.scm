@@ -7,8 +7,9 @@
 ;;; 构造
 (define (some v) (list 'some v))
 
-;;; 谓词
-(define (some? x) (and (pair? x) (eq? (car x) 'some)))
+;;; 谓词（完整形状校验：标签 + 恰好一个有效载荷，拒绝 '(some) 这类残缺值）
+(define (some? x)
+  (and (pair? x) (eq? (car x) 'some) (pair? (cdr x)) (null? (cddr x))))
 (define (none? x) (eq? x 'none))
 
 ;;; 对 some 内的值应用 f；none 原样返回
@@ -41,11 +42,12 @@
       opt
       'none))
 
-;;; some 时对值执行副作用 f；返回未指定值
+;;; some 时对值执行副作用 f（f 的返回值被丢弃）；返回未指定值
 (define (option-iter f opt)
   (if (some? opt)
-      (f (cadr opt))
-      #f))
+      (begin (f (cadr opt))
+             (if #f #f))
+      (if #f #f)))
 
 ;;; 转列表：(some v) => (v)，none => ()
 (define (option->list opt)

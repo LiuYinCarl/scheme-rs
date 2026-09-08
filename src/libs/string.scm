@@ -8,10 +8,14 @@
   (list->string (reverse (string->list s))))
 
 ;;; 重复 n 次：(string-repeat "ab" 3) => "ababab"
+;;; 用输出端口累积，避免递归 string-append 的 O(n^2) 拷贝
 (define (string-repeat s n)
-  (if (<= n 0)
-      ""
-      (string-append s (string-repeat s (- n 1)))))
+  (let ((port (open-output-string)))
+    (let loop ((i 0))
+      (if (< i n)
+          (begin (display s port)
+                 (loop (+ i 1)))))
+    (get-output-string port)))
 
 ;;; 去掉首尾空白
 (define (string-trim s)
@@ -38,6 +42,7 @@
          (string=? suffix (substring s (- m n) m)))))
 
 ;;; 子串查找：返回首次出现的下标，没有则 #f（SRFI-13 惯例）
+;;; 逐字符比较，不在每个起始位置上 substring 分配
 (define (string-contains? s sub)
   (let ((n (string-length s))
         (m (string-length sub)))
@@ -46,7 +51,12 @@
           (else
            (let loop ((i 0))
              (cond ((> (+ i m) n) #f)
-                   ((string=? sub (substring s i (+ i m))) i)
+                   ((let match ((j 0))
+                      (cond ((= j m) #t)
+                            ((char=? (string-ref s (+ i j)) (string-ref sub j))
+                             (match (+ j 1)))
+                            (else #f)))
+                    i)
                    (else (loop (+ i 1)))))))))
 
 ;;; 按分隔字符拆分：(string-split "a,b,c" #\,) => ("a" "b" "c")
@@ -61,10 +71,18 @@
              (loop (+ i 1) start acc))))))
 
 ;;; 用分隔符连接：(string-join '("a" "b") "-") => "a-b"
+;;; 用输出端口累积，避免递归 string-append 的 O(n^2) 拷贝
 (define (string-join strs sep)
-  (cond ((null? strs) "")
-        ((null? (cdr strs)) (car strs))
-        (else (string-append (car strs) sep (string-join (cdr strs) sep)))))
+  (if (null? strs)
+      ""
+      (let ((port (open-output-string)))
+        (display (car strs) port)
+        (let loop ((rest (cdr strs)))
+          (if (pair? rest)
+              (begin (display sep port)
+                     (display (car rest) port)
+                     (loop (cdr rest)))))
+        (get-output-string port))))
 
 ;;; 替换所有出现的子串：(string-replace "a-b-c" "-" "+") => "a+b+c"
 (define (string-replace s from to)

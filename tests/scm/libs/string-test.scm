@@ -62,3 +62,39 @@
 (check #t (string-exists char-numeric? "ab1"))
 (check #f (string-exists char-numeric? "abc"))
 (check #f (string-exists char-numeric? ""))
+
+;;; string-repeat
+(check "ababab" (string-repeat "ab" 3))
+(check "" (string-repeat "ab" 0))
+(check "" (string-repeat "" 5))
+(check "x" (string-repeat "x" 1))
+;;; 大 n 的正确性（长度 + 内容抽样，原 O(n^2) 实现在此规模下也明显变慢）
+(check 2000 (string-length (string-repeat "ab" 1000)))
+(check "ab"
+       (substring (string-repeat "ab" 1000) 1998 2000))
+
+;;; string-join
+(check "a-b" (string-join '("a" "b") "-"))
+(check "a-b-c" (string-join '("a" "b" "c") "-"))
+(check "" (string-join '() "-"))
+(check "solo" (string-join '("solo") "-"))
+(check "ab" (string-join '("a" "b") ""))
+(check "-a-" (string-join '("" "a" "") "-"))
+(check "a, b, c" (string-join '("a" "b" "c") ", "))
+(check 3999 (string-length
+              (string-join (let loop ((i 0) (acc '()))
+                             (if (= i 1000)
+                                 acc
+                                 (loop (+ i 1) (cons "abc" acc))))
+                           "-")))
+
+;;; string-contains?
+(check 2 (string-contains? "hello" "ll"))
+(check #f (string-contains? "hello" "zz"))
+(check 0 (string-contains? "hello" ""))
+(check 0 (string-contains? "" ""))
+(check #f (string-contains? "" "a"))
+(check #f (string-contains? "ab" "abc"))
+(check 2 (string-contains? "aaab" "ab"))
+(check 0 (string-contains? "aaaa" "aa"))
+(check 0 (string-contains? "abc" "abc"))

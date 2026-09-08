@@ -59,3 +59,11 @@
 (check 0 (count odd? '(2 4 6)))
 (check 0 (count odd? '()))
 (check 4 (count (lambda (x) #t) '(1 2 3 4)))
+
+;;; zip：零参数、单参数、多参数、长度不等
+(check '() (zip))
+(check '((a) (b)) (zip '(a b)))
+(check '((a 1) (b 2)) (zip '(a b) '(1 2)))
+(check '((a 1 x) (b 2 y)) (zip '(a b) '(1 2) '(x y)))
+(check '((a 1)) (zip '(a b) '(1)))
+(check '() (zip '() '(1 2)))

@@ -8,9 +8,11 @@
 (define (ok v) (list 'ok v))
 (define (err e) (list 'err e))
 
-;;; 谓词
-(define (ok? x) (and (pair? x) (eq? (car x) 'ok)))
-(define (err? x) (and (pair? x) (eq? (car x) 'err)))
+;;; 谓词（完整形状校验：标签 + 恰好一个有效载荷，拒绝 '(ok) 这类残缺值）
+(define (ok? x)
+  (and (pair? x) (eq? (car x) 'ok) (pair? (cdr x)) (null? (cddr x))))
+(define (err? x)
+  (and (pair? x) (eq? (car x) 'err) (pair? (cdr x)) (null? (cddr x))))
 
 ;;; 对 ok 内的值应用 f；err 原样返回
 (define (result-map f res)

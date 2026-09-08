@@ -7,6 +7,13 @@
 (check #f (ok? (err "bad")))
 (check #t (err? (err "bad")))
 (check #f (err? (ok 1)))
+;;; 形状校验：残缺或多余的结构不是 ok/err
+(check #f (ok? '(ok)))
+(check #f (ok? '(ok 1 2)))
+(check #f (ok? 'ok))
+(check #f (err? '(err)))
+(check #f (err? '(err "bad" "extra")))
+(check #f (err? 'err))
 (check '(ok 2) (result-map (lambda (x) (+ x 1)) (ok 1)))
 (check '(err "bad") (result-map (lambda (x) (+ x 1)) (err "bad")))
 (check '(err "worse") (result-map-err (lambda (e) "worse") (err "bad")))

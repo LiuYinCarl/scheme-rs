@@ -89,9 +89,9 @@
 
 ;;; 把若干列表按位置配对成列表的列表：(zip '(a b) '(1 2)) => ((a 1) (b 2))
 (define (zip . lists)
-  (if (any null? lists)
-      '()
-      (cons (map car lists) (apply zip (map cdr lists)))))
+  (cond ((null? lists) '())
+        ((any null? lists) '())
+        (else (cons (map car lists) (apply zip (map cdr lists))))))
 
 ;;; 按 pred 一分为二：(partition odd? '(1 2 3)) => ((1 3) (2))
 (define (partition pred xs)

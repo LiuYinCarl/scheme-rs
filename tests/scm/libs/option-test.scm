@@ -4,6 +4,11 @@
 (check '(some 1) (some 1))
 (check #t (some? (some 1)))
 (check #f (some? 'none))
+;;; 形状校验：残缺或多余的结构不是 some
+(check #f (some? '(some)))
+(check #f (some? '(some 1 2)))
+(check #f (some? 'some))
+(check #f (some? '(none 1)))
 (check #t (none? 'none))
 (check #f (none? (some 1)))
 (check '(some 2) (option-map (lambda (x) (+ x 1)) (some 1)))
@@ -25,3 +30,7 @@
 (check '(7) iter-log)
 (option-iter (lambda (v) (set! iter-log (cons v iter-log))) 'none)
 (check '(7) iter-log)
+;;; f 的返回值被丢弃（some 分支不返回 f 的值）
+(check #f (boolean? (option-iter (lambda (v) v) (some 1))))
+;;; none 分支返回未指定值而非 #f
+(check #f (boolean? (option-iter (lambda (v) v) 'none)))
