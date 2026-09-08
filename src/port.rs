@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::rc::Rc;
 
 pub enum PortInner {
@@ -96,13 +96,8 @@ impl Port {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::Stdin { buf } => {
-                if buf.is_empty() {
-                    let mut s = String::new();
-                    match std::io::stdin().read_line(&mut s) {
-                        Ok(0) => return None,
-                        Ok(_) => buf.extend(s.chars()),
-                        Err(_) => return None,
-                    }
+                if !fill_stdin_line(buf) {
+                    return None;
                 }
                 buf.pop_front()
             }
@@ -126,25 +121,11 @@ impl Port {
     pub fn peek_char(&self) -> Option<char> {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
-            PortInner::Stdin { .. } => {
-                drop(inner);
-                // cheap approach: read then we cannot unread; buffer handles it
-                // read_char on Stdin consumes from internal buffer only after
-                // filling, so emulate peek by reading into buf.
-                let mut inner = self.inner.borrow_mut();
-                if let PortInner::Stdin { buf } = &mut *inner {
-                    if buf.is_empty() {
-                        let mut s = String::new();
-                        match std::io::stdin().read_line(&mut s) {
-                            Ok(0) => return None,
-                            Ok(_) => buf.extend(s.chars()),
-                            Err(_) => return None,
-                        }
-                    }
-                    buf.front().copied()
-                } else {
-                    None
+            PortInner::Stdin { buf } => {
+                if !fill_stdin_line(buf) {
+                    return None;
                 }
+                buf.front().copied()
             }
             PortInner::FileIn { reader, peeked } => {
                 if peeked.is_none() {
@@ -210,33 +191,63 @@ impl Port {
     }
 }
 
-fn read_one_char(r: &mut BufReader<File>) -> Option<char> {
-    // UTF-8 aware single char read
-    let mut first = [0u8; 1];
-    match r.read(&mut first) {
-        Ok(0) => None,
-        Ok(_) => {
-            let b = first[0];
-            if b < 0x80 {
-                Some(b as char)
-            } else {
-                let len = if b >= 0xF0 {
-                    3
-                } else if b >= 0xE0 {
-                    2
-                } else {
-                    1
-                };
-                let mut rest = vec![0u8; len];
-                if r.read_exact(&mut rest).is_err() {
-                    return None;
-                }
-                let mut bytes = vec![b];
-                bytes.extend(rest);
-                String::from_utf8(bytes).ok()?.chars().next()
-            }
+/// 缓冲区为空时从 stdin 读入一行填充；返回 false 表示 EOF 或读取出错。
+fn fill_stdin_line(buf: &mut VecDeque<char>) -> bool {
+    if buf.is_empty() {
+        let mut s = String::new();
+        match std::io::stdin().read_line(&mut s) {
+            Ok(0) => return false,
+            Ok(_) => buf.extend(s.chars()),
+            Err(_) => return false,
         }
-        Err(_) => None,
+    }
+    true
+}
+
+fn read_one_char(r: &mut BufReader<File>) -> Option<char> {
+    // UTF-8 aware single char read。无效字节（孤立 continuation byte、
+    // 截断序列）解成 U+FFFD 而不是当成 EOF，保证坏字节之后的内容不丢。
+    let buf = match r.fill_buf() {
+        Ok(b) => b,
+        Err(_) => return None,
+    };
+    if buf.is_empty() {
+        return None;
+    }
+    let b = buf[0];
+    if b < 0x80 {
+        r.consume(1);
+        return Some(b as char);
+    }
+    let len = if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        // 孤立 continuation byte 或非法 leading byte：只跳过这一个字节
+        r.consume(1);
+        return Some('\u{FFFD}');
+    };
+    if buf.len() < len {
+        // BufReader 缓冲空时一次 read 通常取回剩余全部内容，因此缓冲里
+        // 凑不齐 len 即序列在 EOF 处被截断；丢弃残余字节，返回 U+FFFD。
+        let n = buf.len();
+        r.consume(n);
+        return Some('\u{FFFD}');
+    }
+    match std::str::from_utf8(&buf[..len]) {
+        Ok(s) => {
+            let c = s.chars().next();
+            r.consume(len);
+            c
+        }
+        Err(_) => {
+            // continuation byte 非法：只跳过 leading byte，后续字节仍可读
+            r.consume(1);
+            Some('\u{FFFD}')
+        }
     }
 }
 

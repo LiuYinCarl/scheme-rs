@@ -1,9 +1,12 @@
-//! Datum reader: full R5RS lexical syntax.
+//! Datum reader: R5RS lexical syntax（宽松版）。
 //!
 //! 把字符流读成 Value（datum），对源码和 `read` 过程共用。按 R5RS 第 2
 //! 章，标识符不区分大小写，reader 统一折叠为小写（`string->symbol` 不
 //! 经过这里，所以仍能构造大写符号）。`ReadError::Eof` 单独成枚举，好让
 //! REPL 区分"输入结束"与"datum 未写完，需要续行"。
+//!
+//! 注意本实现出于教学定位比 R5RS 宽松：`.`、`+.`、`]` 等按标准不是合法
+//! 标识符的 token 也会被读成符号（tests/io_edge.rs 锁定了这一现状）。
 
 use crate::number;
 use crate::value::{cons, intern, list_from_vec, Value};
@@ -262,6 +265,10 @@ fn looks_like_bad_number(tok: &str) -> bool {
 }
 
 /// Read all datums from a string.
+///
+/// 宽松版：末尾 datum 未写完会被静默丢弃。生产路径都用严格版
+/// `read_all_strict`，此函数目前仅供 benches 压 reader 吞吐，以及测试里
+/// 快速把字符串读成 Value 列表。
 pub fn read_all(s: &str) -> ReadResult<Vec<Value>> {
     let mut src = StrSource::new(s);
     let mut out = Vec::new();

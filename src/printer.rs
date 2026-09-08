@@ -1,6 +1,7 @@
 //! write/display printer.
 //!
-//! `write` 输出可读回的外部表示（字符串加引号转义、字符加 #\ 前缀），
+//! `write` 输出可读回的外部表示（字符串加引号转义、字符加 #\ 前缀；
+//! string->symbol 产物 / gensym 等无标准外部表示的符号除外），
 //! `display` 输出人读形式。对共享/环形结构：cdr 链上的节点在整条链
 //! 打印完之前都留在 `seen` 集合里，回环处打印 `. #<cycle>`；car 方向
 //! 递归打印时插入/移除 `seen`，因此 DAG 共享（非环）结构照常展开。
@@ -73,6 +74,7 @@ fn fmt_string(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
             c => out.push(c),
         }
     }
@@ -166,8 +168,17 @@ fn fmt_pair(
                 if let Value::Pair(d) = &b.1 {
                     let db = d.borrow();
                     if db.1.is_nil() {
+                        // 缩写分支也要参与环检测：quote 形参里可能指回本
+                        // pair（如 (set-car! (cdr x) x)），否则递归 fmt_value
+                        // 会无限循环直至栈溢出。
+                        let ptr = Rc::as_ptr(p) as usize;
+                        if !seen.insert(ptr) {
+                            out.push_str("#<cycle>");
+                            return;
+                        }
                         out.push_str(ab);
                         fmt_value(&db.0, write, out, seen);
+                        seen.remove(&ptr);
                         return;
                     }
                 }
@@ -246,7 +257,9 @@ fn fmt_pretty(v: &Value, write: bool, indent: usize, out: &mut String, seen: &mu
             let mut flat = String::new();
             let mut flat_seen = HashSet::new();
             fmt_value(v, write, &mut flat, &mut flat_seen);
-            if indent + flat.len() <= PRETTY_WIDTH {
+            // 宽度按字符数而非字节数算，否则多字节字符会高估列宽。
+            // 注意平铺探测的代价：每层都完整打印一遍子树，整体 O(n·深度)。
+            if indent + flat.chars().count() <= PRETTY_WIDTH {
                 out.push_str(&flat);
                 return;
             }
