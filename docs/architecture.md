@@ -69,22 +69,30 @@ pub enum State {
 ### 续延帧链表为什么是 persistent 的
 
 续延栈是 `Option<Rc<ContFrame>>` 单链表（src/eval.rs:117 定义全部帧种类）。
-resume 一个帧时**从不原地修改它**：需要更新状态时（比如 ArgDone 的
-`collected` 多收了一个值），克隆数据、构造新帧压回栈上。
+核心不变量：**被续延快照引用的帧永远不被修改**。但"当前机器独占的帧"
+（没有任何存活快照引用它）可以原地消耗——run 的 Return 分支弹帧时用
+`Rc::try_unwrap` 区分这两种情形：
 
-这个"不可变共享"性质换来两样东西：
+- **refcount==1（常见路径）**：按值取出 ContKind，resume 直接 move 字段
+  （`collected` 推入新值、`pending` 弹掉头部）重建新帧压回，零克隆。
+- **refcount>1（帧被捕获的续延共享）**：整帧克隆一次后走完全相同的
+  resume 逻辑，快照里的数据原封不动。
+
+这个"共享即不可变"性质换来两样东西：
 
 - **捕获续延是 O(1)**：`ContObj { cont, winds }`（src/eval.rs:62）只是两个
   Rc 克隆。快照之后，无论求值怎么推进，旧栈永远不变。
 - **multi-shot 天然成立**：同一个续延可以被调用任意多次、任意交错，
   因为恢复续延 = 把机器的 `cont` 指针换成快照里的那根，谁也不欠谁
-  （pitfall 7.1–7.3 的交错重入就是这样过的）。
+  （pitfall 7.1–7.3 的交错重入就是这样过的）。重入时弹到共享帧必然
+  命中上面的克隆路径——快照在 `ContObj` 里多持有一个 Rc，refcount
+  恰好保证这一点（tests/eval_edge.rs 的
+  `shared_*_frame_survives_*_reentry` 两个用例直接锁定）。
 
-代价也如实记录：resume 全克隆意味着 ArgDone/Begin/And/Or/Map 这类帧
-每推进一步都要克隆 `collected`/`pending` 等 Vec——n 元素序列是
-O(n²) 次克隆。`ContKind::Load` 同理：每求值一个顶层 form 克隆一次
-`rest`，load 一个文件是文件规模的 O(n²)。这是刻意用简单性换的
-（独占时可用 `Rc::try_unwrap` 原地化优化，目前未做）。
+代价也如实记录：每条 resume 路径仍要分配一个新帧对象（Rc 堆分配），
+但 `collected`/`pending`/`rest` 等 Vec 不再逐步克隆——ArgDone/Map 这类
+帧的 n 元素序列从 O(n²) 次克隆降为 O(n)；只有弹到被捕获续延共享的帧
+时才付出一次整帧克隆。
 
 ### 尾调用如何落在常数栈内
 
@@ -99,6 +107,17 @@ O(n²) 次克隆。`ContKind::Load` 同理：每求值一个顶层 form 克隆�
 于是 `(let loop ((n 500000)) (if (= n 0) 'done (loop (- n 1))))` 每一轮
 只是堆上分配几个短命的帧对象，Rust 栈始终是平的
 （单元测试 `proper_tail_recursion` 验证）。
+
+### quasiquote：模板构造也是求值机帧
+
+depth==1 的 unquote/unquote-splicing 表达式在**当前机器的续延之下**
+求值：模板重建由 `QuasiCar`/`QuasiCdr`/`QuasiWrap`/`QuasiVec` 帧驱动
+（src/eval.rs 的 `kick_quasi`），而不是在 cont/winds 为空的独立
+Machine 里嵌套 `run`。因此 unquote 内 call/cc 捕获的续延天然包含模板
+重建帧与外层 dynamic-wind 节点——重入时模板构造随续延恢复而重做
+（新值回填进模板），逃逸也正常触发 after/before。`` `,x `` 整体处于
+尾位置（不压帧）。`eval` 内建同理：直接以当前续延 `State::Eval` 被
+求值的表达式，调用点续延对 eval 的表达式可见。
 
 ## call/cc：快照与换栈
 

@@ -8,7 +8,7 @@
 
 - 机器：Apple M5（arm64），24 GB 内存，macOS 26.6.2
 - 工具链：rustc/cargo 1.98（stable），`--release`（criterion bench profile）
-- 日期：2026-08-30
+- 日期：2026-09-09
 
 ## criterion 基准（benches/interpreter.rs）
 
@@ -24,15 +24,20 @@ cargo bench --bench interpreter -- \
 
 | 用例 | 测量内容 | 参考值（mean） |
 |---|---|---|
-| `fib_recursion_20` | `(fib 20)` 普通递归：帧分配 + 环境创建 + BigInt 加法，约 2.2 万次调用 | **29.3 ms**（≈ 0.75M 调用/s） |
-| `tail_loop_100k` | 10 万次 named-let 尾调用：TCO 路径稳态成本；同时证明常数栈（否则会爆栈） | **212.8 ms**（≈ 0.47M 迭代/s） |
-| `map_over_1000` | 内建 map 的帧化迭代 + 每元素一次闭包调用 | **4.9 ms** |
-| `string_and_number_mix` | 200 次 `number->string`（BigInt→十进制）+ `string-append` | **661 µs** |
-| `reader_r5rs_tests_scm` | reader 把整个 chibi 套件（~10 KB、524 行）读成 datum | **231 µs** |
+| `fib_recursion_20` | `(fib 20)` 普通递归：帧分配 + 环境创建 + BigInt 加法，约 2.2 万次调用 | **26.3 ms**（≈ 0.84M 调用/s） |
+| `tail_loop_100k` | 10 万次 named-let 尾调用：TCO 路径稳态成本；同时证明常数栈（否则会爆栈） | **174.6 ms**（≈ 0.57M 迭代/s） |
+| `map_over_1000` | 内建 map 的帧化迭代 + 每元素一次闭包调用 | **2.49 ms** |
+| `string_and_number_mix` | 200 次 `number->string`（BigInt→十进制）+ `string-append` | **523 µs** |
+| `reader_r5rs_tests_scm` | reader 把整个 chibi 套件（~10 KB、524 行）读成 datum | **240 µs** |
 
-历史对照（首次接入 CI 时的参考值，同机 2026-08-30 早些时候）：
-fib 30.1 ms / tail 214 ms / map 4.6 ms / mix 790 µs / reader 246 µs——
-与现值一致，性能无回归。
+历史对照（同机 criterion 基线对比）：
+
+- 2026-09-09 resume 原地化优化（弹帧 `Rc::try_unwrap` 独占即 move，
+  见 architecture.md）：fib 29.7→26.3 ms（−11%）、tail 202→175 ms
+  （−14%）、map 4.40→2.49 ms（−43%，O(n²) 克隆消除的主战场）、
+  mix 604→523 µs（−12%）、reader 244→240 µs（对照组，无实质变化）。
+- 首次接入 CI 时的参考值（2026-08-30）：fib 30.1 ms / tail 214 ms /
+  map 4.6 ms / mix 790 µs / reader 246 µs。
 
 ## 实战程序耗时（tests/scm/programs/）
 
@@ -67,8 +72,9 @@ fib 30.1 ms / tail 214 ms / map 4.6 ms / mix 790 µs / reader 246 µs——
 
 - **每次闭包调用都重新扫描 body**（内部 define/宏检查）——正确性
   优先的常数开销，fib/tail 用例里占大头。
-- **参数求值帧逐元素克隆 Vec**：persistent 续延语义（call/cc 多射
-  重入）优先于分配效率。
+- **参数求值帧每步重建一个帧对象**：persistent 续延语义（call/cc
+  多射重入）要求被捕获的帧不可变；字段数据已不逐步克隆（弹帧
+  `Rc::try_unwrap` 独占即 move），剩下的是每步一次的 Rc 帧分配。
 - **所有精确整数都是 BigInt**：小整数也走堆分配；没有小整数内联。
 - **字符串按字符索引 O(n)**：`string-ref`/`string-set!` 如此。
 - 求值器是 tree-walking：没有编译、没有内联缓存、没有 JIT。

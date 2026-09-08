@@ -261,3 +261,54 @@ fn map_regression() {
         "done"
     );
 }
+
+// ---------------------------------------------------------------------------
+// resume 原地化优化（Rc::try_unwrap）的共享帧路径回归
+//
+// 被捕获续延引用的帧 refcount>1，resume 必须走克隆路径，快照永不被原地
+// 修改。下面的用例把帧（ArgDone/Map 的 collected）压进共享路径后多次、
+// 交错重入，断言每次重入都从捕获时的世界重新出发，collected 不被累积污染。
+
+/// 参数求值中间捕获：捕获时 ArgDone.collected=[1]，多次重入后快照里的
+/// collected 仍必须是 [1]（若被原地改，第二次重入会算出 (+ 1 20 30 100)）。
+#[test]
+fn shared_argdone_frame_survives_multi_shot_reentry() {
+    let out = run(&[
+        "(define k #f)",
+        "(define r (+ 1 (call/cc (lambda (c) (set! k c) 10)) 100))",
+        "r",
+        "(k 20)",
+        "r",
+        "(k 30)",
+        "r",
+        "(k 20)",
+        "r",
+    ]);
+    assert_eq!(out[2], "111");
+    assert_eq!(out[4], "121");
+    assert_eq!(out[6], "131");
+    assert_eq!(out[8], "121");
+}
+
+/// map 中间捕获：k_i 共享 collected=[1..i-1] 的 Map 帧。多次、交错重入，
+/// 每次结果都必须从各自快照重建，不互相污染。（续延存 vector 而非 list：
+/// 重入会重跑捕获点之后的元素、重新捕获后面的续延，vector 下标按元素
+/// 寻址才能稳定取到原快照。）
+#[test]
+fn shared_map_frame_survives_interleaved_reentry() {
+    let out = run(&[
+        "(define ks (make-vector 3 #f))",
+        "(define r (map (lambda (x) (call/cc (lambda (k) (vector-set! ks (- x 1) k) x))) '(1 2 3)))",
+        "r",
+        "((vector-ref ks 1) 'a)", // k2: collected=[1]
+        "r",
+        "((vector-ref ks 1) 'c)", // k2 再次: 仍是 collected=[1]，不是 [1 a]
+        "r",
+        "((vector-ref ks 0) 'b)", // k1: collected=[]
+        "r",
+    ]);
+    assert_eq!(out[2], "(1 2 3)");
+    assert_eq!(out[4], "(1 a 3)");
+    assert_eq!(out[6], "(1 c 3)");
+    assert_eq!(out[8], "(b 2 3)");
+}

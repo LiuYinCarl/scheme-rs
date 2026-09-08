@@ -49,7 +49,6 @@ file-exists? delete-file pretty-print trace untrace require` 与
 | **`char-ready?`** | 恒 `#t`。 |
 | **`with-input-from-file`/`with-output-to-file` 的重入** | 端口在动态逃逸/重入时通过 dynamic-wind 钩子正确恢复；但在其中捕获的续延被重入时，PortLeave 已把端口关闭（PortEnter 只恢复 current-port 绑定，不重新打开文件），重入的动态范围里再读写该端口会失败（R5RS 对此未作规定，本实现选择在逃逸时关闭）。 |
 | **求值出错与 dynamic-wind** | 求值中途出错时机器已不可继续，Scheme 写的 `dynamic-wind` after thunk **不会**执行；但原生端口钩子（`with-input-from-file`/`with-output-to-file` 的端口恢复与文件关闭）会补执行，避免出错后 current port 仍指向出错文件、状态泄漏到后续求值。 |
-| **嵌套 `run()` 的续延截断** | quasiquote 的 unquote 求值与 `eval` 内建过程都是在一台独立的 Machine（cont/winds 为空）上嵌套求值实现的。在其中捕获的 call/cc 续延不含外层续延栈与 dynamic-wind 节点：逃逸不触发外层 dynamic-wind 的 after，重入也只发生在内层世界，与标准语义有偏差（R5RS 对 `eval` 与调用点续延的交互本就未作规定；quasiquote 内进行续延跳转的代码极为罕见）。 |
 | **`case` 脱糖依赖 `memv`** | `case` 脱糖成 `(if (memv k '(datums...)) ...)`，若用户局部重定义了 `memv`，`case` 会用到它（理论上应引用定义处绑定；实际影响几乎为零）。 |
 | **宏生成宏的深度** | rename 锚定单层 def_env；aux literal（`else` 等）经 rename 链回退到根符号比较后宏生成宏可正常工作，但更刁钻的合成宏没有完整语法对象系统的保证（已知局限，见 syntax-rules.md）。 |
 | **"`is an error`" 情形选择报错** | R5RS 只说 "is an error" 而未强制诊断的若干情形，本实现选择在定义期/调用期报错：重复形参（`(lambda (x x) x)`，含 rest 与定参重名）、let/letrec/named-let 的重复绑定名（let* 因嵌套语义允许重名）、`map`/`for-each` 多表不等长（R5RS 要求等长）、非法 syntax-rules pattern（见上）。 |
@@ -66,9 +65,12 @@ file-exists? delete-file pretty-print trace untrace require` 与
 - **每次闭包调用都重新扫描 body**（`prepare_body`，查内部 define 与
   宏展开）——每次调用有常数开销，换来实现简单与语义正确（内部
   define 的 letrec 语义）。可做展开缓存，暂未做。
-- **参数求值帧逐元素克隆 Vec**（ArgDone），persistent 语义优先于
+- **参数求值帧每步重建一个帧对象**（ArgDone），persistent 语义优先于
   分配效率；`map` 同理（call/cc 安全优先，pitfall 末尾的
   "call/cc safe, but probably not tail recursive" 信息即由此而来）。
+  字段数据（collected/pending/rest 等 Vec）不再逐步克隆：弹帧时
+  `Rc::try_unwrap` 独占即 move，仅被捕获续延共享的帧才克隆（见
+  architecture.md "续延帧链表为什么是 persistent 的"）。
 - **BigInt 算术**：所有精确整数都是无界 BigInt，小整数也走堆分配
   ——正确性优先，未做小整数内联优化。
 - **字符串按 UTF-8 Rust String 存储**，`string-ref`/`string-set!` 按

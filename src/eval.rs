@@ -14,10 +14,12 @@
 //!    后续求值破坏。
 //!
 //! 做法：机器状态 = 当前 State + 一条显式的续延帧链表（`Cont`）。帧链表
-//! 是 persistent（不可变共享）结构：resume 一个帧时并不原地修改它，而是
-//! 克隆其中的数据、构造新帧压回栈上。因此"捕获续延"只需保存当前栈指针
-//! （Rc 克隆，O(1)），"调用续延"只需把整根栈指针换回去；同一份续延可以
-//! 被多次、交错地重入（pitfall 7.1–7.4 依赖这一点）。
+//! 是 persistent（不可变共享）结构：被续延快照引用的帧永远不被修改。
+//! run 弹帧时用 `Rc::try_unwrap` 区分——refcount==1（无快照引用，常见
+//! 路径）按值取出帧数据、move 字段重建新帧，零克隆；refcount>1（帧被
+//! 捕获的续延共享）整帧克隆一次后走同一逻辑。因此"捕获续延"只需保存
+//! 当前栈指针（Rc 克隆，O(1)），"调用续延"只需把整根栈指针换回去；
+//! 同一份续延可以被多次、交错地重入（pitfall 7.1–7.4 依赖这一点）。
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -168,6 +170,9 @@ fn wind_diff(cur: &WindList, tgt: &WindList) -> (Vec<Rc<DynWind>>, Vec<Rc<DynWin
     (afters, befores)
 }
 
+/// 帧种类。derive(Clone) 服务于 resume 的双路径：弹帧时 `Rc::try_unwrap`
+/// 失败（帧被捕获的续延共享）才整帧克隆，走与原地化路径相同的逻辑。
+#[derive(Clone)]
 pub enum ContKind {
     If {
         conseq: Value,
@@ -256,6 +261,27 @@ pub enum ContKind {
     TraceReturn {
         depth: usize,
     },
+    /// quasiquote 模板构造：car（splice 时是 ,@ 表达式的值）已就绪，
+    /// 保存它、继续构造 cdr 模板。
+    QuasiCar {
+        d: Value,
+        depth: usize,
+        env: Rc<Env>,
+        splice: bool,
+    },
+    /// quasiquote 模板构造：cdr 已就绪，与保存的 car 合并
+    /// （splice 时是 qq_append，否则 cons）。
+    QuasiCdr {
+        head: Value,
+        splice: bool,
+    },
+    /// quasiquote 模板构造：depth>1 的 unquote/quasiquote/unquote-splicing，
+    /// 给构造结果包回标签符号（`(tag <v>)`）。
+    QuasiWrap {
+        tag: Value,
+    },
+    /// quasiquote 模板构造：列表结果转回向量（须仍是 proper list）。
+    QuasiVec,
 }
 
 pub enum State {
@@ -310,8 +336,22 @@ pub fn run(state: State) -> Result<Value, String> {
             State::Return(v) => match m.cont.take() {
                 None => return Ok(v),
                 Some(frame) => {
-                    m.cont = frame.parent.clone();
-                    resume(&mut m, &frame.kind, v)
+                    // 双路径弹帧：refcount==1 说明没有任何存活的续延快照
+                    // 引用该帧（常见路径），按值取出 ContKind，resume 直接
+                    // move 字段重建新帧，零克隆；否则帧被捕获的续延共享，
+                    // 整帧克隆一次后走同一逻辑，快照数据永远不被修改——
+                    // persistent 语义在两条路径上完全一致。
+                    let kind = match Rc::try_unwrap(frame) {
+                        Ok(f) => {
+                            m.cont = f.parent;
+                            f.kind
+                        }
+                        Err(f) => {
+                            m.cont = f.parent.clone();
+                            f.kind.clone()
+                        }
+                    };
+                    resume(&mut m, kind, v)
                 }
             },
             State::Apply(p, args) => apply(&mut m, p, args),
@@ -389,6 +429,16 @@ fn frame_label(kind: &ContKind) -> String {
         ContKind::ClosePortAfter { .. } => "port cleanup".into(),
         ContKind::GetOutputString { .. } => "get-output-string".into(),
         ContKind::TraceReturn { .. } => "trace".into(),
+        ContKind::QuasiCar { splice, .. } => {
+            if *splice {
+                "quasiquote: unquote-splicing".into()
+            } else {
+                "quasiquote: pair".into()
+            }
+        }
+        ContKind::QuasiCdr { .. } => "quasiquote: pair rest".into(),
+        ContKind::QuasiWrap { .. } => "quasiquote: nested".into(),
+        ContKind::QuasiVec => "quasiquote: vector".into(),
     }
 }
 
@@ -476,33 +526,35 @@ fn seq(m: &mut Machine, forms: Vec<Value>, env: Rc<Env>) -> State {
     }
 }
 
-fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
+/// resume 接收 owned ContKind（见 run 的 Return 分支）：所有字段按需
+/// move，重建帧时不再克隆 collected/pending/rest 等 Vec。
+fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
     match kind {
         ContKind::If { conseq, alt, env } => {
             if v.is_truthy() {
-                Ok(State::Eval(conseq.clone(), env.clone()))
+                Ok(State::Eval(conseq, env))
             } else {
                 match alt {
-                    Some(a) => Ok(State::Eval(a.clone(), env.clone())),
+                    Some(a) => Ok(State::Eval(a, env)),
                     None => Ok(State::Return(Value::Unspecified)),
                 }
             }
         }
-        ContKind::Begin { rest, env } => Ok(seq(m, rest.clone(), env.clone())),
+        ContKind::Begin { rest, env } => Ok(seq(m, rest, env)),
         ContKind::Define { name, env } => {
-            env.define(*name, v);
+            env.define(name, v);
             Ok(State::Return(Value::Unspecified))
         }
-        ContKind::Set { name, env } => match lookup_var(env, *name) {
+        ContKind::Set { name, env } => match lookup_var(&env, name) {
             Some(loc) => {
                 *loc.borrow_mut() = v;
                 Ok(State::Return(Value::Unspecified))
             }
-            None => Err(format!("set!: {}", crate::value::unbound_msg(*name))),
+            None => Err(format!("set!: {}", crate::value::unbound_msg(name))),
         },
         ContKind::TraceReturn { depth } => {
             // 被跟踪过程返回：打印结果后原样透传给下一帧
-            println!("{}{}", "| ".repeat(*depth), write_to_string(&v));
+            println!("{}{}", "| ".repeat(depth), write_to_string(&v));
             Ok(State::Return(v))
         }
         ContKind::OpDone { operands, env } => {
@@ -510,7 +562,7 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
             if operands.is_empty() {
                 Ok(State::Apply(proc, vec![]))
             } else {
-                let mut ops = operands.clone();
+                let mut ops = operands;
                 let first = ops.remove(0);
                 m.push(ContKind::ArgDone {
                     proc,
@@ -518,86 +570,88 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
                     pending: ops,
                     env: env.clone(),
                 });
-                Ok(State::Eval(first, env.clone()))
+                Ok(State::Eval(first, env))
             }
         }
         ContKind::ArgDone {
             proc,
-            collected,
+            mut collected,
             pending,
             env,
         } => {
-            let mut collected = collected.clone();
             collected.push(v);
             if pending.is_empty() {
-                Ok(State::Apply(proc.clone(), collected))
+                Ok(State::Apply(proc, collected))
             } else {
-                let mut pend = pending.clone();
+                let mut pend = pending;
                 let next = pend.remove(0);
                 m.push(ContKind::ArgDone {
-                    proc: proc.clone(),
+                    proc,
                     collected,
                     pending: pend,
                     env: env.clone(),
                 });
-                Ok(State::Eval(next, env.clone()))
+                Ok(State::Eval(next, env))
             }
         }
         ContKind::And { rest, env } => {
             if !v.is_truthy() {
                 Ok(State::Return(Value::Bool(false)))
-            } else if rest.len() == 1 {
-                Ok(State::Eval(rest[0].clone(), env.clone()))
             } else {
-                let mut r = rest.clone();
+                let mut r = rest;
                 let next = r.remove(0);
-                m.push(ContKind::And {
-                    rest: r,
-                    env: env.clone(),
-                });
-                Ok(State::Eval(next, env.clone()))
+                if r.is_empty() {
+                    Ok(State::Eval(next, env))
+                } else {
+                    m.push(ContKind::And {
+                        rest: r,
+                        env: env.clone(),
+                    });
+                    Ok(State::Eval(next, env))
+                }
             }
         }
         ContKind::Or { rest, env } => {
             if v.is_truthy() {
                 Ok(State::Return(v))
-            } else if rest.len() == 1 {
-                Ok(State::Eval(rest[0].clone(), env.clone()))
             } else {
-                let mut r = rest.clone();
+                let mut r = rest;
                 let next = r.remove(0);
-                m.push(ContKind::Or {
-                    rest: r,
-                    env: env.clone(),
-                });
-                Ok(State::Eval(next, env.clone()))
+                if r.is_empty() {
+                    Ok(State::Eval(next, env))
+                } else {
+                    m.push(ContKind::Or {
+                        rest: r,
+                        env: env.clone(),
+                    });
+                    Ok(State::Eval(next, env))
+                }
             }
         }
         ContKind::BodyInit {
-            temps,
+            mut temps,
             pending,
             locs,
             body,
             env,
         } => {
-            let mut temps = temps.clone();
             temps.push(v);
             if pending.is_empty() {
                 for (loc, val) in locs.iter().zip(temps) {
                     *loc.borrow_mut() = val;
                 }
-                Ok(seq(m, body.clone(), env.clone()))
+                Ok(seq(m, body, env))
             } else {
-                let mut pend = pending.clone();
+                let mut pend = pending;
                 let next = pend.remove(0);
                 m.push(ContKind::BodyInit {
                     temps,
                     pending: pend,
-                    locs: locs.clone(),
-                    body: body.clone(),
+                    locs,
+                    body,
                     env: env.clone(),
                 });
-                Ok(State::Eval(next, env.clone()))
+                Ok(State::Eval(next, env))
             }
         }
         ContKind::DynWindBefore {
@@ -605,13 +659,10 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
             thunk,
             after,
         } => {
-            let wind = Rc::new(DynWind {
-                before: before.clone(),
-                after: after.clone(),
-            });
+            let wind = Rc::new(DynWind { before, after });
             m.winds = wind_push(wind.clone(), &m.winds);
             m.push(ContKind::DynWindBody { wind });
-            Ok(State::Apply(thunk.clone(), vec![]))
+            Ok(State::Apply(thunk, vec![]))
         }
         ContKind::DynWindBody { wind } => {
             // leave the dynamic extent
@@ -619,7 +670,7 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
                 // 弹出的必须正是本帧对应的 wind；不匹配说明 wind 链与续延栈
                 // 已脱节（dynamic-wind 动态环境恢复的 invariant 被破坏）。
                 debug_assert!(
-                    Rc::ptr_eq(&n.wind, wind),
+                    Rc::ptr_eq(&n.wind, &wind),
                     "DynWindBody: winds stack out of sync"
                 );
                 m.winds = n.parent.clone();
@@ -627,7 +678,7 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
             m.push(ContKind::DynWindAfter { value: v });
             Ok(apply_hook(&wind.after))
         }
-        ContKind::DynWindAfter { value } => Ok(State::Return(value.clone())),
+        ContKind::DynWindAfter { value } => Ok(State::Return(value)),
         ContKind::WindSteps {
             steps,
             value,
@@ -636,15 +687,15 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
             if steps.is_empty() {
                 m.cont = target.cont.clone();
                 m.winds = target.winds.clone();
-                Ok(State::Return(value.clone()))
+                Ok(State::Return(value))
             } else {
-                let mut steps = steps.clone();
+                let mut steps = steps;
                 let (hook, w) = steps.remove(0);
                 m.winds = w;
                 m.push(ContKind::WindSteps {
                     steps,
-                    value: value.clone(),
-                    target: target.clone(),
+                    value,
+                    target,
                 });
                 Ok(apply_hook(&hook))
             }
@@ -661,28 +712,27 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
         ContKind::Map {
             f,
             lists,
-            collected,
+            mut collected,
         } => {
-            let mut collected = collected.clone();
             collected.push(v);
-            advance_map(m, f, lists, collected, true)
+            advance_map(m, &f, &lists, collected, true)
         }
-        ContKind::ForEach { f, lists } => advance_map(m, f, lists, vec![], false),
-        ContKind::CallWithValues { consumer } => match &v {
-            Value::Values(xs) => Ok(State::Apply(consumer.clone(), xs.as_ref().clone())),
-            _ => Ok(State::Apply(consumer.clone(), vec![v])),
+        ContKind::ForEach { f, lists } => advance_map(m, &f, &lists, vec![], false),
+        ContKind::CallWithValues { consumer } => match v {
+            Value::Values(xs) => Ok(State::Apply(consumer, xs.as_ref().clone())),
+            _ => Ok(State::Apply(consumer, vec![v])),
         },
         ContKind::Load { rest, env } => {
             if rest.is_empty() {
                 Ok(State::Return(v))
             } else {
-                let mut r = rest.clone();
+                let mut r = rest;
                 let next = r.remove(0);
                 m.push(ContKind::Load {
                     rest: r,
                     env: env.clone(),
                 });
-                Ok(State::Eval(next, env.clone()))
+                Ok(State::Eval(next, env))
             }
         }
         ContKind::ClosePortAfter { port } => {
@@ -692,6 +742,27 @@ fn resume(m: &mut Machine, kind: &ContKind, v: Value) -> Result<State, String> {
         ContKind::GetOutputString { port } => {
             let s = port.get_output_string()?;
             Ok(State::Return(Value::Str(Rc::new(RefCell::new(s)))))
+        }
+        ContKind::QuasiCar {
+            d,
+            depth,
+            env,
+            splice,
+        } => {
+            m.push(ContKind::QuasiCdr { head: v, splice });
+            kick_quasi(m, &d, depth, &env)
+        }
+        ContKind::QuasiCdr { head, splice } => {
+            if splice {
+                Ok(State::Return(qq_append(&head, v)?))
+            } else {
+                Ok(State::Return(cons(head, v)))
+            }
+        }
+        ContKind::QuasiWrap { tag } => Ok(State::Return(vl(vec![tag, v]))),
+        ContKind::QuasiVec => {
+            let items = proper_list(&v).ok_or_else(|| "bad vector quasiquote".to_string())?;
+            Ok(State::Return(Value::Vector(Rc::new(RefCell::new(items)))))
         }
     }
 }
@@ -1210,8 +1281,7 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
             if args.len() != 1 {
                 return Err("quasiquote: malformed".into());
             }
-            let v = quasiquote(&args[0], 1, &env)?;
-            Ok(State::Return(v))
+            kick_quasi(m, &args[0], 1, &env)
         }
         "define-syntax" => {
             do_define_syntax(&args, &env)?;
@@ -1623,8 +1693,15 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
 
 // ---------------------------------------------------------------------------
 // Quasiquote
+//
+// 模板构造被压平成求值机帧（QuasiCar/QuasiCdr/QuasiWrap/QuasiVec），
+// depth==1 的 unquote/unquote-splicing 表达式在**当前机器的续延之下**求值，
+// 而不是在 cont/winds 为空的独立 Machine 里嵌套 run。因此其中 call/cc
+// 捕获的续延天然包含模板重建帧与外层 dynamic-wind 节点：重入时模板构造
+// 随续延恢复而重做（值回填进模板），逃逸也正常触发 dynamic-wind 的
+// after/before。模板只是数据时 kick 直接返回 State::Return，不压帧。
 
-fn quasiquote(t: &Value, depth: usize, env: &Rc<Env>) -> Result<Value, String> {
+fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result<State, String> {
     match t {
         Value::Pair(p) => {
             let (a, d) = {
@@ -1637,9 +1714,12 @@ fn quasiquote(t: &Value, depth: usize, env: &Rc<Env>) -> Result<Value, String> {
                         list_to_vec(&d).ok_or_else(|| "unquote: circular".to_string())?;
                     if xs.len() == 1 && tail.is_nil() {
                         if depth == 1 {
-                            return run(State::Eval(xs[0].clone(), env.clone()));
+                            // 模板的值就是这个表达式的值：直接在当前续延下
+                            // 求值（尾位置，不压帧）。
+                            return Ok(State::Eval(xs[0].clone(), env.clone()));
                         }
-                        return Ok(vl(vec![vs("unquote"), quasiquote(&xs[0], depth - 1, env)?]));
+                        m.push(ContKind::QuasiWrap { tag: vs("unquote") });
+                        return kick_quasi(m, &xs[0], depth - 1, env);
                     }
                     return Err("unquote: malformed".into());
                 }
@@ -1647,10 +1727,10 @@ fn quasiquote(t: &Value, depth: usize, env: &Rc<Env>) -> Result<Value, String> {
                     let (xs, tail) =
                         list_to_vec(&d).ok_or_else(|| "quasiquote: circular".to_string())?;
                     if xs.len() == 1 && tail.is_nil() {
-                        return Ok(vl(vec![
-                            vs("quasiquote"),
-                            quasiquote(&xs[0], depth + 1, env)?,
-                        ]));
+                        m.push(ContKind::QuasiWrap {
+                            tag: vs("quasiquote"),
+                        });
+                        return kick_quasi(m, &xs[0], depth + 1, env);
                     }
                     return Err("quasiquote: malformed".into());
                 }
@@ -1665,33 +1745,38 @@ fn quasiquote(t: &Value, depth: usize, env: &Rc<Env>) -> Result<Value, String> {
                         let (xs, tail) = list_to_vec(&ad)
                             .ok_or_else(|| "unquote-splicing: circular".to_string())?;
                         if xs.len() == 1 && tail.is_nil() {
+                            m.push(ContKind::QuasiCar {
+                                d,
+                                depth,
+                                env: env.clone(),
+                                splice: depth == 1,
+                            });
                             if depth == 1 {
-                                let spliced = run(State::Eval(xs[0].clone(), env.clone()))?;
-                                let rest = quasiquote(&d, depth, env)?;
-                                return qq_append(&spliced, rest);
+                                return Ok(State::Eval(xs[0].clone(), env.clone()));
                             }
-                            let rebuilt = vl(vec![
-                                vs("unquote-splicing"),
-                                quasiquote(&xs[0], depth - 1, env)?,
-                            ]);
-                            return Ok(cons(rebuilt, quasiquote(&d, depth, env)?));
+                            m.push(ContKind::QuasiWrap {
+                                tag: vs("unquote-splicing"),
+                            });
+                            return kick_quasi(m, &xs[0], depth - 1, env);
                         }
                         return Err("unquote-splicing: malformed".into());
                     }
                 }
             }
-            Ok(cons(
-                quasiquote(&a, depth, env)?,
-                quasiquote(&d, depth, env)?,
-            ))
+            m.push(ContKind::QuasiCar {
+                d,
+                depth,
+                env: env.clone(),
+                splice: false,
+            });
+            kick_quasi(m, &a, depth, env)
         }
         Value::Vector(items) => {
             let as_list = list_from_vec(items.borrow().clone());
-            let q = quasiquote(&as_list, depth, env)?;
-            let v = proper_list(&q).ok_or_else(|| "bad vector quasiquote".to_string())?;
-            Ok(Value::Vector(Rc::new(RefCell::new(v))))
+            m.push(ContKind::QuasiVec);
+            kick_quasi(m, &as_list, depth, env)
         }
-        _ => Ok(t.clone()),
+        _ => Ok(State::Return(t.clone())),
     }
 }
 

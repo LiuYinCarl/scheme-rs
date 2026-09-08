@@ -1189,8 +1189,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 Value::Env(e) => e.clone(),
                 _ => return Err("eval: not an environment specifier".into()),
             };
-            let v = crate::eval::run(State::Eval(args[0].clone(), env))?;
-            ret(v)
+            // 在当前续延下求值（尾位置，不压帧）：被 eval 的表达式里 call/cc
+            // 捕获的续延包含调用点的续延栈与 dynamic-wind 节点，不再被
+            // 嵌套 run 截断。
+            Ok(State::Eval(args[0].clone(), env))
         }
         "scheme-report-environment" | "null-environment" => {
             // R5RS 要求带版本号参数；返回完整交互环境是文档已承认的偏差
