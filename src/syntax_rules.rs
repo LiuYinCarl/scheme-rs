@@ -6,7 +6,8 @@
 //! 展开一个宏分三步：
 //! 1. 模式匹配（match_pat/match_seq）：把使用处 form 按 pattern 的结构
 //!    分解，收集"模式变量 → 匹配到的子形式"的绑定。字面量按
-//!    free-identifier=? 比较（看绑定而不是名字），`_` 匹配一切。
+//!    free-identifier=? 比较（看绑定而不是名字），`_` 匹配一切，
+//!    其余 datum 模式按 equal? 比较（R5RS 4.3.2）。
 //! 2. ellipsis：模式里 `x ...` 表示 x 可重复，匹配结果是每层 ellipsis
 //!    套一层的 Match::Many 树；零次重复也必须把模式变量绑定为空序列
 //!    （否则模板里的 `x ...` 会找不到变量）。模板里 `x ...`（可多个
@@ -19,28 +20,38 @@
 //! 辅助语法（else、=>、unquote、ellipsis 本身）在使用处被重新绑定后就
 //! 失去特殊含义，判定方式是 env.rs 的 aux_name：沿重命名链找回原始
 //! 名字，同时确认它在当前环境没有被局部绑定。
+//!
+//! pattern 的合法性（重复模式变量、同层多个 ellipsis、ellipsis/`_` 混入
+//! literals 等，R5RS 均规定为 error）在 parse_transformer 定义期一次性
+//! 校验，而不是留到匹配期静默错切或展开期报诡异错误。
 
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use crate::env::{free_id_eq, is_locally_bound, Env, Meaning};
+use crate::env::{free_id_eq, resolve, Env, Meaning};
 use crate::printer::write_to_string;
-use crate::value::{cons, intern, list_to_vec, rename_sym, scm_eqv, sym_str, Sym, Value};
+use crate::value::{
+    cons, get_rename, intern, list_to_vec, rename_sym, scm_equal, sym_str, Sym, Value,
+};
 
 pub struct Transformer {
     pub ellipsis: Sym,
     pub literals: Vec<Sym>,
     pub rules: Vec<(Value, Value)>,
     pub def_env: Rc<Env>,
+    /// `_` 的 intern 缓存：匹配热路径上不再每次哈希字符串。
+    underscore: Sym,
 }
 
 #[derive(Clone)]
 enum Match {
     One(Value),
-    Many(Vec<Match>),
+    /// 每层 ellipsis 套一层；子节点用 Rc 共享，expand_ell 按索引投影时
+    /// 只复制指针，避免每轮迭代深拷贝整棵 Match 树。
+    Many(Vec<Rc<Match>>),
 }
 
-type Bindings = HashMap<Sym, Match>;
+type Bindings = HashMap<Sym, Rc<Match>>;
 
 /// 模式匹配的只读上下文：使用处环境 + 生效的 ellipsis 标识符。
 struct MatchCtx<'a> {
@@ -66,10 +77,19 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
     }
     let lit_list = crate::value::proper_list(&items[idx])
         .ok_or_else(|| "syntax-rules: bad literals".to_string())?;
+    let underscore = intern("_");
     let mut literals = Vec::new();
     for l in lit_list {
         match l {
-            Value::Symbol(s) => literals.push(s),
+            Value::Symbol(s) => {
+                if s == ellipsis {
+                    return Err("syntax-rules: ellipsis cannot be a literal".into());
+                }
+                if s == underscore {
+                    return Err("syntax-rules: _ cannot be a literal".into());
+                }
+                literals.push(s);
+            }
             _ => return Err("syntax-rules: literal must be identifier".into()),
         }
     }
@@ -82,12 +102,18 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
         }
         rules.push((rule[0].clone(), rule[1].clone()));
     }
-    Ok(Rc::new(Transformer {
+    let t = Rc::new(Transformer {
         ellipsis,
         literals,
         rules,
         def_env: def_env.clone(),
-    }))
+        underscore,
+    });
+    // 定义期校验每条 pattern，非法 pattern 在此明确报错
+    for (pat, _) in &t.rules {
+        t.validate_rule_pattern(pat)?;
+    }
+    Ok(t)
 }
 
 fn split_list(v: &Value) -> (Vec<Value>, Value) {
@@ -97,30 +123,55 @@ fn split_list(v: &Value) -> (Vec<Value>, Value) {
     }
 }
 
+/// 沿 rename 链回退到根符号。宏生成宏时，内层 syntax-rules 的 aux
+/// literal 是外层宏模板引入的标识符，已被卫生重命名；两个都未绑定的
+/// 标识符要回到各自的原名再比较（上限同 env.rs 的 MAX_RENAME_CHAIN）。
+fn root_sym(s: Sym) -> Sym {
+    let mut cur = s;
+    for _ in 0..1000 {
+        match get_rename(cur) {
+            Some((orig, _)) => cur = orig,
+            None => break,
+        }
+    }
+    cur
+}
+
+/// 字面量按 free-identifier=? 比较；两侧都未绑定时先各自沿 rename 链
+/// 回退到根符号再比 id——否则宏生成宏时，模板引入的 aux literal（已被
+/// 外层宏重命名）永远匹配不上使用处的原始符号。
+fn literal_eq(s1: Sym, env1: &Rc<Env>, s2: Sym, env2: &Rc<Env>) -> bool {
+    if matches!(resolve(env1, s1), Meaning::Unbound)
+        && matches!(resolve(env2, s2), Meaning::Unbound)
+    {
+        return root_sym(s1) == root_sym(s2);
+    }
+    free_id_eq(s1, env1, s2, env2)
+}
+
 impl Transformer {
     /// Decide whether the ellipsis identifier is effective at the use site.
     /// If the user has locally rebound it, it loses its special meaning.
     fn effective_ellipsis(&self, use_env: &Rc<Env>) -> Option<Sym> {
-        if is_locally_bound(use_env, &sym_str(self.ellipsis)) {
-            None
-        } else {
-            Some(self.ellipsis)
+        match resolve(use_env, self.ellipsis) {
+            Meaning::Var(_) | Meaning::Macro(_) => None,
+            _ => Some(self.ellipsis),
         }
     }
 
     fn match_pat(&self, pat: &Value, form: &Value, b: &mut Bindings, ctx: &MatchCtx) -> bool {
         match pat {
             Value::Symbol(s) => {
-                if *s == intern("_") {
+                if *s == self.underscore {
                     return true;
                 }
                 if self.literals.contains(s) {
                     if let Value::Symbol(fs) = form {
-                        return free_id_eq(*s, &self.def_env, *fs, ctx.use_env);
+                        return literal_eq(*s, &self.def_env, *fs, ctx.use_env);
                     }
                     return false;
                 }
-                b.insert(*s, Match::One(form.clone()));
+                b.insert(*s, Rc::new(Match::One(form.clone())));
                 true
             }
             Value::Nil => matches!(form, Value::Nil),
@@ -140,7 +191,8 @@ impl Transformer {
                 };
                 self.match_seq(&pats, &forms, &rest_pat, &rest_form, b, ctx)
             }
-            _ => scm_eqv(pat, form),
+            // datum 模式按 equal? 比较（R5RS 4.3.2），字符串等才能匹配
+            _ => scm_equal(pat, form),
         }
     }
 
@@ -163,7 +215,7 @@ impl Transformer {
         });
         if let Some(pos) = ell_pos {
             let after = &pats[pos + 2..];
-            // `after` must not contain further top-level ellipses (unsupported)
+            // 同层第二个 ellipsis 在 parse_transformer 已被拒绝，这里至多一个
             if forms.len() < pos + after.len() {
                 return false;
             }
@@ -194,15 +246,18 @@ impl Transformer {
                 }
             }
             for k in keys {
-                let collected: Vec<Match> = reps
+                let collected: Vec<Rc<Match>> = reps
                     .iter()
                     .map(|bi| {
+                        // 同一子模式每次重复绑定同一组模式变量（匹配过程对
+                        // 给定 pattern 是确定性的），缺 key 只会是内部不变量
+                        // 被破坏，必须显式暴露而不是静默填占位值。
                         bi.get(&k)
                             .cloned()
-                            .unwrap_or(Match::One(Value::Unspecified))
+                            .expect("match_seq: every repetition binds the same pattern variables")
                     })
                     .collect();
-                b.insert(k, Match::Many(collected));
+                b.insert(k, Rc::new(Match::Many(collected)));
             }
             for (j, ap) in after.iter().enumerate() {
                 if !self.match_pat(ap, &forms[pos + n_rep + j], b, ctx) {
@@ -241,7 +296,7 @@ impl Transformer {
     fn collect_pat_vars(&self, pat: &Value, ell: Option<Sym>, out: &mut Vec<Sym>) {
         match pat {
             Value::Symbol(s) => {
-                if *s != intern("_")
+                if *s != self.underscore
                     && !self.literals.contains(s)
                     && Some(*s) != ell
                     && !out.contains(s)
@@ -262,6 +317,73 @@ impl Transformer {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// 定义期校验一条 rule 的 pattern：顶层必须是 (keyword sub ...)，
+    /// 逐层检查 ellipsis 用法，并收集模式变量查重（R5RS 规定重复模式
+    /// 变量为 error）。
+    fn validate_rule_pattern(&self, pat: &Value) -> Result<(), String> {
+        if !matches!(pat, Value::Pair(_)) {
+            return Err("syntax-rules: pattern must be a list".into());
+        }
+        let (items, rest) = split_list(pat);
+        let mut vars = HashSet::new();
+        // items[0] 是关键字位，匹配时被忽略，不参与校验
+        self.validate_seq(&items[1..], &rest, &mut vars)
+    }
+
+    fn validate_seq(
+        &self,
+        items: &[Value],
+        rest: &Value,
+        vars: &mut HashSet<Sym>,
+    ) -> Result<(), String> {
+        let mut seen_ellipsis = false;
+        for (i, it) in items.iter().enumerate() {
+            if matches!(it, Value::Symbol(s) if *s == self.ellipsis) {
+                if i == 0 {
+                    return Err("syntax-rules: ellipsis must follow a sub-pattern".into());
+                }
+                if seen_ellipsis {
+                    return Err("syntax-rules: multiple ellipses at the same pattern level".into());
+                }
+                seen_ellipsis = true;
+                continue;
+            }
+            self.validate_pat(it, vars)?;
+        }
+        self.validate_pat(rest, vars)
+    }
+
+    fn validate_pat(&self, pat: &Value, vars: &mut HashSet<Sym>) -> Result<(), String> {
+        match pat {
+            Value::Symbol(s) => {
+                // `_` 与字面量不是模式变量，可以重复出现
+                if *s == self.underscore || self.literals.contains(s) {
+                    return Ok(());
+                }
+                if *s == self.ellipsis {
+                    return Err("syntax-rules: stray ellipsis in pattern".into());
+                }
+                if !vars.insert(*s) {
+                    return Err(format!(
+                        "syntax-rules: duplicate pattern variable {}",
+                        sym_str(*s)
+                    ));
+                }
+                Ok(())
+            }
+            Value::Nil => Ok(()),
+            Value::Pair(_) => {
+                let (items, rest) = split_list(pat);
+                self.validate_seq(&items, &rest, vars)
+            }
+            Value::Vector(v) => {
+                let items = v.borrow().clone();
+                self.validate_seq(&items, &Value::Nil, vars)
+            }
+            _ => Ok(()), // datum 模式
         }
     }
 }
@@ -292,7 +414,7 @@ impl<'a> Expander<'a> {
         match tmpl {
             Value::Symbol(s) => {
                 if let Some(m) = b.get(s) {
-                    return match m {
+                    return match m.as_ref() {
                         Match::One(v) => Ok(v.clone()),
                         Match::Many(_) => Err(format!(
                             "syntax-rules: missing ellipsis for {}",
@@ -324,7 +446,7 @@ impl<'a> Expander<'a> {
                     if let Some(Value::Symbol(q)) = items.first() {
                         let is_quote = !b.contains_key(q)
                             && matches!(
-                                crate::env::resolve(&self.t.def_env, *q),
+                                resolve(&self.t.def_env, *q),
                                 Meaning::Keyword(k) if sym_str(k) == "quote"
                             )
                             && items.len() == 2
@@ -413,7 +535,7 @@ impl<'a> Expander<'a> {
                 write_to_string(item)
             ));
         }
-        let n = match b.get(&vars[0]) {
+        let n = match b.get(&vars[0]).map(|m| m.as_ref()) {
             Some(Match::Many(v)) => v.len(),
             _ => 0,
         };
@@ -422,7 +544,7 @@ impl<'a> Expander<'a> {
         // 其它的绑定（比如长度不同的另一组模式变量）原样透传，不参与
         // 本层下降——否则会对无关绑定按索引取值而误报长度不匹配。
         for var in &vars {
-            if let Some(Match::Many(v)) = b.get(var) {
+            if let Some(Match::Many(v)) = b.get(var).map(|m| m.as_ref()) {
                 if v.len() != n {
                     return Err("syntax-rules: ellipsis length mismatch".to_string());
                 }
@@ -430,18 +552,20 @@ impl<'a> Expander<'a> {
         }
         let mut out = Vec::new();
         for i in 0..n {
-            let mut sub: Bindings = Bindings::new();
+            // 绑定表值是 Rc<Match>，这里每轮只复制指针（O(1)），不再
+            // 深拷贝整棵 Match 树；本轮变量是否参与用 HashSet 查询。
+            let mut sub: Bindings = Bindings::with_capacity(b.len());
             for (key, m) in b {
-                let nm = if vars.contains(key) {
-                    match m {
+                let nm = if seen.contains(key) {
+                    match m.as_ref() {
                         Match::Many(v) => v
                             .get(i)
                             .cloned()
                             .ok_or_else(|| "syntax-rules: ellipsis length mismatch".to_string())?,
-                        one => one.clone(),
+                        _ => Rc::clone(m),
                     }
                 } else {
-                    m.clone()
+                    Rc::clone(m)
                 };
                 sub.insert(*key, nm);
             }
@@ -459,7 +583,7 @@ impl<'a> Expander<'a> {
 fn collect_ell_vars(v: &Value, b: &Bindings, vars: &mut Vec<Sym>, seen: &mut HashSet<Sym>) {
     match v {
         Value::Symbol(s) => {
-            if matches!(b.get(s), Some(Match::Many(_))) && seen.insert(*s) {
+            if matches!(b.get(s).map(|m| m.as_ref()), Some(Match::Many(_))) && seen.insert(*s) {
                 vars.push(*s);
             }
         }
@@ -497,17 +621,4 @@ pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Va
         "syntax-rules: no matching clause for {}",
         write_to_string(form)
     ))
-}
-
-/// Is this form a use of a macro (head resolves to a macro)?
-pub fn macro_head(env: &Rc<Env>, form: &Value) -> Option<(Rc<Transformer>, Sym)> {
-    if let Value::Pair(p) = form {
-        let head = p.borrow().0.clone();
-        if let Value::Symbol(s) = head {
-            if let Meaning::Macro(t) = crate::env::resolve(env, s) {
-                return Some((t, s));
-            }
-        }
-    }
-    None
 }
