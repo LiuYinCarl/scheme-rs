@@ -1362,8 +1362,7 @@ fn free_identifiers(expr: &Value) -> Vec<Sym> {
                     walk(it, bound, out);
                 }
             }
-            Value::Pair(p) => {
-                let _ = p;
+            Value::Pair(_) => {
                 let items = list_to_vec(expr);
                 let items = match items {
                     Some((items, _)) => items,
@@ -3348,7 +3347,6 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
     }
 }
 
-/// Does `t` contain no `quasiquote`/`unquote`/`unquote-splicing` at all?
 /// Push a `QuasiValues` frame for the (R6RS) multi-operand unquote form and
 /// start evaluating its first operand. The frame returns the list of results
 /// (`splicing` controls list concatenation) to the `QuasiCar` already on the
@@ -3407,7 +3405,8 @@ fn quasi_rename(
         Value::Pair(_) => {
             let (items, tail) =
                 list_to_vec(t).ok_or_else(|| "quasisyntax: circular template".to_string())?;
-            // `(... <template>)` escape (nested escapes collapse one level).
+            // `(... <template>)` escape: the subtemplate is copied with
+            // ellipses literal; escapes do not nest (see `expand`).
             if !escape
                 && items.len() == 2
                 && tail.is_nil()
@@ -3454,6 +3453,7 @@ fn quasi_rename(
     }
 }
 
+/// Does `t` contain no `quasiquote`/`unquote`/`unquote-splicing` at all?
 fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String> {
     match t {
         Value::Pair(p) => {

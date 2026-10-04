@@ -227,8 +227,8 @@ pub const MAX_FORCE_DEPTH: u32 = 10_000;
 /// literal (`quote` of a vector datum in R6RS); `vector-set!` must reject
 /// mutation of those with an `&assertion` (report §11.13).
 pub struct VectorObj {
-    pub items: RefCell<Vec<Value>>,
-    pub mutable: std::cell::Cell<bool>,
+    items: RefCell<Vec<Value>>,
+    mutable: std::cell::Cell<bool>,
 }
 
 impl VectorObj {
@@ -236,12 +236,6 @@ impl VectorObj {
         Self {
             items: RefCell::new(items),
             mutable: std::cell::Cell::new(true),
-        }
-    }
-    pub fn literal(items: Vec<Value>) -> Self {
-        Self {
-            items: RefCell::new(items),
-            mutable: std::cell::Cell::new(false),
         }
     }
     /// Inherent `borrow`/`borrow_mut` so existing `.borrow()` call sites keep
@@ -255,14 +249,10 @@ impl VectorObj {
     pub fn is_mutable(&self) -> bool {
         self.mutable.get()
     }
-    pub fn set_mutable(&self, m: bool) {
-        self.mutable.set(m);
+    /// Mark this vector immutable (`quote`d constants in R6RS).
+    pub fn freeze(&self) {
+        self.mutable.set(false);
     }
-}
-
-/// Construct a fresh (mutable) vector value.
-pub fn vector(items: Vec<Value>) -> Value {
-    Value::Vector(Rc::new(VectorObj::new(items)))
 }
 
 /// Recursively mark every vector reachable from `v` as immutable (used by
@@ -276,7 +266,7 @@ pub fn freeze_literals(v: &Value) {
                 if !seen.insert(Rc::as_ptr(&vec) as usize) {
                     continue;
                 }
-                vec.set_mutable(false);
+                vec.freeze();
                 for it in vec.borrow().iter() {
                     stack.push(it.clone());
                 }
