@@ -15,6 +15,7 @@ pub enum PortInner {
         buf: VecDeque<char>,
     },
     Stdout,
+    Stderr,
     FileIn {
         reader: BufReader<File>,
         peeked: Option<Option<char>>,
@@ -58,6 +59,14 @@ impl Port {
     pub fn stdout() -> Rc<Port> {
         Rc::new(Port {
             inner: RefCell::new(PortInner::Stdout),
+            input: false,
+            output: true,
+            transcoder: RefCell::new(None),
+        })
+    }
+    pub fn stderr() -> Rc<Port> {
+        Rc::new(Port {
+            inner: RefCell::new(PortInner::Stderr),
             input: false,
             output: true,
             transcoder: RefCell::new(None),
@@ -269,6 +278,10 @@ impl Port {
                 let out = std::io::stdout();
                 out.lock().write_all(&[b]).map_err(|e| e.to_string())
             }
+            PortInner::Stderr => {
+                let out = std::io::stderr();
+                out.lock().write_all(&[b]).map_err(|e| e.to_string())
+            }
             PortInner::FileOut(w) => w.write_all(&[b]).map_err(|e| e.to_string()),
             _ => Err("put-u8: not an output port".into()),
         }
@@ -305,6 +318,12 @@ impl Port {
                 h.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
                 h.flush().map_err(|e| e.to_string())
             }
+            PortInner::Stderr => {
+                let out = std::io::stderr();
+                let mut h = out.lock();
+                h.write_all(s.as_bytes()).map_err(|e| e.to_string())?;
+                h.flush().map_err(|e| e.to_string())
+            }
             PortInner::FileOut(w) => w.write_all(s.as_bytes()).map_err(|e| e.to_string()),
             PortInner::StringOut(buf) => {
                 buf.push_str(s);
@@ -326,8 +345,62 @@ impl Port {
                 let mut h = out.lock();
                 h.flush().map_err(|e| e.to_string())
             }
+            PortInner::Stderr => {
+                let out = std::io::stderr();
+                let mut h = out.lock();
+                h.flush().map_err(|e| e.to_string())
+            }
             PortInner::FileOut(w) => w.flush().map_err(|e| e.to_string()),
             _ => Ok(()),
+        }
+    }
+
+    /// Whether the port tracks a position usable by `port-position`.
+    pub fn has_port_position(&self) -> bool {
+        matches!(
+            &*self.inner.borrow(),
+            PortInner::StringIn { .. }
+                | PortInner::BytevectorIn { .. }
+                | PortInner::StringOut(_)
+                | PortInner::BytevectorOut(_)
+        )
+    }
+
+    /// Whether `set-port-position!` is supported.
+    pub fn has_set_port_position(&self) -> bool {
+        matches!(
+            &*self.inner.borrow(),
+            PortInner::StringIn { .. } | PortInner::BytevectorIn { .. }
+        )
+    }
+
+    pub fn port_position(&self) -> Result<usize, String> {
+        match &*self.inner.borrow() {
+            PortInner::StringIn { pos, .. } | PortInner::BytevectorIn { pos, .. } => Ok(*pos),
+            PortInner::StringOut(s) => Ok(s.chars().count()),
+            PortInner::BytevectorOut(b) => Ok(b.len()),
+            _ => Err("port-position: not supported for this port".into()),
+        }
+    }
+
+    pub fn set_port_position(&self, p: usize) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::StringIn { chars, pos } => {
+                if p > chars.len() {
+                    return Err("set-port-position!: out of range".into());
+                }
+                *pos = p;
+                Ok(())
+            }
+            PortInner::BytevectorIn { bytes, pos } => {
+                if p > bytes.len() {
+                    return Err("set-port-position!: out of range".into());
+                }
+                *pos = p;
+                Ok(())
+            }
+            _ => Err("set-port-position!: not supported for this port".into()),
         }
     }
 
@@ -449,6 +522,7 @@ fn read_one_char(r: &mut BufReader<File>) -> Option<char> {
 thread_local! {
     static CURRENT_IN: RefCell<Rc<Port>> = RefCell::new(Port::stdin());
     static CURRENT_OUT: RefCell<Rc<Port>> = RefCell::new(Port::stdout());
+    static CURRENT_ERR: RefCell<Rc<Port>> = RefCell::new(Port::stderr());
 }
 
 pub fn current_input() -> Rc<Port> {
@@ -459,10 +533,18 @@ pub fn current_output() -> Rc<Port> {
     CURRENT_OUT.with(|p| p.borrow().clone())
 }
 
+pub fn current_error() -> Rc<Port> {
+    CURRENT_ERR.with(|p| p.borrow().clone())
+}
+
 pub fn set_current_input(p: Rc<Port>) {
     CURRENT_IN.with(|c| *c.borrow_mut() = p);
 }
 
 pub fn set_current_output(p: Rc<Port>) {
     CURRENT_OUT.with(|c| *c.borrow_mut() = p);
+}
+
+pub fn set_current_error(p: Rc<Port>) {
+    CURRENT_ERR.with(|c| *c.borrow_mut() = p);
 }

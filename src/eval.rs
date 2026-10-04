@@ -263,6 +263,9 @@ pub enum ContKind {
     GetOutputString {
         port: Rc<crate::port::Port>,
     },
+    GetOutputBytevector {
+        port: Rc<crate::port::Port>,
+    },
     /// trace 用的透传帧：被跟踪过程返回时打印结果（缩进即调用深度）。
     TraceReturn {
         depth: usize,
@@ -483,6 +486,7 @@ fn frame_label(kind: &ContKind) -> String {
         ContKind::Load { .. } => "load".into(),
         ContKind::ClosePortAfter { .. } => "port cleanup".into(),
         ContKind::GetOutputString { .. } => "get-output-string".into(),
+        ContKind::GetOutputBytevector { .. } => "get-output-bytevector".into(),
         ContKind::TraceReturn { .. } => "trace".into(),
         ContKind::QuasiCar { splice, .. } => {
             if *splice {
@@ -893,6 +897,10 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
         ContKind::GetOutputString { port } => {
             let s = port.get_output_string()?;
             Ok(State::Return(Value::Str(Rc::new(RefCell::new(s)))))
+        }
+        ContKind::GetOutputBytevector { port } => {
+            let b = port.get_output_bytevector()?;
+            Ok(State::Return(Value::Bytevector(Rc::new(RefCell::new(b)))))
         }
         ContKind::QuasiCar {
             d,

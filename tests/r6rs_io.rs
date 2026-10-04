@@ -112,3 +112,76 @@ fn file_input_port_with_transcoder() {
     );
     assert_eq!(ev(&src), "((1 2) foo)");
 }
+
+#[test]
+fn line_and_bulk_readers() {
+    assert_eq!(
+        ev("(get-line (open-string-input-port \"hello\\nworld\\n\"))"),
+        "\"hello\""
+    );
+    assert_eq!(
+        ev("(get-string-all (open-string-input-port \"a\\nb\"))"),
+        "\"a\\nb\""
+    );
+    assert_eq!(
+        ev("(eof-object? (get-string-all (open-string-input-port \"\")))"),
+        "#t"
+    );
+    assert_eq!(
+        ev("(let ((p (open-bytevector-input-port #vu8(1 2 3)))) (bytevector->u8-list (get-bytevector-all p)))"),
+        "(1 2 3)"
+    );
+    // get-string-n! writes into an existing string and returns the count.
+    assert_eq!(
+        ev("(let ((s (make-string 3 #\\x)))
+              (list (get-string-n! (open-string-input-port \"ab\") s 0 3) s))"),
+        "(2 \"abx\")"
+    );
+}
+
+#[test]
+fn output_ports_and_transcoders() {
+    assert_eq!(
+        ev("(call-with-string-output-port (lambda (p) (display \"xy\" p)))"),
+        "\"xy\""
+    );
+    assert_eq!(
+        ev("(call-with-bytevector-output-port (lambda (p) (put-u8 p 65) (put-u8 p 66)))"),
+        "#vu8(65 66)"
+    );
+    assert_eq!(
+        ev("(transcoder-codec (make-transcoder (utf-8-codec) (eol-style none)))"),
+        "utf-8-codec"
+    );
+    assert_eq!(
+        ev("(transcoder-error-handling-mode (make-transcoder (utf-8-codec)))"),
+        "replace"
+    );
+    assert_eq!(ev("(buffer-mode? (buffer-mode block))"), "#t");
+    assert_eq!(
+        ev("(bytevector->string (string->bytevector \"hé\" (native-transcoder)) (native-transcoder))"),
+        "\"hé\""
+    );
+    assert_eq!(ev("(input-port? (standard-input-port))"), "#t");
+}
+
+#[test]
+fn port_positions_on_string_and_bytevector_ports() {
+    assert_eq!(
+        ev("(let ((p (open-string-input-port \"abc\")))
+              (get-char p)
+              (list (port-has-port-position? p) (port-position p)))"),
+        "(#t 1)"
+    );
+    assert_eq!(
+        ev("(let ((p (open-bytevector-input-port #vu8(1 2 3))))
+              (get-u8 p)
+              (set-port-position! p 2)
+              (get-u8 p))"),
+        "3"
+    );
+    assert_eq!(
+        ev("(port-has-set-port-position!? (open-string-input-port \"x\"))"),
+        "#t"
+    );
+}

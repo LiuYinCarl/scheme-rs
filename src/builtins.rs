@@ -344,9 +344,33 @@ pub const PRIMITIVES: &[&str] = &[
     "make-transcoder",
     "transcoder?",
     "native-transcoder",
+    "transcoder-codec",
+    "transcoder-eol-style",
+    "transcoder-error-handling-mode",
     "utf-8-codec",
     "utf-16-codec",
     "latin-1-codec",
+    "native-eol-style",
+    "buffer-mode?",
+    "output-port-buffer-mode",
+    "string->bytevector",
+    "bytevector->string",
+    "standard-input-port",
+    "standard-output-port",
+    "standard-error-port",
+    "current-error-port",
+    "get-line",
+    "get-string-all",
+    "get-string-n!",
+    "get-bytevector-all",
+    "get-bytevector-some",
+    "put-datum",
+    "call-with-string-output-port",
+    "call-with-bytevector-output-port",
+    "port-has-port-position?",
+    "port-has-set-port-position!?",
+    "port-position",
+    "set-port-position!",
     "textual-port?",
     "binary-port?",
     "%%bytevector-port-extract",
@@ -531,6 +555,46 @@ fn is_transcoder(v: &Value) -> bool {
         ),
         Value::Pair(p) => matches!(&p.borrow().0, Value::Symbol(s) if sym_str(*s) == "transcoder"),
         _ => false,
+    }
+}
+
+/// Codec symbol name behind a transcoder value (defaults to UTF-8).
+fn transcoder_codec(v: &Value) -> String {
+    match v {
+        Value::Pair(_) => proper_list(v)
+            .and_then(|l| l.get(1).cloned())
+            .and_then(|c| match c {
+                Value::Symbol(s) => Some(sym_str(s)),
+                _ => None,
+            })
+            .unwrap_or_else(|| "utf-8-codec".to_string()),
+        Value::Symbol(s) => sym_str(*s),
+        _ => "utf-8-codec".to_string(),
+    }
+}
+
+fn encode_with_codec(codec: &str, s: &str) -> Vec<u8> {
+    if codec.starts_with("latin-1") {
+        s.chars()
+            .map(|c| {
+                let u = c as u32;
+                if u <= 0xff {
+                    u as u8
+                } else {
+                    b'?'
+                }
+            })
+            .collect()
+    } else {
+        s.as_bytes().to_vec()
+    }
+}
+
+fn decode_with_codec(codec: &str, bytes: &[u8]) -> String {
+    if codec.starts_with("latin-1") {
+        bytes.iter().map(|&b| b as char).collect()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
     }
 }
 
@@ -2000,6 +2064,218 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 ret(Value::Bytevector(Rc::new(RefCell::new(out))))
             }
+        }
+        "get-line" => {
+            arity(name, &args, 1)?;
+            let p = want_port_in(name, &args[0])?;
+            let mut out = String::new();
+            loop {
+                match p.read_char_checked() {
+                    Ok(Some('\n')) => break,
+                    Ok(Some(c)) => out.push(c),
+                    Ok(None) => break,
+                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                }
+            }
+            if out.is_empty() && p.peek_char().is_none() {
+                ret(Value::Eof)
+            } else {
+                ret(make_string(out))
+            }
+        }
+        "get-string-all" => {
+            arity(name, &args, 1)?;
+            let p = want_port_in(name, &args[0])?;
+            let mut out = String::new();
+            loop {
+                match p.read_char_checked() {
+                    Ok(Some(c)) => out.push(c),
+                    Ok(None) => break,
+                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                }
+            }
+            if out.is_empty() {
+                ret(Value::Eof)
+            } else {
+                ret(make_string(out))
+            }
+        }
+        "get-string-n!" => {
+            arity(name, &args, 4)?;
+            let p = want_port_in(name, &args[0])?;
+            let s = want_str(name, &args[1])?;
+            let start = want_usize(name, &args[2])?;
+            let count = want_usize(name, &args[3])?;
+            let mut chars: Vec<char> = s.borrow().chars().collect();
+            if start > chars.len() {
+                return Err(assert_err("get-string-n!: start out of range"));
+            }
+            let mut n = 0;
+            while n < count && start + n < chars.len() {
+                match p.read_char_checked() {
+                    Ok(Some(c)) => {
+                        chars[start + n] = c;
+                        n += 1;
+                    }
+                    Ok(None) => break,
+                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                }
+            }
+            if n == 0 {
+                ret(Value::Eof)
+            } else {
+                *s.borrow_mut() = chars.into_iter().collect();
+                ret(Value::Int(BigInt::from(n)))
+            }
+        }
+        "get-bytevector-all" => {
+            arity(name, &args, 1)?;
+            let p = want_port_in(name, &args[0])?;
+            let mut out = Vec::new();
+            while let Some(b) = p.read_u8() {
+                out.push(b);
+            }
+            if out.is_empty() {
+                ret(Value::Eof)
+            } else {
+                ret(Value::Bytevector(Rc::new(RefCell::new(out))))
+            }
+        }
+        "get-bytevector-some" => {
+            arity(name, &args, 1)?;
+            let p = want_port_in(name, &args[0])?;
+            match p.read_u8() {
+                Some(b) => ret(Value::Bytevector(Rc::new(RefCell::new(vec![b])))),
+                None => ret(Value::Eof),
+            }
+        }
+        "put-datum" => {
+            arity(name, &args, 2)?;
+            let p = want_port_out(name, &args[0])?;
+            p.write_str(&write_to_string(&args[1]))?;
+            ret(Value::Unspecified)
+        }
+        "standard-input-port" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(Port::stdin()))
+        }
+        "standard-output-port" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(Port::stdout()))
+        }
+        "standard-error-port" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(Port::stderr()))
+        }
+        "current-error-port" => {
+            arity(name, &args, 0)?;
+            ret(Value::Port(port::current_error()))
+        }
+        "native-eol-style" => {
+            arity(name, &args, 0)?;
+            ret(Value::Symbol(intern("none")))
+        }
+        "buffer-mode?" => {
+            arity(name, &args, 1)?;
+            let ok = matches!(&args[0], Value::Symbol(s)
+                if matches!(sym_str(*s).as_str(), "none" | "line" | "block"));
+            ret(boolv(ok))
+        }
+        "output-port-buffer-mode" => {
+            arity(name, &args, 1)?;
+            let _ = want_port_out(name, &args[0])?;
+            ret(Value::Symbol(intern("block")))
+        }
+        "call-with-string-output-port" => {
+            arity(name, &args, 1)?;
+            let p = Port::open_output_string();
+            m.push(ContKind::GetOutputString { port: p.clone() });
+            Ok(State::Apply(args[0].clone(), vec![Value::Port(p)]))
+        }
+        "call-with-bytevector-output-port" => {
+            arity(name, &args, 1)?;
+            let p = Port::open_bytevector_output();
+            m.push(ContKind::GetOutputBytevector { port: p.clone() });
+            Ok(State::Apply(args[0].clone(), vec![Value::Port(p)]))
+        }
+        "string->bytevector" | "bytevector->string" => {
+            arity(name, &args, 2)?;
+            let codec = transcoder_codec(&args[1]);
+            if name == "string->bytevector" {
+                let s = want_str(name, &args[0])?.borrow().clone();
+                let bytes = encode_with_codec(&codec, &s);
+                ret(Value::Bytevector(Rc::new(RefCell::new(bytes))))
+            } else {
+                let b = want_bytevector(name, &args[0])?;
+                let bv = b.borrow().clone();
+                ret(make_string(decode_with_codec(&codec, &bv)))
+            }
+        }
+        "transcoder-codec" => {
+            arity(name, &args, 1)?;
+            ret(Value::Symbol(intern(&transcoder_codec(&args[0]))))
+        }
+        "transcoder-eol-style" => {
+            arity(name, &args, 1)?;
+            let eol = match &args[0] {
+                Value::Pair(_) => proper_list(&args[0])
+                    .and_then(|l| l.get(2).cloned())
+                    .unwrap_or_else(|| Value::Symbol(intern("none"))),
+                _ => Value::Symbol(intern("none")),
+            };
+            ret(eol)
+        }
+        "transcoder-error-handling-mode" => {
+            arity(name, &args, 1)?;
+            let m = match &args[0] {
+                Value::Pair(_) => proper_list(&args[0])
+                    .and_then(|l| l.get(3).cloned())
+                    .unwrap_or_else(|| Value::Symbol(intern("replace"))),
+                _ => Value::Symbol(intern("replace")),
+            };
+            ret(m)
+        }
+        "port-has-port-position?" => {
+            arity(name, &args, 1)?;
+            let p = match &args[0] {
+                Value::Port(p) => p.clone(),
+                _ => {
+                    return Err(assert_err(
+                        "port-has-port-position?: not a port".to_string(),
+                    ))
+                }
+            };
+            ret(boolv(p.has_port_position()))
+        }
+        "port-has-set-port-position!?" => {
+            arity(name, &args, 1)?;
+            let p = match &args[0] {
+                Value::Port(p) => p.clone(),
+                _ => {
+                    return Err(assert_err(
+                        "port-has-set-port-position!?: not a port".to_string(),
+                    ))
+                }
+            };
+            ret(boolv(p.has_set_port_position()))
+        }
+        "port-position" => {
+            arity(name, &args, 1)?;
+            let p = match &args[0] {
+                Value::Port(p) => p.clone(),
+                _ => return Err(assert_err("port-position: not a port".to_string())),
+            };
+            ret(Value::Int(BigInt::from(p.port_position()?)))
+        }
+        "set-port-position!" => {
+            arity(name, &args, 2)?;
+            let p = match &args[0] {
+                Value::Port(p) => p.clone(),
+                _ => return Err(assert_err("set-port-position!: not a port".to_string())),
+            };
+            let k = want_usize(name, &args[1])?;
+            p.set_port_position(k)?;
+            ret(Value::Unspecified)
         }
         "port-eof?" => {
             arity_range(name, &args, 0, 1)?;

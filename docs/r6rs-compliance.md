@@ -103,8 +103,14 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 ### I/O
 
 - 端口本体是 UTF-8 文本，transcoder 只记录、不参与真正的字节↔字符转码；
-- 缺 `port-position`/`set-port-position!` 与自定义端口
-  （`make-custom-*`），`&i/o-*` 细分条件类型未逐一区分。
+- 已补齐 `(rnrs io ports)` 的 `standard-*`/`current-error-port`、
+  `get-line`/`get-string-all`/`get-string-n!`/`get-bytevector-all`/`-some`、
+  `put-datum`、`call-with-*-output-port`、transcoder 访问器、buffer-mode、
+  `string<->bytevector`，以及 string/bytevector 端口上的
+  `port-position`/`set-port-position!`（`port-has-port-position?` 等）；
+- 仍缺 `open-file-input/output-port` 与自定义端口（`make-custom-*`）。
+  `transcoder` 只记录、不参与真正的字节↔字符转码；`&i/o-*` 细分条件类型未
+  逐一区分。
 
 ### 其它
 
