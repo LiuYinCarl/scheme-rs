@@ -134,6 +134,7 @@ pub const KEYWORDS: &[&str] = &[
     "import",
     "library",
     "define-record-type",
+    "define-enumeration",
     "do",
     "delay",
     "quasiquote",

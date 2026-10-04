@@ -361,6 +361,9 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in crate::records::NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
+    for name in crate::hashtable::NAMES {
+        env.define(intern(name), Value::Primitive(name));
+    }
     crate::records::reset();
     crate::prelude::install(&env);
     crate::library::install_standard_libraries(&env);
@@ -1789,6 +1792,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         other if crate::records::is_primitive(other) => {
             ret(crate::records::dispatch(other, &args)?)
+        }
+        other if crate::hashtable::is_primitive(other) => {
+            ret(crate::hashtable::dispatch(other, &args)?)
         }
         other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),

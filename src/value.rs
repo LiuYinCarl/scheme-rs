@@ -225,6 +225,7 @@ pub enum Value {
     RecordType(Rc<crate::records::RecordType>),
     Record(Rc<crate::records::Record>),
     ConstructorDescriptor(Rc<crate::records::ConstructorDescriptor>),
+    Hashtable(Rc<crate::hashtable::Hashtable>),
 }
 
 impl Value {
@@ -328,6 +329,7 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (RecordType(x), RecordType(y)) => Rc::ptr_eq(x, y),
         (Record(x), Record(y)) => Rc::ptr_eq(x, y),
         (ConstructorDescriptor(x), ConstructorDescriptor(y)) => Rc::ptr_eq(x, y),
+        (Hashtable(x), Hashtable(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }

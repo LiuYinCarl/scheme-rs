@@ -181,7 +181,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 - `(rnrs eval)` 暂用现有的 `eval`/`environment`，未提供真正的一等环境
   以 import set 构造。
 
-### P5 记录、哈希表、枚举（进行中）
+### P5 记录、哈希表、枚举（已完成）
 
 - `define-record-type` 全套（描述符、构造器描述符、继承、`sealed`/
   `opaque`/`nongenerative`）；
@@ -207,7 +207,20 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 另外补了语料需要的 `unspecified?`，并让 `write` 记录时打印字段值
 （Ypsilon 风格，R6RS 未规定记录的外部表示）。
 
-未完成：`(rnrs hashtables)`、`(rnrs enums)`。
+另已完成：
+
+- `(rnrs hashtables)`（`src/hashtable.rs` + `src/prelude/hashtables.scm`）：
+  `make-eq/eqv/equal-hashtable`、`make-hashtable`、`hashtable?`/`ref`/
+  `set!`/`delete!`/`contains?`/`size`/`keys`/`entries`/`update!`/`copy`/
+  `clear!`/`mutable?`/`equivalence-function`/`hash-function` 与
+  `equal-hash`/`string-hash`/`string-ci-hash`/`symbol-hash`。原生
+  eq/eqv/equal 表在 Rust；自定义 hash/equiv 的表是 Scheme 关联表，
+  等价过程通过求值器正常调用（测试用"按字符串长度等价"锁定）。
+  已知取舍：条目按插入顺序线性扫描（O(n)），尚未做真正的哈希分桶。
+- `(rnrs enums)`（`src/prelude/enums.scm` + `define-enumeration` 特殊形式）：
+  `make-enumeration`、`enum-set-universe/indexer/constructor`、
+  `enum-set->list`、`enum-set-member?/subset?/=?`、
+  `enum-set-union/intersection/difference/complement/projection`。
 
 ### P6 条件与异常
 
@@ -278,7 +291,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
 | P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
 | P4 库系统 | 进行中 | 机制/import set/磁盘加载完成；余子库导出拆分与严格导入 |
-| P5 记录/哈希表/枚举 | 进行中 | 记录三库完成；余哈希表、枚举 |
+| P5 记录/哈希表/枚举 | 已完成 | 记录三库、哈希表、枚举全部落地 |
 | P6 条件与异常 | 未开始 | |
 | P7 Unicode | 未开始 | |
 | P8 I/O | 未开始 | |

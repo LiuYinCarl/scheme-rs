@@ -186,6 +186,7 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
             seen.remove(&ptr);
         }
         Value::ConstructorDescriptor(_) => out.push_str("#<record-constructor-descriptor>"),
+        Value::Hashtable(_) => out.push_str("#<hashtable>"),
     }
 }
 

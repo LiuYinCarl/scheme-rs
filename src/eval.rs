@@ -1085,6 +1085,16 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
+                            "define-enumeration" => {
+                                let (items, rest) = list_to_vec(&cdr)
+                                    .ok_or_else(|| "define-enumeration: circular".to_string())?;
+                                if !rest.is_nil() {
+                                    return Err("define-enumeration: malformed".into());
+                                }
+                                let d = desugar_define_enumeration(&items)?;
+                                forms.splice(i..=i, std::iter::once(d));
+                                action_taken = true;
+                            }
                             "let-syntax" | "letrec-syntax" => {
                                 let (items, _) = list_to_vec(&cdr)
                                     .ok_or_else(|| "let-syntax: circular".to_string())?;
@@ -1382,6 +1392,10 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
         }
         "define-record-type" => {
             let d = crate::records::expand_define_record_type(&args, &env)?;
+            Ok(State::Eval(d, env))
+        }
+        "define-enumeration" => {
+            let d = desugar_define_enumeration(&args)?;
             Ok(State::Eval(d, env))
         }
         "do" => {
@@ -1747,6 +1761,50 @@ fn desugar_case_lambda(args: &[Value]) -> Result<Value, String> {
         result,
     ]);
     Ok(make_lambda_value(Value::Symbol(rest_sym), vec![let_form]))
+}
+
+/// `(define-enumeration <type-name> (<symbol> ...) <constructor>)` expands to
+/// the enumeration value plus a syntax-rules constructor that maps a symbol
+/// (or several) to the corresponding quoted symbol(s).
+fn desugar_define_enumeration(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 3 {
+        return Err("define-enumeration: malformed".into());
+    }
+    let type_name = match &args[0] {
+        Value::Symbol(s) => *s,
+        _ => return Err("define-enumeration: type name must be an identifier".into()),
+    };
+    let constructor = match &args[2] {
+        Value::Symbol(s) => *s,
+        _ => return Err("define-enumeration: constructor must be an identifier".into()),
+    };
+    let symbols =
+        proper_list(&args[1]).ok_or_else(|| "define-enumeration: bad symbol list".to_string())?;
+    for s in &symbols {
+        if !matches!(s, Value::Symbol(_)) {
+            return Err("define-enumeration: members must be identifiers".into());
+        }
+    }
+    let quoted_enum = vec![vs("quote"), list_from_vec(symbols.clone())];
+    let enum_def = vl(vec![
+        vs("define"),
+        Value::Symbol(type_name),
+        vl(vec![vs("make-enumeration"), list_from_vec(quoted_enum)]),
+    ]);
+    let rule1 = vl(vec![
+        vl(vec![vs("_"), vs("s")]),
+        vl(vec![vs("quote"), vs("s")]),
+    ]);
+    let rule2 = vl(vec![
+        vl(vec![vs("_"), vs("s1"), vs("s2"), vs("...")]),
+        vl(vec![vs("quote"), vl(vec![vs("s1"), vs("s2"), vs("...")])]),
+    ]);
+    let ctor_def = vl(vec![
+        vs("define-syntax"),
+        Value::Symbol(constructor),
+        vl(vec![vs("syntax-rules"), Value::Nil, rule1, rule2]),
+    ]);
+    Ok(vl(vec![vs("begin"), enum_def, ctor_def]))
 }
 
 fn desugar_let(args: &[Value]) -> Result<Value, String> {
