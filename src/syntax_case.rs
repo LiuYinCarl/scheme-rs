@@ -248,9 +248,14 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             Ok(Value::Bool(free_id_eq(s1, &e1, s2, &e2)))
         }
         "bound-identifier=?" => {
-            let (s1, e1) = identifier_parts("bound-identifier=?", &args[0])?;
-            let (s2, e2) = identifier_parts("bound-identifier=?", &args[1])?;
-            Ok(Value::Bool(s1 == s2 || free_id_eq(s1, &e1, s2, &e2)))
+            let (s1, _) = identifier_parts("bound-identifier=?", &args[0])?;
+            let (s2, _) = identifier_parts("bound-identifier=?", &args[1])?;
+            // Identifiers introduced by a template get a fresh (renamed)
+            // symbol per expansion, so symbol identity already captures the
+            // "same binding marks" relation; two same-named identifiers from
+            // different scopes compare unequal even though they are
+            // free-identifier=?.
+            Ok(Value::Bool(s1 == s2))
         }
         "generate-temporaries" => {
             // R6RS accepts a list or a syntax object wrapping one.

@@ -136,6 +136,44 @@ fn generate_temporaries_accepts_a_syntax_object() {
 }
 
 #[test]
+fn quasisyntax_with_unsyntax_escapes() {
+    // `#`...` builds a syntax object; `#,` splices an evaluated value back in.
+    let src = "
+      (define-syntax ten
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ n)
+             (let ((v (* (syntax->datum (syntax n)) 2)))
+               #`(quote #,v))))))
+      (ten 5)";
+    assert_eq!(ev(src), "10");
+    // Quasisyntax splices lists with `#,@`.
+    assert_eq!(
+        ev("(let ((xs '(1 2 3))) (eval #`(+ #,@xs) (interaction-environment)))"),
+        "6"
+    );
+}
+
+#[test]
+fn bound_identifier_equality_distinguishes_scopes() {
+    // Two same-named identifiers from different expansions are
+    // free-identifier=? but not bound-identifier=?.
+    let src = "
+      (define-syntax a
+        (lambda (x)
+          (syntax-case x ()
+            ((_ id) (syntax (b id fred))))))
+      (define-syntax b
+        (lambda (x)
+          (syntax-case x ()
+            ((_ i1 i2)
+             (syntax (list (free-identifier=? (syntax i1) (syntax i2))
+                           (bound-identifier=? (syntax i1) (syntax i2))))))))
+      (a fred)";
+    assert_eq!(ev(src), "(#t #f)");
+}
+
+#[test]
 fn datum_conversions() {
     let src = "
       (define-syntax check-datum

@@ -153,6 +153,9 @@ pub const KEYWORDS: &[&str] = &[
     "define-condition-type",
     "guard",
     "syntax",
+    "quasisyntax",
+    "unsyntax",
+    "unsyntax-splicing",
     "syntax-case",
     "with-syntax",
     "identifier-syntax",
@@ -271,7 +274,11 @@ pub fn free_id_eq(s1: Sym, env1: &Rc<Env>, s2: Sym, env2: &Rc<Env>) -> bool {
         (Meaning::Var(a), Meaning::Var(b)) => Rc::ptr_eq(a, b),
         (Meaning::Macro(a), Meaning::Macro(b)) => Rc::ptr_eq(a, b),
         (Meaning::Keyword(a), Meaning::Keyword(b)) => a == b,
-        (Meaning::Unbound, Meaning::Unbound) => s1 == s2,
+        // Unbound identifiers are free-identifier=? when they have the same
+        // symbolic name, ignoring hygienic renames.
+        (Meaning::Unbound, Meaning::Unbound) => {
+            crate::value::root_symbol(s1) == crate::value::root_symbol(s2)
+        }
         _ => false,
     }
 }

@@ -16,6 +16,7 @@ be-like-begin-alt/
 issue #169 / 2/
 literal pattern match/
 nested escape ellipsis/
+record/
 renamed ellipsis and literal, more variations/
 renamed ellipsis and literal/
 srfi-149 extensions/

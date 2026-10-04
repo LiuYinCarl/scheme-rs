@@ -343,6 +343,8 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 已完成（`src/syntax_case.rs` + `src/eval.rs`/`src/syntax_rules.rs`）：
 
 - 语法对象 `Value::Syntax`（datum + 词法环境 + 模式匹配树）；
+- `quasisyntax`/`unsyntax`/`unsyntax-splicing`：把模板标识符做卫生重命名后
+  复用 quasiquote 的求值机（`#,`/`#,@` 求值后插回），结果包成语法对象；
 - `define-syntax` 支持**过程型 transformer**：展开时把宏用法包成语法对象交给
   过程，用 `MacroExpand` 帧接收返回的语法对象并继续求值；`syntax-case`
   用 `SyntaxCase`/`SyntaxFender` 帧求值输入、匹配（含字面量、`_`、ellipsis、
@@ -364,6 +366,9 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
   §10 限制判定（能区分 transformer 内部被 `let`/`lambda` 绑定的标识符）；
 - 模式变量**逃出**其 `syntax-case` 作用域时（报告要求语法违规）我们按普通
   模板标识符处理，不报错（`r6rs-more` 的 `patvar out of context` 用例）；
+- `bound-identifier=?` 按（含卫生重命名的）符号身份比较，`free-identifier=?`
+  在双方都未绑定时按原始名字比较；`eval` 接受语法对象（取其 datum，保留
+  重命名）；
 - `syntax-rules` 支持 `(syntax-rules <ellipsis> ...)` 自定义省略号，且显式
   指定的省略号标识符若在使用处被绑定则报语法违规（`...` 被局部绑定时只是
   失去省略号含义）；SRFI-149 的"省略号跟在含内层省略号的子模板后"扩展

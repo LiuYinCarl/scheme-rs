@@ -525,7 +525,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
             )
         })?;
         let key = match parts.first() {
-            Some(Value::Symbol(s)) => sym_str(*s),
+            Some(Value::Symbol(s)) => sym_str(crate::value::root_symbol(*s)),
             _ => return Err("define-record-type: bad clause".into()),
         };
         match key.as_str() {
@@ -537,21 +537,25 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
                     })?;
                     let (mutable, fname, accessor, mutator) = match sp.as_slice() {
                         [Value::Symbol(m), Value::Symbol(f), Value::Symbol(a), Value::Symbol(mu)]
-                            if sym_str(*m) == "mutable" =>
+                            if sym_str(crate::value::root_symbol(*m)) == "mutable" =>
                         {
                             (true, *f, *a, Some(*mu))
                         }
                         [Value::Symbol(m), Value::Symbol(f), Value::Symbol(a)]
-                            if sym_str(*m) == "immutable" =>
+                            if sym_str(crate::value::root_symbol(*m)) == "immutable" =>
                         {
                             (false, *f, *a, None)
                         }
-                        [Value::Symbol(m), Value::Symbol(f)] if sym_str(*m) == "mutable" => {
+                        [Value::Symbol(m), Value::Symbol(f)]
+                            if sym_str(crate::value::root_symbol(*m)) == "mutable" =>
+                        {
                             let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
                             let mu = intern(&format!("{}-set!", sym_str(a)));
                             (true, *f, a, Some(mu))
                         }
-                        [Value::Symbol(m), Value::Symbol(f)] if sym_str(*m) == "immutable" => {
+                        [Value::Symbol(m), Value::Symbol(f)]
+                            if sym_str(crate::value::root_symbol(*m)) == "immutable" =>
+                        {
                             let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
                             (false, *f, a, None)
                         }

@@ -299,6 +299,10 @@ pub enum ContKind {
     },
     /// quasiquote 模板构造：列表结果转回向量（须仍是 proper list）。
     QuasiVec,
+    /// `(quasisyntax T)`: 模板构造完成后把结果包成语法对象。
+    QuasiSyntax {
+        env: Rc<Env>,
+    },
     /// R6RS procedure transformer: resume with the expanded syntax object.
     MacroExpand {
         env: Rc<Env>,
@@ -491,6 +495,7 @@ fn frame_label(kind: &ContKind) -> String {
         ContKind::QuasiWrap { .. } => "quasiquote: nested".into(),
         ContKind::QuasiValues { .. } => "quasiquote: unquote operands".into(),
         ContKind::QuasiVec => "quasiquote: vector".into(),
+        ContKind::QuasiSyntax { .. } => "quasisyntax".into(),
         ContKind::MacroExpand { .. } => "macro expansion".into(),
         ContKind::SyntaxCase { .. } => "syntax-case".into(),
         ContKind::DefineSyntaxProc { .. } => "define-syntax".into(),
@@ -950,6 +955,13 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
                 crate::value::VectorObj::new(items),
             ))))
         }
+        ContKind::QuasiSyntax { env } => Ok(State::Return(Value::Syntax(Rc::new(
+            crate::value::SyntaxObj {
+                datum: v,
+                env,
+                multi: None,
+            },
+        )))),
         ContKind::MacroExpand { env } => {
             // A procedure transformer returned its expansion (a syntax
             // object); evaluate its datum *keeping* hygienic renames.
@@ -2147,6 +2159,23 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 })),
             }))
         }
+        "quasisyntax" => {
+            // Desugar to the quasiquote machinery: rename template
+            // identifiers for hygiene, turn `unsyntax`/`unsyntax-splicing`
+            // markers into `unquote`/`unquote-splicing`, evaluate the
+            // template, then wrap the result back into a syntax object.
+            if args.len() != 1 {
+                return Err("quasisyntax: malformed".into());
+            }
+            let mut renames = std::collections::HashMap::new();
+            let t = quasi_rename(&args[0], &env, &mut renames)?;
+            m.push(ContKind::QuasiSyntax { env: env.clone() });
+            kick_quasi(m, &t, 1, &env)
+        }
+        "unsyntax" | "unsyntax-splicing" => Err(crate::error::tag(
+            "syntax",
+            format!("{}: not within a quasisyntax template", name),
+        )),
         "syntax-case" => {
             if args.len() < 2 {
                 return Err("syntax-case: malformed".into());
@@ -3266,6 +3295,77 @@ fn eval_quasi_values(
         env: env.clone(),
     });
     Ok(State::Eval(first, env.clone()))
+}
+
+/// Rewrite a `quasisyntax` template into a `quasiquote`-style template:
+/// identifiers are hygienically renamed, `unsyntax`/`unsyntax-splicing`
+/// become `unquote`/`unquote-splicing` with their operands left untouched
+/// (they are expressions), and a nested `quasisyntax` becomes `quasiquote`.
+fn quasi_rename(
+    t: &Value,
+    env: &Rc<Env>,
+    renames: &mut std::collections::HashMap<Sym, Sym>,
+) -> Result<Value, String> {
+    match t {
+        Value::Symbol(s) => {
+            let fresh = match renames.get(s) {
+                Some(f) => *f,
+                None => {
+                    let f = crate::value::rename_sym(*s, env);
+                    renames.insert(*s, f);
+                    f
+                }
+            };
+            Ok(Value::Symbol(fresh))
+        }
+        Value::Vector(items) => {
+            let items = items.borrow().clone();
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                out.push(quasi_rename(it, env, renames)?);
+            }
+            Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(out))))
+        }
+        Value::Pair(_) => {
+            let (items, tail) =
+                list_to_vec(t).ok_or_else(|| "quasisyntax: circular template".to_string())?;
+            if let Some(Value::Symbol(h)) = items.first() {
+                if let Some(kw) = aux_name(env, *h)? {
+                    match kw.as_str() {
+                        "unsyntax" | "unsyntax-splicing" => {
+                            if items.len() != 2 || !tail.is_nil() {
+                                return Err(format!("{}: malformed", kw));
+                            }
+                            let tag = if kw == "unsyntax" {
+                                "unquote"
+                            } else {
+                                "unquote-splicing"
+                            };
+                            return Ok(vl(vec![vs(tag), items[1].clone()]));
+                        }
+                        "quasisyntax" => {
+                            if items.len() != 2 || !tail.is_nil() {
+                                return Err("quasisyntax: malformed".into());
+                            }
+                            let inner = quasi_rename(&items[1], env, renames)?;
+                            return Ok(vl(vec![vs("quasiquote"), inner]));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for it in &items {
+                out.push(quasi_rename(it, env, renames)?);
+            }
+            let mut tail_v = quasi_rename(&tail, env, renames)?;
+            for x in out.into_iter().rev() {
+                tail_v = cons(x, tail_v);
+            }
+            Ok(tail_v)
+        }
+        _ => Ok(t.clone()),
+    }
 }
 
 fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String> {
