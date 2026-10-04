@@ -252,6 +252,20 @@ fn datum_to_syntax_context() {
 }
 
 #[test]
+fn let_syntax_accepts_procedure_transformers() {
+    // R6RS: a let-syntax binding may be any expression yielding a transformer,
+    // not just a syntax-rules spec.
+    assert_eq!(
+        ev("(let-syntax ((dolet (lambda (x)
+                                  (syntax-case x ()
+                                    ((_ b)
+                                     (syntax (let ((a 3) (b 4)) (+ a b))))))))
+              (dolet a))"),
+        "7"
+    );
+}
+
+#[test]
 fn datum_conversions() {
     let src = "
       (define-syntax check-datum

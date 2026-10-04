@@ -115,6 +115,7 @@
 12.4 Parsing input and producing output/sc 3
 12.4 Parsing input and producing output/sc 4
 12.4 Parsing input and producing output/sc 5
+12.4 Parsing input and producing output/sc 6
 12.4 Parsing input and producing output/sc exn 1
 12.4 Parsing input and producing output/sc exn 2
 12.4 Parsing input and producing output/sc exn 3

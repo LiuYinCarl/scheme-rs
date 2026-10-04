@@ -1656,8 +1656,7 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                         };
                                         let def_env =
                                             if rec { e2.clone() } else { body_env.clone() };
-                                        let t = syntax_rules::parse_transformer(&pair[1], &def_env)
-                                            .map_err(|e| crate::error::tag("syntax", e))?;
+                                        let t = make_transformer(&pair[1], &def_env)?;
                                         e2.define_macro(bname, t);
                                     }
                                     if ok {
@@ -1785,6 +1784,22 @@ fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), String> {
         .map_err(|e| crate::error::tag("syntax", e))?;
     env.define_macro(name, t);
     Ok(())
+}
+
+/// Build a transformer from a `define-syntax`/`let-syntax` right-hand side:
+/// `syntax-rules` specs are parsed directly, anything else is a procedure
+/// transformer whose expression is evaluated here.
+fn make_transformer(
+    spec: &Value,
+    def_env: &Rc<Env>,
+) -> Result<Rc<syntax_rules::Transformer>, String> {
+    if is_syntax_rules_spec(spec) {
+        syntax_rules::parse_transformer(spec, def_env).map_err(|e| crate::error::tag("syntax", e))
+    } else {
+        let proc = run(State::Eval(spec.clone(), def_env.clone()))?;
+        let variable = matches!(proc, Value::VariableTransformer(_));
+        Ok(syntax_rules::procedure_transformer(proc, def_env, variable))
+    }
 }
 
 /// `(syntax-rules ...)` (possibly reached through a renamed identifier).
@@ -2366,8 +2381,7 @@ fn let_syntax(
             _ => return Err("let-syntax: name must be identifier".into()),
         };
         let def_env = if is_rec { e2.clone() } else { env.clone() };
-        let t = syntax_rules::parse_transformer(&pair[1], &def_env)
-            .map_err(|e| crate::error::tag("syntax", e))?;
+        let t = make_transformer(&pair[1], &def_env)?;
         e2.define_macro(name, t);
     }
     let prep = prepare_body(&args[1..], &e2)?;
