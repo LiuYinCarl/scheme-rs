@@ -1325,6 +1325,129 @@ fn check_rebind(
     Ok(())
 }
 
+/// Conservative free-identifier walk over a transformer expression, used to
+/// decide which bindings an R6RS procedure transformer captures (report §10).
+/// It understands the common binding forms; anything else is walked
+/// structurally, which can only over-approximate the free set.
+fn free_identifiers(expr: &Value) -> Vec<Sym> {
+    fn walk(expr: &Value, bound: &mut Vec<Sym>, out: &mut Vec<Sym>) {
+        match expr {
+            Value::Symbol(s) => {
+                if !bound.contains(s) && !out.contains(s) {
+                    out.push(*s);
+                }
+            }
+            Value::Vector(v) => {
+                for it in v.borrow().iter() {
+                    walk(it, bound, out);
+                }
+            }
+            Value::Pair(p) => {
+                let _ = p;
+                let items = list_to_vec(expr);
+                let items = match items {
+                    Some((items, _)) => items,
+                    None => return,
+                };
+                let kwname = match items.first() {
+                    Some(Value::Symbol(s)) => Some(sym_str(*s)),
+                    _ => None,
+                };
+                match kwname.as_deref() {
+                    Some("quote") | Some("syntax") | Some("quasisyntax") => {}
+                    Some("lambda") if items.len() >= 3 => {
+                        let saved = bound.len();
+                        collect_formals(&items[1], bound);
+                        for b in &items[2..] {
+                            walk(b, bound, out);
+                        }
+                        bound.truncate(saved);
+                    }
+                    Some("let") | Some("let*") | Some("letrec") | Some("letrec*")
+                        if items.len() >= 3 =>
+                    {
+                        if let Some(bindings) = proper_list(&items[1]) {
+                            for b in &bindings {
+                                if let Some(pair) = proper_list(b) {
+                                    if pair.len() == 2 {
+                                        walk(&pair[1], bound, out);
+                                    }
+                                }
+                            }
+                            let saved = bound.len();
+                            for b in &bindings {
+                                if let Some(pair) = proper_list(b) {
+                                    if let Some(Value::Symbol(n)) = pair.first() {
+                                        bound.push(*n);
+                                    }
+                                }
+                            }
+                            for b in &items[2..] {
+                                walk(b, bound, out);
+                            }
+                            bound.truncate(saved);
+                        }
+                    }
+                    Some("define") | Some("define-syntax") if items.len() >= 2 => {
+                        let saved = bound.len();
+                        match &items[1] {
+                            Value::Symbol(n) => bound.push(*n),
+                            Value::Pair(_) => {
+                                // (define (f . args) body ...)
+                                if let Some(mut inner) = proper_list(&items[1]) {
+                                    if !inner.is_empty() {
+                                        if let Value::Symbol(n) = inner.remove(0) {
+                                            bound.push(n);
+                                        }
+                                        for a in &inner {
+                                            collect_formals(a, bound);
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        for b in &items[2..] {
+                            walk(b, bound, out);
+                        }
+                        bound.truncate(saved);
+                    }
+                    _ => {
+                        for it in &items {
+                            walk(it, bound, out);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    fn collect_formals(formals: &Value, bound: &mut Vec<Sym>) {
+        match formals {
+            Value::Symbol(s) => bound.push(*s),
+            Value::Pair(_) => {
+                if let Some(items) = proper_list(formals) {
+                    for it in &items {
+                        collect_formals(it, bound);
+                    }
+                } else if let Some((items, tail)) = list_to_vec(formals) {
+                    for it in &items {
+                        collect_formals(it, bound);
+                    }
+                    if let Value::Symbol(s) = tail {
+                        bound.push(s);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    let mut bound = Vec::new();
+    walk(expr, &mut bound, &mut out);
+    out
+}
+
 /// Scan the front of a body: splice `begin`s, expand macro uses, process
 /// `define-syntax`, collect internal `define`s.
 pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> {
@@ -1390,7 +1513,40 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 if let Some(Value::Symbol(n)) = items.first() {
                                     check_rebind(r6rs, &used, &body_env, *n)?;
                                 }
-                                do_define_syntax(&items, &body_env)?;
+                                if items.len() != 2 {
+                                    return Err("define-syntax: malformed".into());
+                                }
+                                if is_syntax_rules_spec(&items[1]) {
+                                    do_define_syntax(&items, &body_env)?;
+                                } else {
+                                    // Procedure transformer: evaluate the
+                                    // expression at expansion time and record
+                                    // the identifiers it captures, so a later
+                                    // definition that would change their
+                                    // meaning is caught (report §10).
+                                    let name = match &items[0] {
+                                        Value::Symbol(s) => *s,
+                                        _ => {
+                                            return Err(
+                                                "define-syntax: name must be identifier".into()
+                                            )
+                                        }
+                                    };
+                                    let proc =
+                                        run(State::Eval(items[1].clone(), body_env.clone()))?;
+                                    let variable = matches!(proc, Value::VariableTransformer(_));
+                                    let t = syntax_rules::procedure_transformer(
+                                        proc, &body_env, variable,
+                                    );
+                                    if r6rs {
+                                        for f in free_identifiers(&items[1]) {
+                                            used.entry(f).or_insert_with(|| {
+                                                denot_of(&resolve(&body_env, f))
+                                            });
+                                        }
+                                    }
+                                    body_env.define_macro(name, t);
+                                }
                                 forms.remove(i);
                                 action_taken = true;
                             }
@@ -1572,7 +1728,14 @@ fn is_syntax_rules_spec(v: &Value) -> bool {
 /// in R6RS mode (R5RS keeps the historical "redefinition mutates the binding"
 /// behavior).
 fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<(), String> {
-    if env.dialect().is_r6rs() && crate::library::is_standard_binding(name) {
+    // R6RS forbids redefining an *imported* binding. `is_standard_binding`
+    // says the name belongs to a standard library; requiring that it is also
+    // actually reachable here lets a library exclude it via `(except ...)`
+    // and then define its own (r6rs-more's `Check issue 18`).
+    if env.dialect().is_r6rs()
+        && crate::library::is_standard_binding(name)
+        && !matches!(resolve(env, name), Meaning::Unbound)
+    {
         return Err(crate::error::tag(
             "syntax",
             format!(

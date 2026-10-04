@@ -35,8 +35,14 @@
           test-lexical-exception
           test-syntax-violation
           test-assertion-violation
-          test-i/o-error)
+          test-i/o-error
+          collect)
   (import (core))
+
+;; Ypsilon's `(test-lite)` driver calls `(apply collect #t '())` at the end of
+;; a suite to flush the report. Our harness parses `#PASS`/`#FAIL` lines as
+;; they are emitted, so this is a no-op.
+(define (collect . args) (if #f #f))
 
 (define %%r6rs-section "-")
 (define %%r6rs-pass-count 0)
@@ -135,12 +141,12 @@
 
 (define (format dest . rest)
   (cond ((eq? dest #t)
-         (display (apply %%r6rs-sprintf (car rest) (cdr rest)))
+         (display (%%r6rs-sprintf (car rest) (cdr rest)))
          (if #f #f))
         ((eq? dest #f)
-         (apply %%r6rs-sprintf (car rest) (cdr rest)))
+         (%%r6rs-sprintf (car rest) (cdr rest)))
         ((output-port? dest)
-         (display (apply %%r6rs-sprintf (car rest) (cdr rest)) dest)
+         (display (%%r6rs-sprintf (car rest) (cdr rest)) dest)
          (if #f #f))
         ((string? dest)
          ;; destination omitted: (format "~s" obj)

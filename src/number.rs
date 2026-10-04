@@ -668,6 +668,17 @@ pub fn rationalize(x: &Value, e: &Value) -> Result<Value, String> {
         let xf = to_f64(x)?;
         // 误差按绝对值处理：负误差与对应正误差等价
         let ef = to_f64(e)?.abs();
+        // Infinities/nan make the closed interval degenerate; follow the
+        // report's `rationalize` examples.
+        if xf.is_nan() || ef.is_nan() {
+            return Ok(Value::Real(f64::NAN));
+        }
+        if xf.is_infinite() {
+            return Ok(Value::Real(if ef.is_infinite() { f64::NAN } else { xf }));
+        }
+        if ef.is_infinite() {
+            return Ok(Value::Real(0.0));
+        }
         let lo = BigRational::from_float(xf - ef).ok_or("rationalize: bad range")?;
         let hi = BigRational::from_float(xf + ef).ok_or("rationalize: bad range")?;
         let r = simplest_between(&lo, &hi);

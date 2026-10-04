@@ -38,6 +38,27 @@ fn complex_literals_round_trip() {
 }
 
 #[test]
+fn rationalize_handles_infinities() {
+    // Report §11.7.4.3 examples with infinite arguments.
+    assert_eq!(ev("(rationalize +inf.0 3)"), "+inf.0");
+    assert_eq!(ev("(nan? (rationalize +inf.0 +inf.0))"), "#t");
+    assert_eq!(ev("(rationalize 3 +inf.0)"), "0.0");
+    assert_eq!(ev("(rationalize (exact .3) 1/10)"), "1/3");
+}
+
+#[test]
+fn boolean_and_symbol_equality() {
+    assert_eq!(ev("(boolean=? #t #t #t)"), "#t");
+    assert_eq!(ev("(boolean=? #t #f)"), "#f");
+    assert_eq!(ev("(symbol=? 'a 'a 'a)"), "#t");
+    assert_eq!(ev("(symbol=? 'a 'b)"), "#f");
+    assert_eq!(
+        scheme_rs::error::strip(&ev_err("(boolean=? 1 2)")).to_string(),
+        "boolean=?: not a boolean: 1"
+    );
+}
+
+#[test]
 fn complex_arithmetic() {
     assert_eq!(ev("(+ 1+2i 3+4i)"), "4+6i");
     assert_eq!(ev("(- 1+2i 3+4i)"), "-2-2i");

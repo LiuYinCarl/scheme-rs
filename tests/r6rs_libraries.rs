@@ -118,3 +118,18 @@ fn rnrs_eval_environment_procedure() {
         "#t"
     );
 }
+
+#[test]
+fn import_for_levels_are_accepted() {
+    // `(for <import-set> <level> ...)`: the phase levels are accepted and
+    // ignored because every standard sub-library re-exports the whole
+    // standard environment.
+    assert_eq!(
+        ev("(import (for (rnrs base) run expand)) (car '(1 2))"),
+        "1"
+    );
+    assert_eq!(
+        ev("(import (for (rnrs) run expand (meta -1))) (car '(1 2))"),
+        "1"
+    );
+}

@@ -173,6 +173,10 @@ body 局部环境承载定义占位与宏重命名，保证宏模板里的自由
   与输入完全相等（要精确需按极坐标存储复数值）。
 - `(expt 0 -5)` 报除零错误（R5RS 语义），而报告该情形是 unspecified。
 
+另补齐：`boolean=?`/`symbol=?`；`rationalize` 在任一参数为无穷时的 degenerate
+区间按报告示例处理（`(rationalize +inf.0 3)` → `+inf.0`、`(rationalize 3
++inf.0)` → `0.0`、双无穷 → nan）。
+
 ### P4 库系统（进行中）
 
 - `library` 形式、`export`、`import`（`only`/`except`/`prefix`/`rename`）、
@@ -199,6 +203,8 @@ body 局部环境承载定义占位与宏重命名，保证宏模板里的自由
 - 库版本引用（`(rnrs base (6))`）只参与名字匹配，不做版本校验。
 - `(rnrs eval)` 暂用现有的 `eval`/`environment`，未提供真正的一等环境
   以 import set 构造。
+- `for` import set 的 phase level 被接受但忽略（所有子库都 re-export 整个
+  标准环境）。
 
 ### P5 记录、哈希表、枚举（已完成）
 
@@ -349,6 +355,9 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 
 已知限制：
 
+- body/库体内的**过程型 transformer**（`(define-syntax k (lambda ...))`）
+  会在展开期求值并安装；其自由标识符用 `free_identifiers` 近似收集，供
+  §10 限制判定（能区分 transformer 内部被 `let`/`lambda` 绑定的标识符）；
 - 模式变量**逃出**其 `syntax-case` 作用域时（报告要求语法违规）我们按普通
   模板标识符处理，不报错（`r6rs-more` 的 `patvar out of context` 用例）；
 - `syntax-rules` 支持 `(syntax-rules <ellipsis> ...)` 自定义省略号，且显式

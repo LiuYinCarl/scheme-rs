@@ -356,6 +356,15 @@ fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
             }
             Ok(base)
         }
+        "for" => {
+            // `(for <import-set> <import-level> ...)`: the library system
+            // re-exports the whole standard environment regardless of phase,
+            // so the levels are accepted and ignored.
+            if items.len() < 2 {
+                return Err("import: bad for".into());
+            }
+            import_set(&items[1])
+        }
         _ => {
             // A reference to a library by name.
             let name = library_name(spec)?;

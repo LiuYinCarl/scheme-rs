@@ -26,6 +26,7 @@
 1.9 Derived forms and macros/let 2
 10 Expansion process/expr 1
 10 Expansion process/expr 2
+10 Expansion process/expr 3
 10 Expansion process/expr 4
 10 Expansion process/restriction 1
 10 Expansion process/restriction 2
@@ -399,6 +400,9 @@
 11.7.4.3 Arithmetic operations/opr 93
 11.7.4.3 Arithmetic operations/opr 94
 11.7.4.3 Arithmetic operations/opr 95
+11.7.4.3 Arithmetic operations/opr 96
+11.7.4.3 Arithmetic operations/opr 97
+11.7.4.3 Arithmetic operations/opr 98
 11.7.4.3 Arithmetic operations/opr 99
 11.7.4.3 Arithmetic operations/opr unspec 2
 11.7.4.4 Numerical Input and Output/num str 1
@@ -410,6 +414,10 @@
 11.7.4.4 Numerical Input and Output/num str 7
 11.8 Booleans/bool 1
 11.8 Booleans/bool 10
+11.8 Booleans/bool 11
+11.8 Booleans/bool 12
+11.8 Booleans/bool 13
+11.8 Booleans/bool 14
 11.8 Booleans/bool 2
 11.8 Booleans/bool 3
 11.8 Booleans/bool 4
@@ -553,6 +561,7 @@
 6.6 Evaluation examples/D800
 6.6 Evaluation examples/atan
 7.3 Examples/lib 1
+7.3 Examples/lib 2
 9.1 Primitive expression types/bool
 9.1 Primitive expression types/byte
 9.1 Primitive expression types/expr 1

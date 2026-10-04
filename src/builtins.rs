@@ -137,6 +137,8 @@ pub const PRIMITIVES: &[&str] = &[
     "eq?",
     "eqv?",
     "equal?",
+    "boolean=?",
+    "symbol=?",
     // pairs and lists
     "cons",
     "car",
@@ -912,6 +914,66 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "equal?" => {
             arity(name, &args, 2)?;
             ret(boolv(scm_equal(&args[0], &args[1])))
+        }
+        "boolean=?" => {
+            if args.len() < 2 {
+                return Err("boolean=?: needs at least two arguments".into());
+            }
+            let first = match &args[0] {
+                Value::Bool(b) => *b,
+                other => {
+                    return Err(assert_err(format!(
+                        "boolean=?: not a boolean: {}",
+                        write_to_string(other)
+                    )))
+                }
+            };
+            for a in &args[1..] {
+                match a {
+                    Value::Bool(b) => {
+                        if *b != first {
+                            return ret(Value::Bool(false));
+                        }
+                    }
+                    other => {
+                        return Err(assert_err(format!(
+                            "boolean=?: not a boolean: {}",
+                            write_to_string(other)
+                        )))
+                    }
+                }
+            }
+            ret(Value::Bool(true))
+        }
+        "symbol=?" => {
+            if args.len() < 2 {
+                return Err("symbol=?: needs at least two arguments".into());
+            }
+            let first = match &args[0] {
+                Value::Symbol(s) => *s,
+                other => {
+                    return Err(assert_err(format!(
+                        "symbol=?: not a symbol: {}",
+                        write_to_string(other)
+                    )))
+                }
+            };
+            for a in &args[1..] {
+                match a {
+                    Value::Symbol(s) => {
+                        if *s != first {
+                            return ret(Value::Bool(false));
+                        }
+                    }
+                    other => {
+                        return Err(assert_err(format!(
+                            "symbol=?: not a symbol: {}",
+                            write_to_string(other)
+                        )))
+                    }
+                }
+            }
+            ret(Value::Bool(true))
         }
 
         // ---- pairs / lists

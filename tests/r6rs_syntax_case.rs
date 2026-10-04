@@ -61,6 +61,32 @@ fn bound_ellipsis_identifier_loses_its_special_meaning() {
 }
 
 #[test]
+fn body_level_procedure_transformer_expands_at_definition_time() {
+    // The transformer body runs with the definition environment; a later
+    // definition that changes a captured binding is a §10 violation.
+    assert_eq!(
+        ev(
+            "(let () (define-syntax foo (lambda (e) (let ((+ -)) (+ 1 2))))
+              (define + 2) (foo))"
+        ),
+        "-1"
+    );
+    let env = standard_env_with(Dialect::R6rs);
+    let err = match eval_str(
+        "(let () (define-syntax foo (lambda (e) (+ 1 2))) (define + 2) (foo))",
+        &env,
+    ) {
+        Err(e) => e,
+        Ok(v) => panic!("expected a violation, got {}", write_to_string(&v)),
+    };
+    assert!(
+        scheme_rs::error::strip(&err).contains("conflicts"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
 fn template_introduced_binding_is_hygienic() {
     let src = "
       (define-syntax swap!
