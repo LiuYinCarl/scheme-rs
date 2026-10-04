@@ -81,7 +81,15 @@ fn port_kind_predicates_and_options() {
         "#t"
     );
     assert_eq!(ev("(textual-port? (open-string-input-port \"\"))"), "#t");
-    assert_eq!(ev("(file-options no-create)"), "no-create");
+    // `(file-options ...)` is an enum set over the file-options universe.
+    assert_eq!(
+        ev("(enum-set-member? 'no-create (file-options no-create no-fail))"),
+        "#t"
+    );
+    assert_eq!(
+        ev("(enum-set-member? 'no-truncate (file-options no-create))"),
+        "#f"
+    );
     assert_eq!(ev("(buffer-mode block)"), "block");
     assert_eq!(ev("(eol-style lf)"), "lf");
 }

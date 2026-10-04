@@ -2306,11 +2306,28 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
         }
         // R6RS (rnrs io ports) auxiliary syntax: each yields the symbol naming
         // the requested option.
-        "file-options" | "buffer-mode" | "eol-style" | "error-handling-mode" => {
-            if args.is_empty() {
-                // `(file-options)` with no options is valid.
-                return Ok(State::Return(Value::Nil));
+        "file-options" => {
+            // `(file-options <option> ...)` is an enum set over the
+            // file-options universe (report §8.2); the ports ignore it.
+            let universe = list_from_vec(vec![vs("no-create"), vs("no-fail"), vs("no-truncate")]);
+            let mut members = Vec::with_capacity(args.len());
+            for a in &args {
+                match a {
+                    Value::Symbol(s) => members.push(Value::Symbol(*s)),
+                    other => {
+                        return Err(format!(
+                            "file-options: expected a symbol, got {}",
+                            write_to_string(other)
+                        ))
+                    }
+                }
             }
+            let ctor = lookup_var(&env, intern("%%make-enum-set"))
+                .ok_or_else(|| "file-options: enum support not loaded".to_string())?;
+            let ctor = ctor.borrow().clone();
+            Ok(State::Apply(ctor, vec![universe, list_from_vec(members)]))
+        }
+        "buffer-mode" | "eol-style" | "error-handling-mode" => {
             if args.len() != 1 {
                 return Err(format!("{}: malformed", name));
             }

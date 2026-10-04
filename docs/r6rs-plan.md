@@ -380,8 +380,9 @@ bulk 读取器与 transcoder 访问器已补齐。）
   重命名）；
 - `syntax-rules` 支持 `(syntax-rules <ellipsis> ...)` 自定义省略号，且显式
   指定的省略号标识符若在使用处被绑定则报语法违规（`...` 被局部绑定时只是
-  失去省略号含义）；SRFI-149 的"省略号跟在含内层省略号的子模板后"扩展
-  （`(a b ...) ...`）仍未支持。
+  失去省略号含义）；SRFI-149 的混合 rank 扩展（`(a b ...) ...`、
+  `[Var ... Var2 ...] ...`）已支持：每层省略号只推进有效深度最大的一组
+  模式变量，混合深度不再误报长度不匹配。
 
 ### P10 收尾
 
@@ -394,7 +395,7 @@ bulk 读取器与 transcoder 访问器已补齐。）
 已完成：`(rnrs files)`（`file-exists?`/`delete-file`/`open-file-*`）、
 `(rnrs sorting)`（`list-sort`/`vector-sort`/`vector-sort!`）、
 `(rnrs programs)`（`command-line`、`exit`）都已就位。剩余是若干
-`syntax-case`/SRFI-149 边缘语义与"子库导出拆分"（见上）。
+`syntax-case` 边缘语义（patvar 逃逸检查）与"子库导出拆分"（见上）。
 
 ## 测试与 CI 策略
 
@@ -429,5 +430,5 @@ bulk 读取器与 transcoder 访问器已补齐。）
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 进行中 | bytevector 端口/字符字节访问/transcoder 值完成；余自定义端口与真正转码 |
-| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax 完成；余 SRFI-149 与 patvar 逃逸检查 |
+| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号完成；余 patvar 逃逸检查 |
 | P10 收尾 | 进行中 | programs/files/sorting 就位；余 `docs/r6rs-compliance.md` 与 README |

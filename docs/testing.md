@@ -185,7 +185,9 @@ form 逐条求值，一条失败不拖垮整份文件。
 库系统、记录/哈希表/枚举、条件与 `guard`、Unicode、bytevector 端口与
 `syntax-case`/`quasisyntax` 都已落地。三份语料全部可完整读出：
 `r6rs-report-examples` 571/571、`r6rs-stdlib-examples` 297/297 断言通过且
-0 失败，`r6rs-more` 23/25（余 2 条为已记录的 SRFI-149/patvar 边缘语义）。
+0 失败，`r6rs-more` 24/25（余 1 条为已记录的 patvar 逃逸检查）。
+另有 `tests/r6rs_larceny.rs`：从 Larceny `test/R6RS/` 取的可移植 R6RS
+顶层程序（`tests/scm/r6rs/upstream-larceny/`），6/6 通过。
 报告里逐条打印失败原因（含 expected/got），基线记录的就是这些"必须继续
 通过"的用例；覆盖范围与已知偏差见 [r6rs-compliance.md](r6rs-compliance.md)，
 后续阶段见 [r6rs-plan.md](r6rs-plan.md)。

@@ -143,16 +143,10 @@ fn expand(
             let mut i = 0;
             while i < items.len() {
                 if !escape && i + 1 < items.len() && is_ellipsis(&items[i + 1]) {
-                    let vars = template_vars(&items[i], env);
-                    if vars.is_empty() {
-                        return Err(
-                            "syntax: ellipsis follows a template with no pattern variable".into(),
-                        );
-                    }
-                    let n = rep_count(&vars, env, proj)?;
+                    let (iter, n) = select_iter_vars(&items[i], env, proj)?;
                     for j in 0..n {
                         let mut sub = proj.clone();
-                        for var in &vars {
+                        for var in &iter {
                             if let Some(entry) = sub.iter_mut().find(|(s, _)| s == var) {
                                 entry.1.push(j);
                             } else {
@@ -191,54 +185,104 @@ fn is_ellipsis(v: &Value) -> bool {
     matches!(v, Value::Symbol(s) if sym_str(*s) == ELLIPSIS)
 }
 
-fn template_vars(v: &Value, env: &Rc<Env>) -> Vec<Sym> {
-    let mut out = Vec::new();
-    collect_vars(v, env, &mut out);
-    out
+/// Pick the pattern variables an ellipsis iterates and how many times.
+///
+/// Each variable's *effective* depth is its remaining nesting depth minus the
+/// ellipses applied to it within the subtemplate. Only the variables with the
+/// greatest effective depth are advanced (report §11.19 / SRFI-149): in
+/// `[Var ... Var2 ...] ...` the outer ellipsis advances `Var2` (depth 2, one
+/// level consumed inside) while `Var` (depth 1) is left to its inner `...`.
+fn select_iter_vars(item: &Value, env: &Rc<Env>, proj: &Proj) -> Result<(Vec<Sym>, usize), String> {
+    // (var, remaining depth, internal ellipses, count)
+    let mut infos: Vec<(Sym, usize, usize, usize)> = Vec::new();
+    collect_ell_infos(item, env, proj, 0, &mut infos)?;
+    if infos.is_empty() {
+        return Err("syntax: ellipsis follows a template with no repeatable variable".into());
+    }
+    let max = infos
+        .iter()
+        .map(|(_, remaining, internal, _)| remaining.saturating_sub(*internal))
+        .max()
+        .unwrap_or(0);
+    let mut n: Option<usize> = None;
+    let mut iter = Vec::new();
+    for (var, remaining, internal, count) in &infos {
+        if remaining.saturating_sub(*internal) != max {
+            continue;
+        }
+        iter.push(*var);
+        match n {
+            None => n = Some(*count),
+            Some(m) if m == *count => {}
+            Some(_) => return Err("syntax: ellipsis length mismatch".into()),
+        }
+    }
+    Ok((iter, n.unwrap()))
 }
 
-fn collect_vars(v: &Value, env: &Rc<Env>, out: &mut Vec<Sym>) {
+/// Walk a template item collecting its pattern variables with (remaining
+/// nesting depth, ellipses applied within the item). `acc` accumulates the
+/// internal ellipsis count from enclosing `(subtemplate ...)` groups.
+fn collect_ell_infos(
+    v: &Value,
+    env: &Rc<Env>,
+    proj: &Proj,
+    acc: usize,
+    out: &mut Vec<(Sym, usize, usize, usize)>,
+) -> Result<(), String> {
     match v {
         Value::Symbol(s) => {
-            if pattern_var(env, *s).is_some() && !out.contains(s) {
-                out.push(*s);
+            let obj = match pattern_var(env, *s) {
+                Some(o) => o,
+                None => return Ok(()),
+            };
+            let path = proj
+                .iter()
+                .find(|(x, _)| x == s)
+                .map(|(_, p)| p.clone())
+                .unwrap_or_default();
+            let remaining = tree_depth(&descend(&obj.multi, &path)?);
+            let count = many_len(&obj.multi, &path)?;
+            match out.iter_mut().find(|(x, _, _, _)| x == s) {
+                Some(e) => {
+                    if acc > e.2 {
+                        e.2 = acc;
+                    }
+                }
+                None => out.push((*s, remaining, acc, count)),
             }
         }
         Value::Pair(_) => {
-            if let Some((items, tail)) = list_to_vec(v) {
-                for it in &items {
-                    collect_vars(it, env, out);
+            let (items, tail) =
+                list_to_vec(v).ok_or_else(|| "syntax: circular template".to_string())?;
+            let mut i = 0;
+            while i < items.len() {
+                let mut j = 0;
+                while i + 1 + j < items.len() && is_ellipsis(&items[i + 1 + j]) {
+                    j += 1;
                 }
-                collect_vars(&tail, env, out);
+                collect_ell_infos(&items[i], env, proj, acc + j, out)?;
+                i += 1 + j;
             }
+            collect_ell_infos(&tail, env, proj, acc, out)?;
         }
         Value::Vector(items) => {
             for it in items.borrow().iter() {
-                collect_vars(it, env, out);
+                collect_ell_infos(it, env, proj, acc, out)?;
             }
         }
         _ => {}
     }
+    Ok(())
 }
 
-fn rep_count(vars: &[Sym], env: &Rc<Env>, proj: &Proj) -> Result<usize, String> {
-    let mut n: Option<usize> = None;
-    for var in vars {
-        let obj = pattern_var(env, *var)
-            .ok_or_else(|| "syntax: ellipsis variable is not a pattern variable".to_string())?;
-        let path = proj
-            .iter()
-            .find(|(s, _)| s == var)
-            .map(|(_, p)| p.clone())
-            .unwrap_or_default();
-        let count = many_len(&obj.multi, &path)?;
-        match n {
-            None => n = Some(count),
-            Some(m) if m == count => {}
-            Some(_) => return Err("syntax: ellipsis length mismatch".into()),
-        }
+/// Number of nested `Many` levels in a match tree (its remaining nesting
+/// depth at the current projection).
+fn tree_depth(tree: &Rc<MatchTree>) -> usize {
+    match tree.as_ref() {
+        MatchTree::One(_) => 0,
+        MatchTree::Many(v) => 1 + v.first().map(tree_depth).unwrap_or(0),
     }
-    n.ok_or_else(|| "syntax: empty ellipsis group".to_string())
 }
 
 fn descend(tree: &Option<Rc<MatchTree>>, path: &[usize]) -> Result<Rc<MatchTree>, String> {

@@ -559,16 +559,30 @@ impl<'a> Expander<'a> {
         k: usize,
         data: bool,
     ) -> Result<Vec<Value>, String> {
-        // pattern vars of item bound to Many at this level
-        let mut vars: Vec<Sym> = Vec::new();
-        let mut seen: HashSet<Sym> = HashSet::new();
-        collect_ell_vars(item, b, &mut vars, &mut seen);
-        if vars.is_empty() {
+        // Pattern variables of `item` that are `Many` at this level, together
+        // with the number of ellipses applied to each *within* the item. The
+        // variables this ellipsis advances are those with the greatest
+        // remaining nesting depth after that internal use: in
+        // `([Var ... Var2 ...]) ...` the outer ellipsis advances `Var2`
+        // (depth 2, one level consumed inside) while `Var` (depth 1) is left
+        // to its inner `...`.
+        let mut infos: Vec<(Sym, usize)> = Vec::new();
+        collect_ell_infos(item, b, self.ell, 0, &mut infos);
+        let effective = |(var, internal): &(Sym, usize)| -> usize {
+            tree_depth(b.get(var).unwrap()).saturating_sub(*internal)
+        };
+        if infos.is_empty() {
             return Err(format!(
                 "syntax-rules: too many ellipsis (no repeatable var in {})",
                 write_to_string(item)
             ));
         }
+        let max_eff = infos.iter().map(effective).max().unwrap_or(0);
+        let vars: Vec<Sym> = infos
+            .iter()
+            .filter(|i| effective(i) == max_eff)
+            .map(|(v, _)| *v)
+            .collect();
         let n = match b.get(&vars[0]).map(|m| m.as_ref()) {
             Some(MatchTree::Many(v)) => v.len(),
             _ => 0,
@@ -590,7 +604,7 @@ impl<'a> Expander<'a> {
             // 深拷贝整棵 Match 树；本轮变量是否参与用 HashSet 查询。
             let mut sub: Bindings = Bindings::with_capacity(b.len());
             for (key, m) in b {
-                let nm = if seen.contains(key) {
+                let nm = if vars.contains(key) {
                     match m.as_ref() {
                         MatchTree::Many(v) => v
                             .get(i)
@@ -613,27 +627,56 @@ impl<'a> Expander<'a> {
     }
 }
 
-/// Collect symbols in `v` that are bound to MatchTree::Many in `b`.
-fn collect_ell_vars(v: &Value, b: &Bindings, vars: &mut Vec<Sym>, seen: &mut HashSet<Sym>) {
-    match v {
-        Value::Symbol(s) => {
-            if matches!(b.get(s).map(|m| m.as_ref()), Some(MatchTree::Many(_))) && seen.insert(*s) {
-                vars.push(*s);
-            }
+/// Collect the `Many`-bound pattern variables occurring in `v` together with
+/// the number of ellipses that apply to each *within* `v` (from enclosing
+/// `(subtemplate ...)` groups). `acc` carries the count from the ancestors.
+fn collect_ell_infos(
+    v: &Value,
+    b: &Bindings,
+    ell: Option<Sym>,
+    acc: usize,
+    out: &mut Vec<(Sym, usize)>,
+) {
+    let record = |s: Sym, n: usize, out: &mut Vec<(Sym, usize)>| {
+        if !matches!(b.get(&s).map(|m| m.as_ref()), Some(MatchTree::Many(_))) {
+            return;
         }
+        match out.iter_mut().find(|(x, _)| *x == s) {
+            Some(e) if n > e.1 => e.1 = n,
+            Some(_) => {}
+            None => out.push((s, n)),
+        }
+    };
+    match v {
+        Value::Symbol(s) => record(*s, acc, out),
         Value::Pair(_) => {
             let (items, rest) = split_list(v);
-            for x in items {
-                collect_ell_vars(&x, b, vars, seen);
+            let mut i = 0;
+            while i < items.len() {
+                let mut j = 0;
+                while i + 1 + j < items.len()
+                    && matches!(&items[i + 1 + j], Value::Symbol(s) if Some(*s) == ell)
+                {
+                    j += 1;
+                }
+                collect_ell_infos(&items[i], b, ell, acc + j, out);
+                i += 1 + j;
             }
-            collect_ell_vars(&rest, b, vars, seen);
+            collect_ell_infos(&rest, b, ell, acc, out);
         }
         Value::Vector(items) => {
-            for x in items.borrow().iter() {
-                collect_ell_vars(x, b, vars, seen);
-            }
+            let as_list = crate::value::list_from_vec(items.borrow().clone());
+            collect_ell_infos(&as_list, b, ell, acc, out);
         }
         _ => {}
+    }
+}
+
+/// Number of nested `Many` levels in a binding tree at the current level.
+fn tree_depth(tree: &MatchTree) -> usize {
+    match tree {
+        MatchTree::One(_) => 0,
+        MatchTree::Many(v) => 1 + v.first().map(|t| tree_depth(t)).unwrap_or(0),
     }
 }
 

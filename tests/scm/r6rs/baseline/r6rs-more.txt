@@ -13,6 +13,7 @@ Check issue 67.2/
 apply/
 bad utf8/
 be-like-begin-alt/
+issue #169 / 1/
 issue #169 / 2/
 library inspection/
 literal pattern match/
