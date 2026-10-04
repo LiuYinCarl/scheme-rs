@@ -24,6 +24,7 @@ use rustyline::hint::Hinter;
 use rustyline::validate::{ValidationContext, ValidationResult, Validator};
 use rustyline::{Context, Editor, Helper};
 
+use crate::dialect::Dialect;
 use crate::env::{resolve, Env, Meaning};
 use crate::eval;
 use crate::number;
@@ -45,7 +46,12 @@ pub enum InputStatus {
 }
 
 pub fn check_input(src: &str) -> InputStatus {
-    match reader::read_all_strict(src) {
+    check_input_with(src, Dialect::R5rs)
+}
+
+/// `check_input` for the REPL's current dialect.
+pub fn check_input_with(src: &str, dialect: Dialect) -> InputStatus {
+    match reader::read_all_strict_with(src, reader::ReadOptions::for_dialect(dialect)) {
         Ok(forms) => InputStatus::Complete(forms),
         Err(ReadError::Eof) => InputStatus::Incomplete,
         Err(ReadError::Msg(m)) => InputStatus::Error(m),
@@ -55,11 +61,16 @@ pub fn check_input(src: &str) -> InputStatus {
 /// rustyline Validator 的判定逻辑：只有完整输入才放行；括号未闭合时回车
 /// 在同一缓冲内续行（多行编辑，可跨行修改，历史按整个输入召回）；
 /// 词法错误提示但不放行，可直接继续编辑修正（Ctrl-C 丢弃）。
+#[cfg(test)]
 fn validate_input(src: &str) -> ValidationResult {
+    validate_input_with(src, Dialect::R5rs)
+}
+
+fn validate_input_with(src: &str, dialect: Dialect) -> ValidationResult {
     if src.trim().is_empty() {
         return ValidationResult::Valid(None);
     }
-    match reader::read_all_strict(src) {
+    match reader::read_all_strict_with(src, reader::ReadOptions::for_dialect(dialect)) {
         Ok(_) => ValidationResult::Valid(None),
         Err(ReadError::Eof) => ValidationResult::Incomplete,
         Err(ReadError::Msg(m)) => ValidationResult::Invalid(Some(format!("read error: {}", m))),
@@ -241,11 +252,13 @@ fn untracked_names(env: &Rc<Env>, defs: &[(Sym, String)]) -> Vec<String> {
 }
 
 /// 顶层 load 成功后，把文件里的顶层 define 也纳入 (view) 记录。
-fn record_file_defs(path: &str, defs: &mut Vec<(Sym, String)>) {
+fn record_file_defs(path: &str, dialect: Dialect, defs: &mut Vec<(Sym, String)>) {
     let Ok(content) = std::fs::read_to_string(path) else {
         return;
     };
-    let Ok(forms) = reader::read_all_strict(&content) else {
+    let Ok(forms) =
+        reader::read_all_strict_with(&content, reader::ReadOptions::for_dialect(dialect))
+    else {
         return;
     };
     for f in &forms {
@@ -298,11 +311,13 @@ fn unload_form_of(v: &Value) -> Option<(bool, String)> {
 }
 
 /// 文件里顶层 define/define-syntax 的名字（解析失败按空表处理）。
-fn file_define_names(path: &str) -> Vec<Sym> {
+fn file_define_names(path: &str, dialect: Dialect) -> Vec<Sym> {
     let Ok(content) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let Ok(forms) = reader::read_all_strict(&content) else {
+    let Ok(forms) =
+        reader::read_all_strict_with(&content, reader::ReadOptions::for_dialect(dialect))
+    else {
         return Vec::new();
     };
     forms.iter().filter_map(defined_name).collect()
@@ -594,7 +609,8 @@ impl Hinter for SchemeHelper {
         if !self.hint || line.trim().is_empty() {
             return None;
         }
-        match reader::read_all_strict(line) {
+        let opts = reader::ReadOptions::for_dialect(self.env.dialect());
+        match reader::read_all_strict_with(line, opts) {
             Err(ReadError::Msg(m)) => Some(format!("  read error: {}", m)),
             Err(ReadError::Eof) => None,
             Ok(forms) => unbound_hint(&forms, &self.env),
@@ -648,7 +664,7 @@ impl Highlighter for SchemeHelper {
 }
 impl Validator for SchemeHelper {
     fn validate(&self, ctx: &mut ValidationContext) -> rustyline::Result<ValidationResult> {
-        Ok(validate_input(ctx.input()))
+        Ok(validate_input_with(ctx.input(), self.env.dialect()))
     }
 }
 impl Helper for SchemeHelper {}
@@ -721,7 +737,7 @@ fn eval_forms(
             }
             // reload：先回滚旧绑定（没有记录也能直接加载），再走正常 load
             let _ = unload_file(&path, env, loads, defs);
-            let names = file_define_names(&path);
+            let names = file_define_names(&path, env.dialect());
             let snap = snapshot_bindings(env, names);
             let load_form = list_from_vec(vec![
                 Value::sym("load"),
@@ -730,7 +746,7 @@ fn eval_forms(
             match catch_internal(|| eval::eval_program(vec![load_form], env)) {
                 Ok(Ok(_)) => {
                     println!("; reloaded {}", path);
-                    record_file_defs(&path, defs);
+                    record_file_defs(&path, env.dialect(), defs);
                     loads.insert(path, snap);
                 }
                 Ok(Err(e)) | Err(e) => {
@@ -749,8 +765,12 @@ fn eval_forms(
         };
         // 顶层 load 的绑定快照必须在求值前（旧绑定随后就被覆盖了）。
         // 检测对象是实际求值的 target：(time (load "x")) 的内层也是 load。
-        let pending = load_path_of(&target)
-            .map(|p| (p.clone(), snapshot_bindings(env, file_define_names(&p))));
+        let pending = load_path_of(&target).map(|p| {
+            (
+                p.clone(),
+                snapshot_bindings(env, file_define_names(&p, env.dialect())),
+            )
+        });
         let t0 = std::time::Instant::now();
         match catch_internal(|| eval::eval_program(vec![target], env)) {
             Ok(Ok(v)) => {
@@ -761,7 +781,7 @@ fn eval_forms(
                 // 绑定快照入 loads 供 unload/reload 回滚
                 if let Some((path, snap)) = pending {
                     println!("; loaded {}", path);
-                    record_file_defs(&path, defs);
+                    record_file_defs(&path, env.dialect(), defs);
                     loads.insert(path, snap);
                 }
                 // 记录顶层定义（重定义同名则更新），供 (view) 查看
@@ -856,7 +876,7 @@ fn run_interactive(env: &Rc<Env>, highlight: bool, hint: bool) {
                     continue;
                 }
                 let _ = rl.add_history_entry(line.as_str());
-                let status = match catch_internal(|| check_input(&line)) {
+                let status = match catch_internal(|| check_input_with(&line, env.dialect())) {
                     Ok(s) => s,
                     Err(e) => InputStatus::Error(e),
                 };
@@ -919,7 +939,7 @@ fn run_plain(env: &Rc<Env>) {
             }
             Ok(_) => {
                 buffer.push_str(&line);
-                let status = match catch_internal(|| check_input(&buffer)) {
+                let status = match catch_internal(|| check_input_with(&buffer, env.dialect())) {
                     Ok(s) => s,
                     Err(e) => InputStatus::Error(e),
                 };

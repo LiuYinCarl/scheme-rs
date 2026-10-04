@@ -50,3 +50,17 @@ fn r5rs_internal_definitions_still_batch_assign() {
         "#<unspecified>"
     );
 }
+
+#[test]
+fn repl_reads_in_the_dialect_of_its_environment() {
+    use scheme_rs::repl::{check_input_with, InputStatus};
+    // `#\x41` is an R6RS hex character literal, not an R5RS name.
+    assert!(matches!(
+        check_input_with(r"#\x41", Dialect::R6rs),
+        InputStatus::Complete(_)
+    ));
+    assert!(matches!(
+        check_input_with(r"#\x41", Dialect::R5rs),
+        InputStatus::Error(_)
+    ));
+}

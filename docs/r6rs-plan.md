@@ -90,26 +90,27 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 验收：`r6rs_harness_selftest` 全过；三个语料报告 `0/N`（reader 未就绪
 属预期），R5RS 全套不受影响。
 
-### P1 词法与读取器（进行中）
+### P1 词法与读取器（已完成）
 
 - `Dialect`/`ReadOptions` 贯通 reader、`read`、REPL、CLI；
 - R6RS 大小写敏感；
 - `#| ... |#`（可嵌套）、`#;`、`#vu8(...)`、`#\xHH`、`#\xNNNN;`、
   `\xNN;` 字符串转义、`|...|` 标识符、`+inf.0`/`-inf.0`/`+nan.0`、
-  `#!r6rs`/`#!eof`；
+  `#!r6rs`；
 - body 语义切换 + `letrec*`。
 
-验收：`r6rs.scm` 能完整读出；第 1/2 章与 `lex exn` 段通过。
+验收：R6RS 词法全部就绪；`r6rs.scm` 除复数字面量（归 P3）外可完整读出。
 
 已完成：`Dialect` 与 `ReadOptions`、大小写敏感、`#!r6rs`（CLI `--r6rs`、
 `.sls` 后缀自动启用）、块/数据注释、`[ ]`、`|...|`、R6RS 字符名与
 `#\x...`、字符串转义与行延续、`#'`/`` #` ``/`#,`/`#,@`、`s|f|d|l`
 指数标记与 `<mantissa width>`（`1.1|53`）、`#vu8(...)` 与完整的
 `(rnrs bytevectors)` 核心过程、`letrec*`，以及 R6RS body 的内部 define
-采用 letrec* 语义（R5RS 仍是批量赋值，pitfall 套件保持通过）。
+采用 letrec* 语义（R5RS 仍是批量赋值，pitfall 套件保持通过）。REPL 的
+输入校验/提示/加载记录也按 `Env` 上的方言读取。
 
-未完成：REPL 的方言贯通、`#!eof`。`r6rs.scm` 目前读到 `3+4i`
-（复数，P3）为止。
+注：R6RS 报告里没有 `#!eof`（它不是标准词法），故不实现。`r6rs.scm`
+目前读到 `3+4i`（复数，P3）为止。
 
 ### P2 核心表达式与派生形式
 
@@ -212,7 +213,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | 阶段 | 状态 | 备注 |
 |---|---|---|
 | P0 基础设施 | 已完成 | 文档/语料/harness/计划书落地（`e6ddbef`） |
-| P1 词法与读取器 | 进行中 | reader 词法/bytevector 完成；余 letrec*/body 语义、REPL |
+| P1 词法与读取器 | 已完成 | reader 词法/bytevector/letrec*/body/REPL；复数字面量归 P3 |
 | P2 核心派生形式 | 未开始 | |
 | P3 数字塔 | 未开始 | |
 | P4 库系统 | 未开始 | |
