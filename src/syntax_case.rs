@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use crate::env::{free_id_eq, lookup_var, Env};
+use crate::env::{free_id_eq, lookup_var, resolve, Env, Meaning};
 use crate::printer::write_to_string;
 use crate::syntax_rules::MatchTree;
 use crate::value::{
@@ -47,6 +47,56 @@ fn pattern_var(env: &Rc<Env>, s: Sym) -> Option<Rc<SyntaxObj>> {
             _ => None,
         },
         None => None,
+    }
+}
+
+/// Recursively give every identifier in `v` the lexical context of `env`
+/// (used by `datum->syntax`); shared identifiers rename consistently.
+fn rename_identifiers(
+    v: &Value,
+    env: &Rc<Env>,
+    renames: &mut std::collections::HashMap<Sym, Sym>,
+) -> Value {
+    match v {
+        Value::Symbol(s) => {
+            // An identifier that is unbound in the template-id's context stays
+            // as-is: that is what lets `(datum->syntax #'k 'break)` introduce
+            // an identifier the surrounding template can capture. A bound
+            // identifier gets the context so it resolves where the template
+            // identifier was bound (e.g. a library's private binding).
+            if matches!(resolve(env, *s), Meaning::Unbound) {
+                return Value::Symbol(*s);
+            }
+            let f = match renames.get(s) {
+                Some(f) => *f,
+                None => {
+                    let f = rename_sym(*s, env);
+                    renames.insert(*s, f);
+                    f
+                }
+            };
+            Value::Symbol(f)
+        }
+        Value::Pair(_) => {
+            if let Some((items, tail)) = list_to_vec(v) {
+                let mut out: Value = rename_identifiers(&tail, env, renames);
+                for it in items.iter().rev() {
+                    out = cons(rename_identifiers(it, env, renames), out);
+                }
+                out
+            } else {
+                v.clone()
+            }
+        }
+        Value::Vector(items) => {
+            let items = items.borrow().clone();
+            let renamed: Vec<Value> = items
+                .iter()
+                .map(|it| rename_identifiers(it, env, renames))
+                .collect();
+            Value::Vector(Rc::new(crate::value::VectorObj::new(renamed)))
+        }
+        other => other.clone(),
     }
 }
 
@@ -245,12 +295,14 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "syntax->datum" => Ok(datum_of(&args[0])),
         "datum->syntax" => {
             let ctxt = as_syntax("datum->syntax", &args[0])?;
-            // R6RS: the datum's identifiers take the context of `ctxt`. We
-            // deliberately do *not* rename them: this is the escape hatch that
-            // lets a macro introduce an identifier visible at the use site
-            // (e.g. the `break` of the report's `loop` example).
+            // R6RS: the datum's identifiers take the lexical context of
+            // `ctxt`. Attaching that context is done by renaming each
+            // identifier against `ctxt`'s environment, so a `datum->syntax`
+            // of `#'k` sees exactly the bindings visible where `k` was bound.
+            let mut renames = std::collections::HashMap::new();
+            let datum = rename_identifiers(&args[1], &ctxt.env, &mut renames);
             Ok(Value::Syntax(Rc::new(SyntaxObj {
-                datum: args[1].clone(),
+                datum,
                 env: ctxt.env.clone(),
                 multi: None,
             })))

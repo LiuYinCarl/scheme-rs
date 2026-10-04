@@ -357,6 +357,8 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
   转义，`(... ...)` 生成字面 `...`）、`with-syntax`、`syntax->datum`、`datum->syntax`、
   `identifier?`、`free-identifier=?`、`bound-identifier=?`、
   `generate-temporaries`（参数可为列表或包列表的语法对象）；
+  另：`datum->syntax` 按 template-id 的词法环境给已绑定标识符附加上下文
+  （未绑定的保持原样，既支持库内省又保留 `loop`/`break` 捕获）；
 - **标识符宏**：在表达式位置（裸符号）也会展开；`identifier-syntax`（一元与
   `set!` 二元形式）、`make-variable-transformer` 与 `set!` 的变量 transformer
   分派；

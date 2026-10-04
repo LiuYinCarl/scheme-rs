@@ -14,6 +14,7 @@ apply/
 bad utf8/
 be-like-begin-alt/
 issue #169 / 2/
+library inspection/
 literal pattern match/
 nested escape ellipsis/
 record/

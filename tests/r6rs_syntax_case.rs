@@ -232,6 +232,26 @@ fn syntax_template_ellipsis_escape() {
 }
 
 #[test]
+fn datum_to_syntax_context() {
+    // The report's `loop`/`break` example: the introduced `break` is unbound
+    // at the use site, so it is captured by the template's `lambda (break)`.
+    let loop_src = "
+      (define-syntax loop
+        (lambda (x)
+          (syntax-case x ()
+            ((k e ...)
+             (with-syntax ((break (datum->syntax (syntax k) 'break)))
+               (syntax (call-with-current-continuation
+                         (lambda (break)
+                           (let f () e ... (f))))))))))
+      (let ((n 3) (ls '()))
+        (loop (if (= n 0) (break ls))
+              (set! n (- n 1))
+              (set! ls (cons 'a ls))))";
+    assert_eq!(ev(loop_src), "(a a a)");
+}
+
+#[test]
 fn datum_conversions() {
     let src = "
       (define-syntax check-datum
