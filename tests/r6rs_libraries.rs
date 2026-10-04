@@ -151,3 +151,18 @@ fn library_body_may_shadow_an_imported_binding() {
         (list p q)";
     assert_eq!(ev(src), "(1 2)");
 }
+
+#[test]
+fn derived_syntax_can_be_imported_renamed_and_prefixed() {
+    // Built-in special forms are library bindings like any other, so
+    // `rename`/`only`/`prefix` work on them (chez-srfi's `(srfi :5 let)`
+    // relies on `(rename (rnrs) (let ...))`).
+    assert_eq!(
+        ev("(import (rename (rnrs) (let rnrs:let))) (rnrs:let ((x 1)) x)"),
+        "1"
+    );
+    assert_eq!(
+        ev("(import (prefix (only (rnrs) cond) r:)) (r:cond (#t 'yes) (else 'no))"),
+        "yes"
+    );
+}

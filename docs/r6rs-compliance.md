@@ -47,7 +47,9 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 - **库系统**：`library`/`export`/`(rename ...)`/`import` 与
   `only`/`except`/`prefix`/`rename`/`for` import set、按名字解析、磁盘
   `.sls` 加载（含循环依赖检测）、导入绑定共享 location、宏导出保持卫生、
-  `(rnrs eval)` 的 `eval`/`environment`。
+  `(rnrs eval)` 的 `eval`/`environment`；内建派生语法（`let`/`cond`…）也作为
+  库绑定，可被 `only`/`rename`/`prefix` 导入（chez-srfi 的 `(srfi :5 let)`
+  这类库依赖 `(rename (rnrs) (let ...))`）。
 - **记录/哈希表/枚举**：三套记录库（句法/过程/检查层）、`(rnrs hashtables)`
   （含自定义 hash/等价）、`(rnrs enums)` 与 `define-enumeration`。
 - **条件与异常**：复合 `condition`、`define-condition-type`、标准条件类型、

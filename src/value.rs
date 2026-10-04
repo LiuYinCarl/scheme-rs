@@ -90,6 +90,12 @@ pub fn rename_sym(orig: Sym, env: &Rc<Env>) -> Sym {
     fresh
 }
 
+/// Register `fresh` as an alias for `orig` resolved in `env`. Used when a
+/// library imports/renames a builtin keyword (`(rename (rnrs) (let l))`).
+pub fn register_rename(fresh: Sym, orig: Sym, env: Rc<Env>) {
+    RENAMES.with(|r| r.borrow_mut().insert(fresh, (orig, env)));
+}
+
 pub fn get_rename(s: Sym) -> Option<(Sym, Rc<Env>)> {
     RENAMES.with(|r| r.borrow().get(&s).cloned())
 }

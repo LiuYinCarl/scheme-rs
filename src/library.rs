@@ -27,6 +27,9 @@ use crate::value::{intern, proper_list, sym_str, Sym, Value};
 pub enum Binding {
     Var(Rc<RefCell<Value>>),
     Macro(Rc<Transformer>),
+    /// A builtin special form (`let`, `cond`, …): importable and renameable,
+    /// but not a variable or macro.
+    Keyword(Sym),
 }
 
 pub struct Library {
@@ -108,16 +111,17 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
     for (k, t) in env.macros.borrow().iter() {
         exports.insert(*k, Binding::Macro(t.clone()));
     }
+    // Built-in special forms are part of `(rnrs)` and can be imported,
+    // renamed, or restricted like any other binding.
+    for k in crate::env::KEYWORDS {
+        let s = intern(k);
+        exports.insert(s, Binding::Keyword(s));
+    }
     STD_BINDINGS.with(|b| {
         let mut b = b.borrow_mut();
         b.clear();
         for k in exports.keys() {
             b.insert(*k);
-        }
-        // Built-in special forms are part of the implicit `(rnrs)` import
-        // too, so they cannot be redefined in R6RS mode.
-        for k in crate::env::KEYWORDS {
-            b.insert(intern(k));
         }
     });
     let lib = Rc::new(Library {
@@ -177,6 +181,7 @@ fn binding_of(env: &Rc<Env>, s: Sym) -> Result<Binding, String> {
     match resolve(env, s) {
         Meaning::Var(loc) => Ok(Binding::Var(loc)),
         Meaning::Macro(t) => Ok(Binding::Macro(t)),
+        Meaning::Keyword(k) => Ok(Binding::Keyword(k)),
         _ => Err(format!(
             "library: exported identifier is not bound: {}",
             sym_str(s)
@@ -394,6 +399,12 @@ pub fn import_into(env: &Rc<Env>, spec: &Value) -> Result<(), String> {
         match b {
             Binding::Var(loc) => env.define_alias(name, loc),
             Binding::Macro(t) => env.define_macro(name, t),
+            // Keywords live in the global keyword table, so a rename just
+            // records the alias; the identity case needs nothing.
+            Binding::Keyword(k) if name != k => {
+                crate::value::register_rename(name, k, Env::new(None));
+            }
+            Binding::Keyword(_) => {}
         }
     }
     Ok(())
