@@ -511,7 +511,26 @@ fn print_trace(cont: &Cont) {
 fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, String> {
     match &expr {
         Value::Symbol(s) => match resolve(&env, *s) {
-            Meaning::Var(loc) => Ok(State::Return(loc.borrow().clone())),
+            Meaning::Var(loc) => {
+                let v = loc.borrow().clone();
+                if matches!(v, Value::Unassigned) {
+                    if env.dialect().is_r6rs() {
+                        Err(crate::error::tag(
+                            "assertion",
+                            format!(
+                                "variable used before initialization: {}",
+                                crate::value::display_name(*s)
+                            ),
+                        ))
+                    } else {
+                        // R5RS leaves the value unspecified; keep the
+                        // historical #<unspecified> behavior.
+                        Ok(State::Return(Value::Unspecified))
+                    }
+                } else {
+                    Ok(State::Return(v))
+                }
+            }
             // R6RS identifier macros (`identifier-syntax`) are procedure
             // transformers and expand in expression position too. A plain
             // `syntax-rules` macro name used as an expression stays an error
@@ -1333,7 +1352,7 @@ pub fn kick_body(m: &mut Machine, prep: BodyPrep, env: Rc<Env>) -> State {
     let e2 = Env::new(Some(env));
     let mut locs = Vec::new();
     for (name, _) in &prep.defines {
-        locs.push(e2.define_loc(*name, Value::Unspecified));
+        locs.push(e2.define_loc(*name, Value::Unassigned));
     }
     let mut rhss: Vec<Value> = prep.defines.into_iter().map(|(_, r)| r).collect();
     let first = rhss.remove(0);
@@ -2538,7 +2557,7 @@ fn desugar_letrec(args: &[Value]) -> Result<Value, String> {
     );
     let mut outer_app = vec![outer_lam];
     for _ in &vars {
-        outer_app.push(Value::Unspecified);
+        outer_app.push(Value::Unassigned);
     }
     Ok(list_from_vec(outer_app))
 }
@@ -2564,7 +2583,7 @@ fn desugar_letrec_star(args: &[Value]) -> Result<Value, String> {
     let lam = make_lambda(vars.iter().map(|s| Value::Symbol(*s)).collect(), inner);
     let mut app = vec![lam];
     for _ in &vars {
-        app.push(Value::Unspecified);
+        app.push(Value::Unassigned);
     }
     Ok(list_from_vec(app))
 }
@@ -2779,6 +2798,12 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
 // after/before。模板只是数据时 kick 直接返回 State::Return，不压帧。
 
 fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result<State, String> {
+    // A subtree with no quasiquote syntax at all is constant: return it as-is
+    // so repeated evaluations share the literal structure (R6RS permits this,
+    // and the report's `qq lit` examples require it).
+    if is_quasi_constant(t, env)? {
+        return Ok(State::Return(t.clone()));
+    }
     match t {
         Value::Pair(p) => {
             let (a, d) = {
@@ -2854,6 +2879,39 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
             kick_quasi(m, &as_list, depth, env)
         }
         _ => Ok(State::Return(t.clone())),
+    }
+}
+
+/// Does `t` contain no `quasiquote`/`unquote`/`unquote-splicing` at all?
+fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String> {
+    match t {
+        Value::Pair(p) => {
+            let (a, d) = {
+                let b = p.borrow();
+                (b.0.clone(), b.1.clone())
+            };
+            if let Value::Symbol(s) = &a {
+                if matches!(
+                    aux_name(env, *s)?.as_deref(),
+                    Some("quasiquote") | Some("unquote") | Some("unquote-splicing")
+                ) {
+                    return Ok(false);
+                }
+            }
+            if !is_quasi_constant(&a, env)? {
+                return Ok(false);
+            }
+            is_quasi_constant(&d, env)
+        }
+        Value::Vector(items) => {
+            for it in items.borrow().iter() {
+                if !is_quasi_constant(it, env)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(true),
     }
 }
 

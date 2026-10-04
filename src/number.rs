@@ -406,6 +406,11 @@ pub fn mul(args: &[Value]) -> Result<Value, String> {
     if any_complex(args) {
         return complex_mul(args);
     }
+    // R6RS 11.7.4.3 explicitly permits the exact-zero result:
+    // `(* 0 +inf.0)` => 0 and `(* 0 +nan.0)` => 0.
+    if args.iter().any(is_exact_zero) {
+        return Ok(Value::Int(BigInt::zero()));
+    }
     if args.iter().any(|a| matches!(a, Value::Real(_))) {
         let mut s = 1.0;
         for a in args {
@@ -940,6 +945,15 @@ pub fn exp_op(v: &Value) -> Result<Value, String> {
 pub fn log_op(v: &Value) -> Result<Value, String> {
     want_num("log", v)?;
     match v {
+        // R6RS: `(log 0)` raises &assertion.
+        Value::Int(i) if i.is_zero() => Err(crate::error::tag(
+            "assertion",
+            "log: undefined for exact zero",
+        )),
+        Value::Rational(r) if r.is_zero() => Err(crate::error::tag(
+            "assertion",
+            "log: undefined for exact zero",
+        )),
         Value::Complex(c) => {
             let (r, i) = (to_f64_lossy(&c.re), to_f64_lossy(&c.im));
             Ok(Value::Complex(std::rc::Rc::new(Complex {

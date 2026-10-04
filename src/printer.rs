@@ -158,6 +158,7 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
         }
         Value::Eof => out.push_str("#<eof>"),
         Value::Unspecified => out.push_str("#<unspecified>"),
+        Value::Unassigned => out.push_str("#<unassigned>"),
         Value::Promise(_) => out.push_str("#<promise>"),
         Value::Values(xs) => {
             out.push_str("#<values");

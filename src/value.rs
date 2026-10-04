@@ -26,7 +26,7 @@
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use crate::env::Env;
@@ -243,6 +243,9 @@ pub enum Value {
     Port(Rc<crate::port::Port>),
     Eof,
     Unspecified,
+    /// Internal marker for a letrec/body binding that has not been
+    /// initialized yet; referencing it raises `&assertion` (R6RS 11.4.6).
+    Unassigned,
     Promise(Rc<RefCell<Promise>>),
     Values(Rc<Vec<Value>>),
     Env(Rc<Env>),
@@ -355,6 +358,7 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (Port(x), Port(y)) => Rc::ptr_eq(x, y),
         (Eof, Eof) => true,
         (Unspecified, Unspecified) => true,
+        (Unassigned, Unassigned) => true,
         (Promise(x), Promise(y)) => Rc::ptr_eq(x, y),
         (Env(x), Env(y)) => Rc::ptr_eq(x, y),
         (RecordType(x), RecordType(y)) => Rc::ptr_eq(x, y),
@@ -379,7 +383,9 @@ pub fn scm_eqv(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// 结构相等（R5RS equal?），环形结构按"同构假设"判定回边。
+/// 结构相等（R5RS/R6RS equal?），环形结构按**共归纳**判定回边：一对
+/// 已在当前比较路径上的节点视为相等（"假设相等"），这满足 R6RS 对
+/// 环形结构的例子（1-环与 3-环若无限展开相同即 equal?）。
 ///
 /// 两处已知的代价（如实记录，暂未改实现）：
 /// - 仅 cdr 方向做了迭代；car 方向仍是递归且深度无界，深嵌套的 car 树
@@ -388,16 +394,15 @@ pub fn scm_eqv(a: &Value, b: &Value) -> bool {
 ///   （无环但大量共享子结构）同一子树会被反复比较，最坏是指数复杂度。
 ///   全局记忆化可解，但与环的路径语义有冲突，需要更谨慎的设计。
 pub fn scm_equal(a: &Value, b: &Value) -> bool {
-    let mut visited: HashMap<usize, usize> = HashMap::new();
+    let mut visited: HashSet<(usize, usize)> = HashSet::new();
     equal_go(a, b, &mut visited)
 }
 
-/// visited 是"当前递归路径上"的节点对应表：进入节点前插入 (ptr_a →
-/// ptr_b)，离开节点后删除。若比较中再次遇到已在表中的 ptr_a，说明遇到了
-/// 环（环形 pair/vector），按"假设同构"处理：对应目标相同返回 true，
-/// 不同则说明两边回边结构不同，返回 false。路径外（已比较完）的节点会被
-/// 移除，因此 DAG 共享结构每次都会如实比较，不会误判。
-fn equal_go(a: &Value, b: &Value, visited: &mut HashMap<usize, usize>) -> bool {
+/// visited 是"当前递归路径上"的节点对集合：进入一对节点前插入 (ptr_a,
+/// ptr_b)，离开后删除。若比较中再次遇到同一对，说明遇到环，按共归纳假设
+/// 返回 true。路径外（已比较完）的对会被移除，因此 DAG 共享结构每次都会
+/// 如实比较，不会误判。
+fn equal_go(a: &Value, b: &Value, visited: &mut HashSet<(usize, usize)>) -> bool {
     use Value::*;
     if scm_eqv(a, b) {
         return true;
@@ -408,18 +413,18 @@ fn equal_go(a: &Value, b: &Value, visited: &mut HashMap<usize, usize>) -> bool {
             // 递归会撑爆 Rust 栈）；仅 car 方向保留递归，其深度受限于数据
             // 的嵌套层级。迭代中沿途节点一直留在 visited 里（等价于递归版
             // 的"当前路径"），退出循环时统一移除。
-            let mut chain: Vec<usize> = Vec::new();
+            let mut chain: Vec<(usize, usize)> = Vec::new();
             let mut cur = (Rc::clone(x), Rc::clone(y));
             let r = loop {
                 if Rc::ptr_eq(&cur.0, &cur.1) {
                     break true;
                 }
                 let (px, py) = (Rc::as_ptr(&cur.0) as usize, Rc::as_ptr(&cur.1) as usize);
-                if let Some(&seen) = visited.get(&px) {
-                    break seen == py; // 环：按同构假设判定
+                if visited.contains(&(px, py)) {
+                    break true; // 环：共归纳假设相等
                 }
-                visited.insert(px, py);
-                chain.push(px);
+                visited.insert((px, py));
+                chain.push((px, py));
                 let (xa, xd, ya, yd) = {
                     let (bx, by) = (cur.0.borrow(), cur.1.borrow());
                     (bx.0.clone(), bx.1.clone(), by.0.clone(), by.1.clone())
@@ -432,8 +437,8 @@ fn equal_go(a: &Value, b: &Value, visited: &mut HashMap<usize, usize>) -> bool {
                     (da, db) => break equal_go(&da, &db, visited),
                 }
             };
-            for px in chain {
-                visited.remove(&px);
+            for p in chain {
+                visited.remove(&p);
             }
             r
         }
@@ -441,20 +446,20 @@ fn equal_go(a: &Value, b: &Value, visited: &mut HashMap<usize, usize>) -> bool {
         (Bytevector(x), Bytevector(y)) => *x.borrow() == *y.borrow(),
         (Vector(x), Vector(y)) => {
             let (px, py) = (Rc::as_ptr(x) as usize, Rc::as_ptr(y) as usize);
-            if let Some(&seen) = visited.get(&px) {
-                return seen == py; // 环：按同构假设判定
+            if visited.contains(&(px, py)) {
+                return true; // 环：共归纳假设相等
             }
             if x.borrow().len() != y.borrow().len() {
                 return false;
             }
-            visited.insert(px, py);
+            visited.insert((px, py));
             let r = {
                 let (bx, by) = (x.borrow(), y.borrow());
                 bx.iter()
                     .zip(by.iter())
                     .all(|(u, v)| equal_go(u, v, visited))
             };
-            visited.remove(&px);
+            visited.remove(&(px, py));
             r
         }
         _ => false,
