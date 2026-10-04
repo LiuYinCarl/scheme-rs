@@ -532,42 +532,51 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
             "fields" => {
                 let type_str = sym_str(type_name);
                 for spec in &parts[1..] {
-                    let sp = proper_list(spec).ok_or_else(|| {
-                        format!("define-record-type: bad field: {}", write_to_string(spec))
-                    })?;
-                    let (mutable, fname, accessor, mutator) = match sp.as_slice() {
-                        [Value::Symbol(m), Value::Symbol(f), Value::Symbol(a), Value::Symbol(mu)]
-                            if sym_str(crate::value::root_symbol(*m)) == "mutable" =>
-                        {
-                            (true, *f, *a, Some(*mu))
-                        }
-                        [Value::Symbol(m), Value::Symbol(f), Value::Symbol(a)]
-                            if sym_str(crate::value::root_symbol(*m)) == "immutable" =>
-                        {
-                            (false, *f, *a, None)
-                        }
-                        [Value::Symbol(m), Value::Symbol(f)]
-                            if sym_str(crate::value::root_symbol(*m)) == "mutable" =>
-                        {
-                            let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
-                            let mu = intern(&format!("{}-set!", sym_str(a)));
-                            (true, *f, a, Some(mu))
-                        }
-                        [Value::Symbol(m), Value::Symbol(f)]
-                            if sym_str(crate::value::root_symbol(*m)) == "immutable" =>
-                        {
-                            let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
-                            (false, *f, a, None)
-                        }
-                        [Value::Symbol(f)] => {
+                    // A bare field name abbreviates `(immutable <name>)`.
+                    let (mutable, fname, accessor, mutator) = match spec {
+                        Value::Symbol(f) => {
                             let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
                             (false, *f, a, None)
                         }
                         _ => {
-                            return Err(format!(
-                                "define-record-type: bad field: {}",
-                                write_to_string(spec)
-                            ))
+                            let sp = proper_list(spec).ok_or_else(|| {
+                                format!("define-record-type: bad field: {}", write_to_string(spec))
+                            })?;
+                            match sp.as_slice() {
+                                [Value::Symbol(m), Value::Symbol(f), Value::Symbol(a), Value::Symbol(mu)]
+                                    if sym_str(crate::value::root_symbol(*m)) == "mutable" =>
+                                {
+                                    (true, *f, *a, Some(*mu))
+                                }
+                                [Value::Symbol(m), Value::Symbol(f), Value::Symbol(a)]
+                                    if sym_str(crate::value::root_symbol(*m)) == "immutable" =>
+                                {
+                                    (false, *f, *a, None)
+                                }
+                                [Value::Symbol(m), Value::Symbol(f)]
+                                    if sym_str(crate::value::root_symbol(*m)) == "mutable" =>
+                                {
+                                    let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
+                                    let mu = intern(&format!("{}-set!", sym_str(a)));
+                                    (true, *f, a, Some(mu))
+                                }
+                                [Value::Symbol(m), Value::Symbol(f)]
+                                    if sym_str(crate::value::root_symbol(*m)) == "immutable" =>
+                                {
+                                    let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
+                                    (false, *f, a, None)
+                                }
+                                [Value::Symbol(f)] => {
+                                    let a = intern(&format!("{}-{}", type_str, sym_str(*f)));
+                                    (false, *f, a, None)
+                                }
+                                _ => {
+                                    return Err(format!(
+                                        "define-record-type: bad field: {}",
+                                        write_to_string(spec)
+                                    ))
+                                }
+                            }
                         }
                     };
                     fields.push(FieldSpec {

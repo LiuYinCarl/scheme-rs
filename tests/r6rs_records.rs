@@ -162,3 +162,26 @@ fn record_write_shows_fields() {
     let v = eval_str(src, &env).unwrap();
     assert_eq!(write_to_string(&v), "#<record p 42>");
 }
+
+#[test]
+fn bare_field_names_abbreviate_immutable() {
+    // Report §6.2: a field spec may be just a field name, which abbreviates
+    // `(immutable <name>)` with generated accessor names.
+    assert_eq!(
+        ev(
+            "(define-record-type dual-number (fields epsilon primal perturbation))
+            (list (dual-number-epsilon (make-dual-number 1 2 3))
+                  (dual-number-primal (make-dual-number 1 2 3))
+                  (dual-number-perturbation (make-dual-number 1 2 3)))"
+        ),
+        "(1 2 3)"
+    );
+    // Mixed bare and `(mutable ...)` specs.
+    assert_eq!(
+        ev("(define-record-type t (fields a (mutable b) (immutable c)))
+            (let ((v (make-t 1 2 3)))
+              (t-b-set! v 9)
+              (list (t-a v) (t-b v) (t-c v)))"),
+        "(1 9 3)"
+    );
+}
