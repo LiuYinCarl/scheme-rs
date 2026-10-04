@@ -178,8 +178,13 @@ form 逐条求值，一条失败不拖垮整份文件。
 进度用 `baseline/<suite>.txt` 棘轮：记录语料字节摘要与"必须继续通过"
 的用例集合，测试断言基线用例全部通过；新通过用
 `R6RS_BLESS=1 cargo test --test r6rs_suites` 收进基线。
-`r6rs_harness_selftest` 保证 harness 本身可用。当前三份语料的 reader
-尚未就绪，报告为 `0/N` 并打印首个读取错误——这是计划中的起点，详见
+`r6rs_harness_selftest` 保证 harness 本身可用。
+
+当前状态（2026-10-05）：R6RS reader 模式（大小写敏感、注释、字符/字符串
+转义、`#'` 等）与 bytevector 已落地。`r6rs-more` 可完整读出、11/12 通过；
+`r6rs-stdlib-examples` 55 条通过；`r6rs-report-examples` 读到复数字面量
+处（属 P3 数字塔）之前 172 条通过。报告里逐条打印读取中断位置与失败
+原因，基线记录的就是这些"必须继续通过"的用例。后续阶段见
 [r6rs-plan.md](r6rs-plan.md)。
 
 ## 覆盖率

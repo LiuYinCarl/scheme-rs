@@ -4,6 +4,7 @@
 use std::process::ExitCode;
 
 use scheme_rs::builtins;
+use scheme_rs::dialect::Dialect;
 use scheme_rs::eval;
 use scheme_rs::reader;
 use scheme_rs::repl;
@@ -11,15 +12,18 @@ use scheme_rs::repl;
 fn main() -> ExitCode {
     let mut highlight = true;
     let mut hint = true;
+    let mut r6rs = false;
     let mut file: Option<String> = None;
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--no-highlight" => highlight = false,
             "--no-hint" => hint = false,
+            "--r6rs" => r6rs = true,
             "-h" | "--help" => {
-                println!("Usage: scheme-rs [--no-highlight] [--no-hint] [file.scm]");
+                println!("Usage: scheme-rs [--no-highlight] [--no-hint] [--r6rs] [file.scm]");
                 println!("  --no-highlight  关闭 REPL 语法高亮（默认开启）");
                 println!("  --no-hint       关闭 REPL 实时错误提示（默认开启）");
+                println!("  --r6rs          以 R6RS 模式读取/求值（.sls/.r6rs 后缀自动启用）");
                 println!("  file.scm        执行文件；缺省进入 REPL");
                 return ExitCode::SUCCESS;
             }
@@ -30,7 +34,16 @@ fn main() -> ExitCode {
             }
         }
     }
-    let env = builtins::standard_env();
+    let dialect = if r6rs
+        || file
+            .as_deref()
+            .is_some_and(|f| f.ends_with(".sls") || f.ends_with(".r6rs"))
+    {
+        Dialect::R6rs
+    } else {
+        Dialect::R5rs
+    };
+    let env = builtins::standard_env_with(dialect);
     match file {
         Some(f) => run_file(&f, &env),
         None => {
@@ -50,7 +63,7 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
     };
     // 用严格版读取：文件末尾 datum 未闭合必须报错（read_all 会把末尾
     // 未写完的 datum 静默丢弃，导致残缺脚本"成功"退出）。
-    let forms = match reader::read_all_strict(&content) {
+    let (dialect, forms) = match reader::read_program(&content, env.dialect()) {
         Ok(f) => f,
         Err(reader::ReadError::Eof) => {
             eprintln!("scheme-rs: unexpected end of input in {}", path);
@@ -61,6 +74,9 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if dialect != env.dialect() {
+        env.set_dialect(dialect);
+    }
     // 与 REPL 同一层 panic 兜底：解释器内部 bug 降级为普通错误，非零退出
     match repl::catch_internal(|| eval::eval_program(forms, env)) {
         Ok(Ok(_)) => ExitCode::SUCCESS,

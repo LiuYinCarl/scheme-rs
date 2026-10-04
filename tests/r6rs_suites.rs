@@ -20,7 +20,8 @@
 use std::collections::BTreeSet;
 use std::rc::Rc;
 
-use scheme_rs::builtins::standard_env;
+use scheme_rs::builtins::standard_env_with;
+use scheme_rs::dialect::Dialect;
 use scheme_rs::env::Env;
 use scheme_rs::eval::{eval_program, eval_str};
 use scheme_rs::port::{self, Port};
@@ -62,7 +63,7 @@ struct Outcome {
 
 /// A fresh interpreter environment with the harness prelude loaded.
 fn prelude_env() -> Rc<Env> {
-    let env = standard_env();
+    let env = standard_env_with(Dialect::R6rs);
     let prelude = std::fs::read_to_string(manifest_path("tests/scm/r6rs/prelude.scm"))
         .expect("read tests/scm/r6rs/prelude.scm");
     eval_str(&prelude, &env).unwrap_or_else(|e| panic!("r6rs prelude failed to load: {}", e));
@@ -77,16 +78,31 @@ fn run_program(env: &Rc<Env>, src: &str) -> Outcome {
     port::set_current_output(out.clone());
 
     let mut outcome = Outcome::default();
-    match reader::read_all_strict(src) {
-        Ok(forms) => {
-            for (i, form) in forms.iter().enumerate() {
-                if let Err(e) = eval_program(vec![form.clone()], env) {
-                    outcome.errors.push(format!("top-level form {}: {}", i, e));
-                }
-            }
+    let (forms, read_error) =
+        reader::read_all_strict_partial(src, reader::ReadOptions::for_dialect(env.dialect()));
+    outcome.read_error = read_error.map(|e| match e {
+        ReadError::Eof => format!(
+            "unexpected end of input after {} datum(s); last datum: {}",
+            forms.len(),
+            forms
+                .last()
+                .map(last_datum_brief)
+                .unwrap_or_else(|| "<none>".to_string())
+        ),
+        ReadError::Msg(m) => format!(
+            "{} (after {} datum(s); last datum: {})",
+            m,
+            forms.len(),
+            forms
+                .last()
+                .map(last_datum_brief)
+                .unwrap_or_else(|| "<none>".to_string())
+        ),
+    });
+    for (i, form) in forms.iter().enumerate() {
+        if let Err(e) = eval_program(vec![form.clone()], env) {
+            outcome.errors.push(format!("top-level form {}: {}", i, e));
         }
-        Err(ReadError::Eof) => outcome.read_error = Some("unexpected end of input".to_string()),
-        Err(ReadError::Msg(m)) => outcome.read_error = Some(m),
     }
 
     port::set_current_output(saved);
@@ -101,6 +117,18 @@ fn run_program(env: &Rc<Env>, src: &str) -> Outcome {
         }
     }
     outcome
+}
+
+/// One-line preview of the last successfully read datum, for the read-error
+/// diagnostic. Long forms are truncated.
+fn last_datum_brief(v: &scheme_rs::value::Value) -> String {
+    let s = scheme_rs::printer::write_to_string(v);
+    if s.chars().count() > 120 {
+        let head: String = s.chars().take(120).collect();
+        format!("{}...", head)
+    } else {
+        s
+    }
 }
 
 struct Baseline {
@@ -118,7 +146,8 @@ fn load_baseline(name: &str) -> Baseline {
     let mut hash = None;
     let mut passes = BTreeSet::new();
     for line in text.lines() {
-        let line = line.trim();
+        // Do not trim test keys: the corpus has names with leading/trailing
+        // spaces, and trimming them was silently corrupting the baseline.
         if line.is_empty() {
             continue;
         }

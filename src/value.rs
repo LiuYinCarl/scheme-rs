@@ -202,6 +202,7 @@ pub enum Value {
     Symbol(Sym),
     Pair(Rc<RefCell<Pair>>),
     Vector(Rc<RefCell<Vec<Value>>>),
+    Bytevector(Rc<RefCell<Vec<u8>>>),
     Primitive(&'static str),
     Closure(Rc<Closure>),
     Continuation(Rc<crate::eval::ContObj>),
@@ -298,6 +299,7 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (Str(x), Str(y)) => Rc::ptr_eq(x, y),
         (Pair(x), Pair(y)) => Rc::ptr_eq(x, y),
         (Vector(x), Vector(y)) => Rc::ptr_eq(x, y),
+        (Bytevector(x), Bytevector(y)) => Rc::ptr_eq(x, y),
         (Primitive(x), Primitive(y)) => x == y,
         (Closure(x), Closure(y)) => Rc::ptr_eq(x, y),
         (Continuation(x), Continuation(y)) => Rc::ptr_eq(x, y),
@@ -380,6 +382,7 @@ fn equal_go(a: &Value, b: &Value, visited: &mut HashMap<usize, usize>) -> bool {
             r
         }
         (Str(x), Str(y)) => *x.borrow() == *y.borrow(),
+        (Bytevector(x), Bytevector(y)) => *x.borrow() == *y.borrow(),
         (Vector(x), Vector(y)) => {
             let (px, py) = (Rc::as_ptr(x) as usize, Rc::as_ptr(y) as usize);
             if let Some(&seen) = visited.get(&px) {

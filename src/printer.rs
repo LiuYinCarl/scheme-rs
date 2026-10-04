@@ -105,6 +105,16 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
         }
         Value::Symbol(s) => out.push_str(&sym_str(*s)),
         Value::Pair(p) => fmt_pair(p, write, out, seen),
+        Value::Bytevector(bytes) => {
+            out.push_str("#vu8(");
+            for (i, b) in bytes.borrow().iter().enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                out.push_str(&b.to_string());
+            }
+            out.push(')');
+        }
         Value::Vector(items) => {
             let ptr = Rc::as_ptr(items) as usize;
             if !seen.insert(ptr) {

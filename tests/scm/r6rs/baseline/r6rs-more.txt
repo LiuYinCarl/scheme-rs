@@ -1,1 +1,12 @@
 # fnv1a64 0xc8e27925e1375357
+Check issue 10/
+Check issue 16/
+Check issue 18/
+apply/
+be-like-begin-alt/
+issue #169 / 2/
+literal pattern match/
+nested escape ellipsis/
+renamed ellipsis and literal/
+srfi-149 extensions/
+variable bound ellipsis/

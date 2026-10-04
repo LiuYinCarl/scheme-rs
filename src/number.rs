@@ -688,6 +688,14 @@ fn parse_real_body(s: &str, radix: u32) -> Option<Value> {
     if s.is_empty() {
         return None;
     }
+    // R6RS `<mantissa width>`: `<decimal 10>|<digit 10>+` is a precision
+    // hint; the value is unchanged. (Accepted in both dialects; it is a
+    // pure extension to the R5RS grammar.)
+    let s = if radix == 10 {
+        strip_mantissa_width(s)
+    } else {
+        s
+    };
     // '#' is an unspecified digit; a number containing it is inexact (R5RS 6.2.4)
     if s.contains('#') {
         if !s
@@ -723,7 +731,12 @@ fn parse_real_body(s: &str, radix: u32) -> Option<Value> {
         let mut it = t.chars();
         it.next();
         let rest = it.as_str();
-        !rest.is_empty() && (rest.contains('e') || rest.contains('E'))
+        // R5RS/R6RS 的指数标记有 e s f d l 五个（大小写皆可）；下面统一
+        // 归一化成 'e' 再交给 Rust 的 f64 解析。
+        !rest.is_empty()
+            && rest
+                .chars()
+                .any(|c| matches!(c, 'e' | 'E' | 's' | 'S' | 'f' | 'F' | 'd' | 'D' | 'l' | 'L'))
     };
     if !has_point && !has_exp {
         return BigInt::parse_bytes(s.as_bytes(), radix).map(Value::Int);
@@ -735,8 +748,43 @@ fn parse_real_body(s: &str, radix: u32) -> Option<Value> {
     // 因此 Rust f64 解析额外接受的 "inf"/"nan"/"infinity" 等裸词在
     // BigInt::parse_bytes 处就已被拒绝，到不了这里；s.parse::<f64>()
     // 本身再做一次严格校验（多余的小数点、残缺指数等都返回 Err）。
-    let f: f64 = s.parse().ok()?;
+    let f: f64 = normalize_exponent_marker(s).parse().ok()?;
     Some(Value::Real(f))
+}
+
+/// Map the R5RS/R6RS exponent markers `s f d l` (and case variants) to `e`
+/// so Rust's `f64` parser can read the literal. The first character is left
+/// alone (it is a sign or a digit); markers only ever follow the leading
+/// character in a well-formed number, and a token that is not a number still
+/// fails to parse afterwards.
+fn normalize_exponent_marker(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for (i, c) in s.chars().enumerate() {
+        if i > 0 {
+            match c {
+                's' | 'S' | 'f' | 'F' | 'd' | 'D' | 'l' | 'L' => {
+                    out.push('e');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Strip an R6RS `<mantissa width>` suffix (`|` followed by decimal digits)
+/// from a decimal literal. Anything that is not exactly that shape is left
+/// alone so the caller's normal error path still rejects it.
+fn strip_mantissa_width(s: &str) -> &str {
+    if let Some(bar) = s.rfind('|') {
+        let (mantissa, width) = (&s[..bar], &s[bar + 1..]);
+        if !mantissa.is_empty() && !width.is_empty() && width.chars().all(|c| c.is_ascii_digit()) {
+            return mantissa;
+        }
+    }
+    s
 }
 
 pub fn is_integer_valued(v: &Value) -> bool {

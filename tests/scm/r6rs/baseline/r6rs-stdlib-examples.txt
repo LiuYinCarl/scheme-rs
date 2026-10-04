@@ -1,1 +1,56 @@
 # fnv1a64 0xf1bde4dc31f6661e
+1.1 Characters/char 1
+1.1 Characters/char 12
+1.1 Characters/char 13
+1.1 Characters/char 16
+1.1 Characters/char 17
+1.1 Characters/char 19
+1.1 Characters/char 20
+1.1 Characters/char 21
+1.1 Characters/char 22
+1.1 Characters/char 23
+1.1 Characters/char 24
+1.1 Characters/char 5
+1.1 Characters/char 8
+1.1 Characters/char 9
+1.2 Strings/str 20
+1.2 Strings/str 21
+2.2 General operations/bv 1
+2.3 Operations on bytes and octets/bv 2
+2.3 Operations on bytes and octets/bv 3
+2.4 Operations on integers of arbitrary size/bv 10
+2.4 Operations on integers of arbitrary size/bv 11
+2.4 Operations on integers of arbitrary size/bv 4
+2.4 Operations on integers of arbitrary size/bv 5
+2.4 Operations on integers of arbitrary size/bv 6
+2.4 Operations on integers of arbitrary size/bv 7
+2.4 Operations on integers of arbitrary size/bv 8
+2.4 Operations on integers of arbitrary size/bv 9
+2.5 Operations on 16-bit integers/bv 12
+2.5 Operations on 16-bit integers/bv 13
+2.5 Operations on 16-bit integers/bv 14
+2.5 Operations on 16-bit integers/bv 15
+2.5 Operations on 16-bit integers/bv 16
+2.5 Operations on 16-bit integers/bv 17
+2.6 Operations on 32-bit integers/bv 18
+2.6 Operations on 32-bit integers/bv 19
+2.6 Operations on 32-bit integers/bv 20
+2.6 Operations on 32-bit integers/bv 21
+2.7 Operations on 64-bit integers/bv 22
+2.7 Operations on 64-bit integers/bv 23
+2.7 Operations on 64-bit integers/bv 24
+2.7 Operations on 64-bit integers/bv 25
+3 List utilities/lst 32
+3 List utilities/lst 33
+3 List utilities/lst 34
+3 List utilities/lst 35
+3 List utilities/lst 36
+3 List utilities/lst 37
+3 List utilities/lst 40
+3 List utilities/lst 41
+3 List utilities/lst 42
+3 List utilities/lst 43
+3 List utilities/lst 44
+3 List utilities/lst 45
+5 Control structures/ctrl 5
+5 Control structures/ctrl 6

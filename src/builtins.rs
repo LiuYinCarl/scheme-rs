@@ -10,6 +10,10 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use num_bigint::BigInt;
+use num_traits::{Signed, ToPrimitive};
+
+use crate::dialect::Dialect;
 use crate::env::{lookup_var, Env};
 use crate::eval::{ContKind, Machine, State};
 use crate::number::{self};
@@ -191,6 +195,54 @@ pub const PRIMITIVES: &[&str] = &[
     "vector->list",
     "list->vector",
     "vector-fill!",
+    // bytevectors (R6RS 11.9)
+    "native-endianness",
+    "bytevector?",
+    "make-bytevector",
+    "bytevector",
+    "bytevector-length",
+    "bytevector=?",
+    "bytevector-fill!",
+    "bytevector-copy!",
+    "bytevector-copy",
+    "bytevector-u8-ref",
+    "bytevector-s8-ref",
+    "bytevector-u8-set!",
+    "bytevector-s8-set!",
+    "bytevector-uint-ref",
+    "bytevector-sint-ref",
+    "bytevector-uint-set!",
+    "bytevector-sint-set!",
+    "bytevector->u8-list",
+    "u8-list->bytevector",
+    "bytevector->uint-list",
+    "bytevector->sint-list",
+    "uint-list->bytevector",
+    "sint-list->bytevector",
+    "bytevector-u16-ref",
+    "bytevector-s16-ref",
+    "bytevector-u16-set!",
+    "bytevector-s16-set!",
+    "bytevector-u16-native-ref",
+    "bytevector-s16-native-ref",
+    "bytevector-u16-native-set!",
+    "bytevector-s16-native-set!",
+    "bytevector-u32-ref",
+    "bytevector-s32-ref",
+    "bytevector-u32-set!",
+    "bytevector-s32-set!",
+    "bytevector-u32-native-ref",
+    "bytevector-s32-native-ref",
+    "bytevector-u32-native-set!",
+    "bytevector-s32-native-set!",
+    "bytevector-u64-ref",
+    "bytevector-s64-ref",
+    "bytevector-u64-set!",
+    "bytevector-s64-set!",
+    "bytevector-u64-native-ref",
+    "bytevector-s64-native-ref",
+    "bytevector-u64-native-set!",
+    "bytevector-s64-native-set!",
     // control
     "procedure?",
     "apply",
@@ -263,7 +315,16 @@ const CXR_NAMES: &[&str] = &[
 ];
 
 pub fn standard_env() -> Rc<Env> {
+    standard_env_with(Dialect::R5rs)
+}
+
+/// Build a fresh standard environment for the given language dialect.
+///
+/// The dialect lives on the root `Env`; `eval_str`, the CLI and the R6RS test
+/// harness all go through here so the reader sees the right lexical rules.
+pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     let env = Env::new(None);
+    env.set_dialect(dialect);
     for name in PRIMITIVES {
         env.define(intern(name), Value::Primitive(name));
     }
@@ -1254,7 +1315,8 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 return Err("read: port is closed".into());
             }
             let mut src = PortSource(p);
-            match reader::read_datum(&mut src) {
+            let opts = reader::ReadOptions::for_dialect(global_env().dialect());
+            match reader::read_datum_with(&mut src, opts) {
                 Ok(v) => ret(v),
                 Err(reader::ReadError::Eof) => ret(Value::Eof),
                 Err(reader::ReadError::Msg(m)) => Err(format!("read: {}", m)),
@@ -1345,14 +1407,18 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let path = s.borrow().clone();
             let content =
                 std::fs::read_to_string(&path).map_err(|e| format!("load: {}: {}", path, e))?;
-            let forms = reader::read_all_strict(&content).map_err(|e| match e {
-                reader::ReadError::Eof => "load: unexpected end of input".to_string(),
-                reader::ReadError::Msg(m) => format!("load: {}", m),
-            })?;
+            let env = global_env();
+            let (dialect, forms) =
+                reader::read_program(&content, env.dialect()).map_err(|e| match e {
+                    reader::ReadError::Eof => "load: unexpected end of input".to_string(),
+                    reader::ReadError::Msg(m) => format!("load: {}", m),
+                })?;
+            if dialect != env.dialect() {
+                env.set_dialect(dialect);
+            }
             if forms.is_empty() {
                 return ret(Value::Unspecified);
             }
-            let env = global_env();
             let mut f = forms;
             let first = f.remove(0);
             m.push(ContKind::Load {
@@ -1557,10 +1623,12 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 return ret(Value::Unspecified);
             }
             let src = load_module(&module)?;
-            let mut forms = reader::read_all_strict(&src).map_err(|e| match e {
-                reader::ReadError::Eof => format!("require: {}: unexpected eof", module),
-                reader::ReadError::Msg(m) => format!("require: {}: {}", module, m),
-            })?;
+            let mut forms =
+                reader::read_all_strict_with(&src, reader::ReadOptions::for_dialect(env.dialect()))
+                    .map_err(|e| match e {
+                        reader::ReadError::Eof => format!("require: {}: unexpected eof", module),
+                        reader::ReadError::Msg(m) => format!("require: {}: {}", module, m),
+                    })?;
             // 读入并解析成功即标记已加载（求值是 trampoline 异步完成的，
             // dispatch 里拿不到求值结果；同时让自引用 require 立即终止）。
             // 顺带清理已失效环境的条目。
@@ -1607,7 +1675,538 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Unspecified)
         }
 
+        other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),
+    }
+}
+
+fn is_bytevector_primitive(name: &str) -> bool {
+    matches!(
+        name,
+        "native-endianness"
+            | "make-bytevector"
+            | "bytevector"
+            | "u8-list->bytevector"
+            | "uint-list->bytevector"
+            | "sint-list->bytevector"
+    ) || name.starts_with("bytevector")
+}
+
+// ---------------------------------------------------------------------------
+// Bytevectors (R6RS 11.9)
+
+fn want_bytevector(name: &str, v: &Value) -> Result<Rc<RefCell<Vec<u8>>>, String> {
+    match v {
+        Value::Bytevector(b) => Ok(b.clone()),
+        _ => Err(format!(
+            "{}: not a bytevector: {}",
+            name,
+            write_to_string(v)
+        )),
+    }
+}
+
+fn want_octet(name: &str, v: &Value) -> Result<u8, String> {
+    match v {
+        Value::Int(i) => i
+            .to_u8()
+            .ok_or_else(|| format!("{}: not an octet: {}", name, write_to_string(v))),
+        _ => Err(format!("{}: not an octet: {}", name, write_to_string(v))),
+    }
+}
+
+/// `make-bytevector`'s fill is an octet written in either sign convention:
+/// R6RS 11.9 allows [-128, 255].
+fn want_fill_octet(name: &str, v: &Value) -> Result<u8, String> {
+    match v {
+        Value::Int(i) => match i.to_i16() {
+            Some(n) if (-128..=255).contains(&n) => Ok((n & 0xff) as u8),
+            _ => Err(format!(
+                "{}: fill not in [-128, 255]: {}",
+                name,
+                write_to_string(v)
+            )),
+        },
+        _ => Err(format!("{}: not an octet: {}", name, write_to_string(v))),
+    }
+}
+
+fn want_exact_int(name: &str, v: &Value) -> Result<BigInt, String> {
+    match v {
+        Value::Int(i) => Ok(i.clone()),
+        _ => Err(format!(
+            "{}: not an exact integer: {}",
+            name,
+            write_to_string(v)
+        )),
+    }
+}
+
+/// `true` means little-endian. R6RS endianness objects are represented as the
+/// symbols `little` / `big` (the `(endianness ...)` form yields them).
+fn want_endianness(name: &str, v: &Value) -> Result<bool, String> {
+    match v {
+        Value::Symbol(s) => match sym_str(*s).as_str() {
+            "little" => Ok(true),
+            "big" => Ok(false),
+            other => Err(format!("{}: unknown endianness: {}", name, other)),
+        },
+        _ => Err(format!(
+            "{}: not an endianness: {}",
+            name,
+            write_to_string(v)
+        )),
+    }
+}
+
+fn want_size(name: &str, v: &Value) -> Result<usize, String> {
+    let n = want_usize(name, v)?;
+    if n == 0 {
+        return Err(format!("{}: size must be positive", name));
+    }
+    Ok(n)
+}
+
+fn want_range(name: &str, bv: &[u8], k: usize, size: usize) -> Result<(), String> {
+    if k.checked_add(size).map(|e| e <= bv.len()).unwrap_or(false) {
+        Ok(())
+    } else {
+        Err(format!(
+            "{}: range [{}, {}) out of bounds for bytevector of length {}",
+            name,
+            k,
+            k.saturating_add(size),
+            bv.len()
+        ))
+    }
+}
+
+fn bv_uint(bytes: &[u8], little: bool) -> BigInt {
+    let mut n = BigInt::from(0u32);
+    if little {
+        for &b in bytes.iter().rev() {
+            n = n * BigInt::from(256u32) + BigInt::from(b);
+        }
+    } else {
+        for &b in bytes {
+            n = n * BigInt::from(256u32) + BigInt::from(b);
+        }
+    }
+    n
+}
+
+fn bv_sint(bytes: &[u8], little: bool) -> BigInt {
+    let n = bv_uint(bytes, little);
+    let bits = 8 * bytes.len();
+    let half = BigInt::from(1u32) << (bits - 1);
+    if n >= half {
+        n - (BigInt::from(1u32) << bits)
+    } else {
+        n
+    }
+}
+
+fn uint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u8>, String> {
+    if n.is_negative() {
+        return Err(format!("{}: negative value: {}", name, n));
+    }
+    if n.bits() > (size as u64) * 8 {
+        return Err(format!(
+            "{}: value {} does not fit in {} byte(s)",
+            name, n, size
+        ));
+    }
+    let mut out = vec![0u8; size];
+    let mut x = n.clone();
+    let mask = BigInt::from(0xffu32);
+    for i in 0..size {
+        let byte = (&x & &mask).to_u8().unwrap_or(0);
+        out[if little { i } else { size - 1 - i }] = byte;
+        x >>= 8;
+    }
+    Ok(out)
+}
+
+fn sint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u8>, String> {
+    let bits = (size as u64) * 8;
+    let half = BigInt::from(1u32) << (bits - 1);
+    let min = -&half;
+    let max = &half - BigInt::from(1u32);
+    if n < &min || n > &max {
+        return Err(format!(
+            "{}: value {} does not fit in {} signed byte(s)",
+            name, n, size
+        ));
+    }
+    let unsigned = if n.is_negative() {
+        n + (BigInt::from(1u32) << bits)
+    } else {
+        n.clone()
+    };
+    uint_to_bv(name, &unsigned, size, little)
+}
+
+fn fixed_ref(
+    name: &str,
+    args: &[Value],
+    size: usize,
+    signed: bool,
+    native: bool,
+) -> Result<Value, String> {
+    let (k, little) = if native {
+        arity(name, args, 2)?;
+        (want_usize(name, &args[1])?, cfg!(target_endian = "little"))
+    } else {
+        arity(name, args, 3)?;
+        (
+            want_usize(name, &args[1])?,
+            want_endianness(name, &args[2])?,
+        )
+    };
+    let b = want_bytevector(name, &args[0])?;
+    let bv = b.borrow();
+    want_range(name, &bv, k, size)?;
+    let chunk = &bv[k..k + size];
+    Ok(Value::Int(if signed {
+        bv_sint(chunk, little)
+    } else {
+        bv_uint(chunk, little)
+    }))
+}
+
+fn fixed_set(
+    name: &str,
+    args: &[Value],
+    size: usize,
+    signed: bool,
+    native: bool,
+) -> Result<Value, String> {
+    let (k, n_arg, little) = if native {
+        arity(name, args, 3)?;
+        (
+            want_usize(name, &args[1])?,
+            &args[2],
+            cfg!(target_endian = "little"),
+        )
+    } else {
+        arity(name, args, 4)?;
+        (
+            want_usize(name, &args[1])?,
+            &args[2],
+            want_endianness(name, &args[3])?,
+        )
+    };
+    let n = want_exact_int(name, n_arg)?;
+    let bytes = if signed {
+        sint_to_bv(name, &n, size, little)?
+    } else {
+        uint_to_bv(name, &n, size, little)?
+    };
+    let b = want_bytevector(name, &args[0])?;
+    {
+        let mut bv = b.borrow_mut();
+        want_range(name, &bv, k, size)?;
+        bv[k..k + size].copy_from_slice(&bytes);
+    }
+    Ok(Value::Unspecified)
+}
+
+fn bytevector_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    match name {
+        "native-endianness" => {
+            arity(name, args, 0)?;
+            Ok(Value::Symbol(intern(if cfg!(target_endian = "little") {
+                "little"
+            } else {
+                "big"
+            })))
+        }
+        "bytevector?" => {
+            arity(name, args, 1)?;
+            Ok(Value::Bool(matches!(&args[0], Value::Bytevector(_))))
+        }
+        "make-bytevector" => {
+            arity_range(name, args, 1, 2)?;
+            let k = want_usize(name, &args[0])?;
+            let fill = if args.len() == 2 {
+                want_fill_octet(name, &args[1])?
+            } else {
+                0
+            };
+            Ok(Value::Bytevector(Rc::new(RefCell::new(vec![fill; k]))))
+        }
+        "bytevector" => {
+            let mut v = Vec::with_capacity(args.len());
+            for a in args {
+                v.push(want_octet(name, a)?);
+            }
+            Ok(Value::Bytevector(Rc::new(RefCell::new(v))))
+        }
+        "bytevector-length" => {
+            arity(name, args, 1)?;
+            let b = want_bytevector(name, &args[0])?;
+            let len = b.borrow().len();
+            Ok(Value::Int(BigInt::from(len)))
+        }
+        "bytevector=?" => {
+            arity(name, args, 2)?;
+            let a = want_bytevector(name, &args[0])?;
+            let b = want_bytevector(name, &args[1])?;
+            let equal = {
+                let av = a.borrow();
+                let bv = b.borrow();
+                *av == *bv
+            };
+            Ok(Value::Bool(equal))
+        }
+        "bytevector-fill!" => {
+            arity_range(name, args, 2, 4)?;
+            let b = want_bytevector(name, &args[0])?;
+            let fill = want_octet(name, &args[1])?;
+            let len = b.borrow().len();
+            let start = if args.len() >= 3 {
+                want_usize(name, &args[2])?
+            } else {
+                0
+            };
+            let end = if args.len() >= 4 {
+                want_usize(name, &args[3])?
+            } else {
+                len
+            };
+            if start > end || end > len {
+                return Err(format!("{}: bad range [{}, {})", name, start, end));
+            }
+            b.borrow_mut()[start..end].fill(fill);
+            Ok(Value::Unspecified)
+        }
+        "bytevector-copy!" => {
+            arity(name, args, 5)?;
+            let src = want_bytevector(name, &args[0])?;
+            let sstart = want_usize(name, &args[1])?;
+            let tgt = want_bytevector(name, &args[2])?;
+            let tstart = want_usize(name, &args[3])?;
+            let count = want_usize(name, &args[4])?;
+            {
+                let sv = src.borrow();
+                want_range(name, &sv, sstart, count)?;
+            }
+            {
+                let tv = tgt.borrow();
+                want_range(name, &tv, tstart, count)?;
+            }
+            // A snapshot handles overlapping ranges and the src == tgt case.
+            let tmp: Vec<u8> = {
+                let sv = src.borrow();
+                sv[sstart..sstart + count].to_vec()
+            };
+            tgt.borrow_mut()[tstart..tstart + count].copy_from_slice(&tmp);
+            Ok(Value::Unspecified)
+        }
+        "bytevector-copy" => {
+            arity_range(name, args, 1, 3)?;
+            let b = want_bytevector(name, &args[0])?;
+            let len = b.borrow().len();
+            let start = if args.len() >= 2 {
+                want_usize(name, &args[1])?
+            } else {
+                0
+            };
+            let end = if args.len() >= 3 {
+                want_usize(name, &args[2])?
+            } else {
+                len
+            };
+            if start > end || end > len {
+                return Err(format!("{}: bad range [{}, {})", name, start, end));
+            }
+            let out = b.borrow()[start..end].to_vec();
+            Ok(Value::Bytevector(Rc::new(RefCell::new(out))))
+        }
+        "bytevector-u8-ref" => {
+            arity(name, args, 2)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let bv = b.borrow();
+            want_range(name, &bv, k, 1)?;
+            Ok(Value::Int(BigInt::from(bv[k])))
+        }
+        "bytevector-s8-ref" => {
+            arity(name, args, 2)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let bv = b.borrow();
+            want_range(name, &bv, k, 1)?;
+            Ok(Value::Int(BigInt::from(bv[k] as i8)))
+        }
+        "bytevector-u8-set!" => {
+            arity(name, args, 3)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let v = want_octet(name, &args[2])?;
+            {
+                let mut bv = b.borrow_mut();
+                want_range(name, &bv, k, 1)?;
+                bv[k] = v;
+            }
+            Ok(Value::Unspecified)
+        }
+        "bytevector-s8-set!" => {
+            arity(name, args, 3)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let v = want_exact_int(name, &args[2])?;
+            let v = v
+                .to_i8()
+                .ok_or_else(|| format!("{}: not a signed octet: {}", name, v))?;
+            {
+                let mut bv = b.borrow_mut();
+                want_range(name, &bv, k, 1)?;
+                bv[k] = v as u8;
+            }
+            Ok(Value::Unspecified)
+        }
+        "bytevector-uint-ref" => {
+            arity(name, args, 4)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let little = want_endianness(name, &args[2])?;
+            let size = want_size(name, &args[3])?;
+            let bv = b.borrow();
+            want_range(name, &bv, k, size)?;
+            Ok(Value::Int(bv_uint(&bv[k..k + size], little)))
+        }
+        "bytevector-sint-ref" => {
+            arity(name, args, 4)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let little = want_endianness(name, &args[2])?;
+            let size = want_size(name, &args[3])?;
+            let bv = b.borrow();
+            want_range(name, &bv, k, size)?;
+            Ok(Value::Int(bv_sint(&bv[k..k + size], little)))
+        }
+        "bytevector-uint-set!" => {
+            arity(name, args, 5)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let n = want_exact_int(name, &args[2])?;
+            let little = want_endianness(name, &args[3])?;
+            let size = want_size(name, &args[4])?;
+            let bytes = uint_to_bv(name, &n, size, little)?;
+            {
+                let mut bv = b.borrow_mut();
+                want_range(name, &bv, k, size)?;
+                bv[k..k + size].copy_from_slice(&bytes);
+            }
+            Ok(Value::Unspecified)
+        }
+        "bytevector-sint-set!" => {
+            arity(name, args, 5)?;
+            let b = want_bytevector(name, &args[0])?;
+            let k = want_usize(name, &args[1])?;
+            let n = want_exact_int(name, &args[2])?;
+            let little = want_endianness(name, &args[3])?;
+            let size = want_size(name, &args[4])?;
+            let bytes = sint_to_bv(name, &n, size, little)?;
+            {
+                let mut bv = b.borrow_mut();
+                want_range(name, &bv, k, size)?;
+                bv[k..k + size].copy_from_slice(&bytes);
+            }
+            Ok(Value::Unspecified)
+        }
+        "bytevector->u8-list" => {
+            arity(name, args, 1)?;
+            let b = want_bytevector(name, &args[0])?;
+            let items: Vec<Value> = b
+                .borrow()
+                .iter()
+                .map(|&x| Value::Int(BigInt::from(x)))
+                .collect();
+            Ok(list_from_vec(items))
+        }
+        "u8-list->bytevector" => {
+            arity(name, args, 1)?;
+            let items =
+                proper_list(&args[0]).ok_or_else(|| format!("{}: not a proper list", name))?;
+            let mut out = Vec::with_capacity(items.len());
+            for it in items {
+                out.push(want_octet(name, &it)?);
+            }
+            Ok(Value::Bytevector(Rc::new(RefCell::new(out))))
+        }
+        "bytevector->uint-list" | "bytevector->sint-list" => {
+            arity(name, args, 3)?;
+            let signed = name == "bytevector->sint-list";
+            let b = want_bytevector(name, &args[0])?;
+            let little = want_endianness(name, &args[1])?;
+            let size = want_size(name, &args[2])?;
+            let bv = b.borrow();
+            if bv.len() % size != 0 {
+                return Err(format!(
+                    "{}: bytevector length {} is not a multiple of {}",
+                    name,
+                    bv.len(),
+                    size
+                ));
+            }
+            let items: Vec<Value> = bv
+                .chunks(size)
+                .map(|c| {
+                    Value::Int(if signed {
+                        bv_sint(c, little)
+                    } else {
+                        bv_uint(c, little)
+                    })
+                })
+                .collect();
+            Ok(list_from_vec(items))
+        }
+        "uint-list->bytevector" | "sint-list->bytevector" => {
+            arity(name, args, 3)?;
+            let items =
+                proper_list(&args[0]).ok_or_else(|| format!("{}: not a proper list", name))?;
+            let little = want_endianness(name, &args[1])?;
+            let size = want_size(name, &args[2])?;
+            let signed = name == "sint-list->bytevector";
+            let mut out = Vec::with_capacity(items.len() * size);
+            for it in items {
+                let n = want_exact_int(name, &it)?;
+                let bytes = if signed {
+                    sint_to_bv(name, &n, size, little)?
+                } else {
+                    uint_to_bv(name, &n, size, little)?
+                };
+                out.extend_from_slice(&bytes);
+            }
+            Ok(Value::Bytevector(Rc::new(RefCell::new(out))))
+        }
+        "bytevector-u16-ref" => fixed_ref(name, args, 2, false, false),
+        "bytevector-s16-ref" => fixed_ref(name, args, 2, true, false),
+        "bytevector-u16-set!" => fixed_set(name, args, 2, false, false),
+        "bytevector-s16-set!" => fixed_set(name, args, 2, true, false),
+        "bytevector-u16-native-ref" => fixed_ref(name, args, 2, false, true),
+        "bytevector-s16-native-ref" => fixed_ref(name, args, 2, true, true),
+        "bytevector-u16-native-set!" => fixed_set(name, args, 2, false, true),
+        "bytevector-s16-native-set!" => fixed_set(name, args, 2, true, true),
+        "bytevector-u32-ref" => fixed_ref(name, args, 4, false, false),
+        "bytevector-s32-ref" => fixed_ref(name, args, 4, true, false),
+        "bytevector-u32-set!" => fixed_set(name, args, 4, false, false),
+        "bytevector-s32-set!" => fixed_set(name, args, 4, true, false),
+        "bytevector-u32-native-ref" => fixed_ref(name, args, 4, false, true),
+        "bytevector-s32-native-ref" => fixed_ref(name, args, 4, true, true),
+        "bytevector-u32-native-set!" => fixed_set(name, args, 4, false, true),
+        "bytevector-s32-native-set!" => fixed_set(name, args, 4, true, true),
+        "bytevector-u64-ref" => fixed_ref(name, args, 8, false, false),
+        "bytevector-s64-ref" => fixed_ref(name, args, 8, true, false),
+        "bytevector-u64-set!" => fixed_set(name, args, 8, false, false),
+        "bytevector-s64-set!" => fixed_set(name, args, 8, true, false),
+        "bytevector-u64-native-ref" => fixed_ref(name, args, 8, false, true),
+        "bytevector-s64-native-ref" => fixed_ref(name, args, 8, true, true),
+        "bytevector-u64-native-set!" => fixed_set(name, args, 8, false, true),
+        "bytevector-s64-native-set!" => fixed_set(name, args, 8, true, true),
+        _ => Err(format!("unbound variable: {}", name)),
     }
 }
 

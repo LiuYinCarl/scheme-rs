@@ -18,10 +18,11 @@
 //! 回到 (原符号, 定义处环境) 重新解析——这样模板引入的 `+`、`if` 等
 //! 始终按宏定义处的绑定解释，不会被使用处的局部绑定捕获。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
+use crate::dialect::Dialect;
 use crate::syntax_rules::Transformer;
 use crate::value::{get_rename, Sym, Value};
 
@@ -33,15 +34,31 @@ pub struct Env {
     /// 宏命名空间。变更应走 define_macro（会清掉同帧同名变量绑定）。
     pub macros: RefCell<HashMap<Sym, Rc<Transformer>>>,
     pub parent: Option<Rc<Env>>,
+    /// Language dialect of the program this environment belongs to. Copied
+    /// from the parent at creation, so every frame agrees; only the root is
+    /// ever changed (by `eval_str` seeing a `#!r6rs` directive, or the CLI).
+    dialect: Cell<Dialect>,
 }
 
 impl Env {
     pub fn new(parent: Option<Rc<Env>>) -> Rc<Env> {
+        let dialect = parent.as_ref().map(|p| p.dialect.get()).unwrap_or_default();
         Rc::new(Env {
             vars: RefCell::new(HashMap::new()),
             macros: RefCell::new(HashMap::new()),
             parent,
+            dialect: Cell::new(dialect),
         })
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.dialect.get()
+    }
+
+    /// Set the dialect of *this* frame. Callers should only do this on a
+    /// root environment, before evaluating the program.
+    pub fn set_dialect(&self, d: Dialect) {
+        self.dialect.set(d);
     }
 
     /// Define (or redefine) in *this* frame. Redefinition updates the same
@@ -105,6 +122,8 @@ pub const KEYWORDS: &[&str] = &[
     "define-syntax",
     "let-syntax",
     "letrec-syntax",
+    // R6RS `(endianness big|little)`; a harmless extension in R5RS mode.
+    "endianness",
 ];
 
 pub fn is_keyword(s: Sym) -> bool {

@@ -1,15 +1,29 @@
-//! Datum reader: R5RS lexical syntax（宽松版）。
+//! Datum reader: R5RS lexical syntax plus the R6RS extensions.
 //!
-//! 把字符流读成 Value（datum），对源码和 `read` 过程共用。按 R5RS 第 2
-//! 章，标识符不区分大小写，reader 统一折叠为小写（`string->symbol` 不
-//! 经过这里，所以仍能构造大写符号）。`ReadError::Eof` 单独成枚举，好让
-//! REPL 区分"输入结束"与"datum 未写完，需要续行"。
+//! R5RS mode (`Dialect::R5rs`, the default) preserves the historical
+//! behavior exactly: identifiers are folded to lower case, `#\space`-style
+//! character names are matched case-insensitively, unknown string escapes
+//! fall through to the escaped character, and the reader is deliberately
+//! permissive (`.`/`+.`/`]` read as symbols).
 //!
-//! 注意本实现出于教学定位比 R5RS 宽松：`.`、`+.`、`]` 等按标准不是合法
-//! 标识符的 token 也会被读成符号（tests/io_edge.rs 锁定了这一现状）。
+//! R6RS mode (`Dialect::R6rs`) switches to the R6RS lexical grammar:
+//! case-sensitive identifiers, `#| ... |#` nested block comments, `#;` datum
+//! comments, `[` `]` as list delimiters, `|...|` identifiers, R6RS character
+//! names and `#\x<hex>` literals, `\x<hex>;` string escapes with line
+//! continuations, and `#'` / `` #` `` / `#,` / `#,@` syntax quoting.
+//!
+//! Everything goes through a small `Reader` wrapper that adds pushback, so
+//! multi-character lookahead (`#|`, `#;`) does not require a peekable source
+//! and `CharSource` stays a one-character-lookahead trait.
 
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use num_traits::ToPrimitive;
+
+use crate::dialect::Dialect;
 use crate::number;
-use crate::value::{cons, intern, list_from_vec, Value};
+use crate::value::{cons, intern, list_from_vec, proper_list, sym_str, Value};
 
 #[derive(Debug)]
 pub enum ReadError {
@@ -57,77 +71,217 @@ impl CharSource for StrSource {
     }
 }
 
-fn is_delimiter(c: char) -> bool {
-    // R5RS 没有 |...| 符号语法，'|' 只是普通符号字符，不是分隔符
-    c.is_whitespace() || matches!(c, '(' | ')' | '"' | ';' | '\'' | '`' | ',')
+/// Lexical options for one read. `allow_directive` is only enabled by
+/// `read_program` for the leading `#!r6rs`; runtime `read` must reject it.
+#[derive(Clone, Copy)]
+pub struct ReadOptions {
+    pub dialect: Dialect,
+    pub allow_directive: bool,
 }
 
-fn skip_ws(src: &mut dyn CharSource) {
-    loop {
-        match src.peek_char() {
-            Some(c) if c.is_whitespace() => {
-                src.next_char();
+impl Default for ReadOptions {
+    fn default() -> Self {
+        ReadOptions {
+            dialect: Dialect::R5rs,
+            allow_directive: false,
+        }
+    }
+}
+
+impl ReadOptions {
+    pub fn for_dialect(d: Dialect) -> ReadOptions {
+        ReadOptions {
+            dialect: d,
+            allow_directive: false,
+        }
+    }
+}
+
+/// Sentinel produced by the reader for a leading `#!r6rs`. The leading space
+/// makes it impossible to write as a normal symbol, so it cannot collide with
+/// user data. Only `read_program` may hand it back to a caller.
+const DIRECTIVE_R6RS: &str = " #!r6rs";
+
+pub fn is_r6rs_directive(v: &Value) -> bool {
+    matches!(v, Value::Symbol(s) if sym_str(*s) == DIRECTIVE_R6RS)
+}
+
+// ---------------------------------------------------------------------------
+// Reader with pushback
+
+struct Reader<'a> {
+    src: &'a mut dyn CharSource,
+    /// Pushed-back characters, most recently read last. `next` pops from the
+    /// back, so the order seen by callers is preserved.
+    pushed: Vec<char>,
+    opts: ReadOptions,
+}
+
+impl<'a> Reader<'a> {
+    fn new(src: &'a mut dyn CharSource, opts: ReadOptions) -> Reader<'a> {
+        Reader {
+            src,
+            pushed: Vec::new(),
+            opts,
+        }
+    }
+
+    fn r6rs(&self) -> bool {
+        self.opts.dialect.is_r6rs()
+    }
+
+    fn peek(&mut self) -> Option<char> {
+        if let Some(c) = self.pushed.last() {
+            Some(*c)
+        } else {
+            self.src.peek_char()
+        }
+    }
+
+    /// Second character of lookahead. May buffer one character from the
+    /// underlying source; that character is still returned by `next`.
+    fn peek2(&mut self) -> Option<char> {
+        match self.pushed.len() {
+            0 => {
+                let c = self.src.next_char()?;
+                self.pushed.push(c);
+                self.src.peek_char()
             }
-            Some(';') => {
-                while let Some(c) = src.next_char() {
-                    if c == '\n' {
-                        break;
+            1 => self.src.peek_char(),
+            n => Some(self.pushed[n - 2]),
+        }
+    }
+
+    fn next(&mut self) -> Option<char> {
+        if let Some(c) = self.pushed.pop() {
+            Some(c)
+        } else {
+            self.src.next_char()
+        }
+    }
+
+    /// R6RS adds `[` `]` to the delimiters. `|` is *not* a delimiter: R6RS
+    /// 4.2.1 lists only `( ) [ ] " ; #`, and `|` is part of a number token
+    /// (`<mantissa width>`, e.g. `1.1|53`) as well as the start of a
+    /// `|...|` identifier (handled directly in `read_datum`).
+    fn delimiter(&self, c: char) -> bool {
+        c.is_whitespace()
+            || matches!(c, '(' | ')' | '"' | ';' | '\'' | '`' | ',')
+            || (self.r6rs() && matches!(c, '[' | ']'))
+    }
+
+    // -----------------------------------------------------------------------
+    // Whitespace and comments
+
+    fn skip_atmosphere(&mut self) -> ReadResult<()> {
+        loop {
+            match self.peek() {
+                Some(c) if c.is_whitespace() => {
+                    self.next();
+                }
+                Some(';') => {
+                    while let Some(c) = self.next() {
+                        if c == '\n' {
+                            break;
+                        }
                     }
                 }
+                Some('#') if self.r6rs() => match self.peek2() {
+                    Some('|') => {
+                        self.next();
+                        self.next();
+                        self.skip_block_comment()?;
+                    }
+                    Some(';') => {
+                        self.next();
+                        self.next();
+                        // Discard the commented datum (which may itself
+                        // contain comments); R6RS 4.2.3.
+                        self.read_datum()?;
+                    }
+                    _ => return Ok(()),
+                },
+                _ => return Ok(()),
             }
-            _ => break,
         }
     }
-}
 
-pub fn read_datum(src: &mut dyn CharSource) -> ReadResult<Value> {
-    skip_ws(src);
-    let c = match src.next_char() {
-        None => return Err(ReadError::Eof),
-        Some(c) => c,
-    };
-    match c {
-        '(' => read_list(src),
-        ')' => err("unexpected )"),
-        '\'' => Ok(list_from_vec(vec![Value::sym("quote"), read_datum(src)?])),
-        '`' => Ok(list_from_vec(vec![
-            Value::sym("quasiquote"),
-            read_datum(src)?,
-        ])),
-        ',' => {
-            let sym = if src.peek_char() == Some('@') {
-                src.next_char();
-                "unquote-splicing"
-            } else {
-                "unquote"
-            };
-            Ok(list_from_vec(vec![Value::sym(sym), read_datum(src)?]))
+    fn skip_block_comment(&mut self) -> ReadResult<()> {
+        let mut depth = 1usize;
+        loop {
+            match self.next() {
+                None => return Err(ReadError::Eof),
+                Some('#') if self.peek() == Some('|') => {
+                    self.next();
+                    depth += 1;
+                }
+                Some('|') if self.peek() == Some('#') => {
+                    self.next();
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                Some(_) => {}
+            }
         }
-        '"' => read_string(src),
-        '#' => read_hash(src),
-        _ => read_atom(src, c),
     }
-}
 
-fn read_list(src: &mut dyn CharSource) -> ReadResult<Value> {
-    let mut items = Vec::new();
-    loop {
-        skip_ws(src);
-        match src.peek_char() {
+    // -----------------------------------------------------------------------
+    // Datums
+
+    fn read_datum(&mut self) -> ReadResult<Value> {
+        self.skip_atmosphere()?;
+        let c = match self.next() {
             None => return Err(ReadError::Eof),
-            Some(')') => {
-                src.next_char();
-                return Ok(list_from_vec(items));
+            Some(c) => c,
+        };
+        match c {
+            '(' => self.read_list(')'),
+            '[' if self.r6rs() => self.read_list(']'),
+            ')' => err("unexpected )"),
+            ']' if self.r6rs() => err("unexpected ]"),
+            '\'' => Ok(list_from_vec(vec![Value::sym("quote"), self.read_datum()?])),
+            '`' => Ok(list_from_vec(vec![
+                Value::sym("quasiquote"),
+                self.read_datum()?,
+            ])),
+            ',' => {
+                let sym = if self.peek() == Some('@') {
+                    self.next();
+                    "unquote-splicing"
+                } else {
+                    "unquote"
+                };
+                Ok(list_from_vec(vec![Value::sym(sym), self.read_datum()?]))
             }
-            Some('.') => {
-                // could be a dotted pair or a symbol starting with '.'
-                src.next_char();
-                match src.peek_char() {
-                    Some(c) if is_delimiter(c) => {
-                        let tail = read_datum(src)?;
-                        skip_ws(src);
-                        if src.next_char() != Some(')') {
-                            return err("expected ) after dotted pair");
+            '"' => self.read_string(),
+            '#' => self.read_hash(),
+            '|' if self.r6rs() => self.read_bar_symbol(),
+            _ => self.read_atom(c),
+        }
+    }
+
+    fn read_list(&mut self, close: char) -> ReadResult<Value> {
+        let mut items = Vec::new();
+        loop {
+            self.skip_atmosphere()?;
+            match self.peek() {
+                None => return Err(ReadError::Eof),
+                Some(c) if c == close => {
+                    self.next();
+                    return Ok(list_from_vec(items));
+                }
+                Some('.') => {
+                    // A dot is the dotted-pair marker only when followed by a
+                    // delimiter; `(a .b)` reads `.b` as a symbol.
+                    let after = self.peek2();
+                    if after.map(|c| self.delimiter(c)).unwrap_or(false) {
+                        self.next();
+                        let tail = self.read_datum()?;
+                        self.skip_atmosphere()?;
+                        if self.next() != Some(close) {
+                            return err(format!("expected {} after dotted pair", close));
                         }
                         let mut out = tail;
                         for x in items.into_iter().rev() {
@@ -135,127 +289,329 @@ fn read_list(src: &mut dyn CharSource) -> ReadResult<Value> {
                         }
                         return Ok(out);
                     }
-                    _ => {
-                        items.push(read_atom(src, '.')?);
+                    items.push(self.read_datum()?);
+                }
+                _ => items.push(self.read_datum()?),
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Strings
+
+    fn read_string(&mut self) -> ReadResult<Value> {
+        let mut s = String::new();
+        if self.r6rs() {
+            self.read_string_r6rs(&mut s)?;
+        } else {
+            self.read_string_r5rs(&mut s)?;
+        }
+        Ok(Value::Str(Rc::new(RefCell::new(s))))
+    }
+
+    fn read_string_r5rs(&mut self, s: &mut String) -> ReadResult<()> {
+        loop {
+            match self.next() {
+                None => return Err(ReadError::Eof),
+                Some('"') => return Ok(()),
+                Some('\\') => match self.next() {
+                    None => return Err(ReadError::Eof),
+                    Some('n') => s.push('\n'),
+                    Some('t') => s.push('\t'),
+                    Some('r') => s.push('\r'),
+                    Some('\\') => s.push('\\'),
+                    Some('"') => s.push('"'),
+                    Some('0') => s.push('\0'),
+                    Some(c) => s.push(c),
+                },
+                Some(c) => s.push(c),
+            }
+        }
+    }
+
+    fn skip_intraline_whitespace(&mut self) {
+        while matches!(self.peek(), Some(' ') | Some('\t')) {
+            self.next();
+        }
+    }
+
+    fn read_string_r6rs(&mut self, s: &mut String) -> ReadResult<()> {
+        loop {
+            match self.next() {
+                None => return Err(ReadError::Eof),
+                Some('"') => return Ok(()),
+                Some('\\') => match self.next() {
+                    None => return Err(ReadError::Eof),
+                    Some('a') => s.push('\u{7}'),
+                    Some('b') => s.push('\u{8}'),
+                    Some('t') => s.push('\t'),
+                    Some('n') => s.push('\n'),
+                    Some('v') => s.push('\u{b}'),
+                    Some('f') => s.push('\u{c}'),
+                    Some('r') => s.push('\r'),
+                    Some('"') => s.push('"'),
+                    Some('\\') => s.push('\\'),
+                    Some('x') => s.push(self.read_hex_escape(';')?),
+                    // `\<intraline whitespace>*<line ending><intraline ws>*`
+                    Some('\n') => self.skip_intraline_whitespace(),
+                    Some('\r') => {
+                        if self.peek() == Some('\n') {
+                            self.next();
+                        }
+                        self.skip_intraline_whitespace();
                     }
+                    Some(c) if c == ' ' || c == '\t' => {
+                        loop {
+                            match self.next() {
+                                None => return Err(ReadError::Eof),
+                                Some('\n') => break,
+                                Some('\r') => {
+                                    if self.peek() == Some('\n') {
+                                        self.next();
+                                    }
+                                    break;
+                                }
+                                Some(' ') | Some('\t') => {}
+                                Some(other) => {
+                                    return err(format!("bad string escape: \\{}{}", c, other))
+                                }
+                            }
+                        }
+                        self.skip_intraline_whitespace();
+                    }
+                    Some(other) => return err(format!("bad string escape: \\{}", other)),
+                },
+                Some(c) => s.push(c),
+            }
+        }
+    }
+
+    /// Read `\x<hex>;` (strings) or `\x<hex>;` inside `|...|`. The hex digits
+    /// must be nonempty and denote a Unicode scalar value.
+    fn read_hex_escape(&mut self, terminator: char) -> ReadResult<char> {
+        let mut hex = String::new();
+        loop {
+            match self.next() {
+                None => return Err(ReadError::Eof),
+                Some(c) if c.is_ascii_hexdigit() => hex.push(c),
+                Some(c) if c == terminator => break,
+                Some(c) => {
+                    return err(format!(
+                        "bad hex escape: expected '{}', got '{}'",
+                        terminator, c
+                    ))
                 }
             }
-            _ => items.push(read_datum(src)?),
+        }
+        if hex.is_empty() {
+            return err("bad hex escape: no digits");
+        }
+        let n = u32::from_str_radix(&hex, 16)
+            .map_err(|_| ReadError::Msg("bad hex escape: overflow".to_string()))?;
+        char::from_u32(n).ok_or_else(|| {
+            ReadError::Msg(format!("bad hex escape: not a scalar value: \\x{};", hex))
+        })
+    }
+
+    // -----------------------------------------------------------------------
+    // `#`-prefixed syntax
+
+    fn read_hash(&mut self) -> ReadResult<Value> {
+        match self.next() {
+            None => Err(ReadError::Eof),
+            Some(c) if c == 't' || c == 'T' => {
+                // #t or #true (R7RS-style long form, accepted in both dialects)
+                let rest = self.read_token("");
+                if rest.is_empty() || rest == "rue" {
+                    Ok(Value::Bool(true))
+                } else {
+                    err(format!("bad # syntax: #{}{}", c, rest))
+                }
+            }
+            Some(c) if c == 'f' || c == 'F' => {
+                let rest = self.read_token("");
+                if rest.is_empty() || rest == "alse" {
+                    Ok(Value::Bool(false))
+                } else {
+                    err(format!("bad # syntax: #{}{}", c, rest))
+                }
+            }
+            Some('\\') => self.read_character(),
+            Some('(') => {
+                let lst = self.read_list(')')?;
+                let items = crate::value::proper_list(&lst)
+                    .ok_or_else(|| ReadError::Msg("bad vector literal".into()))?;
+                Ok(Value::Vector(Rc::new(RefCell::new(items))))
+            }
+            Some('v') if self.r6rs() => {
+                // #vu8(1 2 3): R6RS bytevector literal.
+                let tok = self.read_token("v");
+                if tok != "vu8" || self.peek() != Some('(') {
+                    return err(format!("unknown # syntax: #{}", tok));
+                }
+                self.next();
+                let lst = self.read_list(')')?;
+                let items = proper_list(&lst)
+                    .ok_or_else(|| ReadError::Msg("bad bytevector literal".into()))?;
+                let mut bytes = Vec::with_capacity(items.len());
+                for it in items {
+                    match it {
+                        Value::Int(i) => match i.to_u8() {
+                            Some(b) => bytes.push(b),
+                            None => return err(format!("bad bytevector element: {}", i)),
+                        },
+                        other => {
+                            return err(format!(
+                                "bad bytevector element: {}",
+                                crate::printer::write_to_string(&other)
+                            ))
+                        }
+                    }
+                }
+                Ok(Value::Bytevector(Rc::new(RefCell::new(bytes))))
+            }
+            // R6RS syntax quoting: #'x => (syntax x), #`x => (quasisyntax x),
+            // #,x => (unsyntax x), #,@x => (unsyntax-splicing x).
+            Some('\'') if self.r6rs() => Ok(list_from_vec(vec![
+                Value::sym("syntax"),
+                self.read_datum()?,
+            ])),
+            Some('`') if self.r6rs() => Ok(list_from_vec(vec![
+                Value::sym("quasisyntax"),
+                self.read_datum()?,
+            ])),
+            Some(',') if self.r6rs() => {
+                let sym = if self.peek() == Some('@') {
+                    self.next();
+                    "unsyntax-splicing"
+                } else {
+                    "unsyntax"
+                };
+                Ok(list_from_vec(vec![Value::sym(sym), self.read_datum()?]))
+            }
+            Some('!') if self.opts.allow_directive => {
+                let tok = self.read_token("!");
+                if tok == "!r6rs" {
+                    Ok(Value::Symbol(intern(DIRECTIVE_R6RS)))
+                } else {
+                    err(format!("unknown directive: #{}", tok))
+                }
+            }
+            Some(c) if "bodxei".contains(c.to_ascii_lowercase()) => {
+                // number with radix/exactness prefix; token may contain more
+                // prefixes.
+                let tok = self.read_token(&c.to_string());
+                let full = format!("#{}", tok);
+                match number::parse_number(&full) {
+                    Some(v) => Ok(v),
+                    None => err(format!("bad number: {}", full)),
+                }
+            }
+            Some(c) => err(format!("unknown # syntax: #{}", c)),
         }
     }
-}
 
-fn read_string(src: &mut dyn CharSource) -> ReadResult<Value> {
-    let mut s = String::new();
-    loop {
-        match src.next_char() {
+    fn read_character(&mut self) -> ReadResult<Value> {
+        let first = match self.next() {
             None => return Err(ReadError::Eof),
-            Some('"') => {
-                return Ok(Value::Str(std::rc::Rc::new(std::cell::RefCell::new(s))));
-            }
-            Some('\\') => match src.next_char() {
-                None => return Err(ReadError::Eof),
-                Some('n') => s.push('\n'),
-                Some('t') => s.push('\t'),
-                Some('r') => s.push('\r'),
-                Some('\\') => s.push('\\'),
-                Some('"') => s.push('"'),
-                Some('0') => s.push('\0'),
-                Some(c) => s.push(c),
-            },
-            Some(c) => s.push(c),
+            Some(c) => c,
+        };
+        // `read_token` stops at a delimiter, so an empty `rest` is exactly the
+        // R6RS requirement that a single-character literal be delimited.
+        let rest = self.read_token("");
+        if rest.is_empty() {
+            return Ok(Value::Char(first));
         }
-    }
-}
-
-fn read_hash(src: &mut dyn CharSource) -> ReadResult<Value> {
-    match src.next_char() {
-        None => Err(ReadError::Eof),
-        Some(c) if c == 't' || c == 'T' => {
-            // #t or #true
-            let rest = read_token(src, "");
-            if rest.is_empty() || rest == "rue" {
-                Ok(Value::Bool(true))
-            } else {
-                err(format!("bad # syntax: #{}{}", c, rest))
+        let name: String = std::iter::once(first).chain(rest.chars()).collect();
+        if self.r6rs() {
+            if let Some(hex) = name.strip_prefix('x') {
+                if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+                    let n = u32::from_str_radix(hex, 16)
+                        .map_err(|_| ReadError::Msg(format!("bad character: #\\{}", name)))?;
+                    let ch = char::from_u32(n)
+                        .ok_or_else(|| ReadError::Msg(format!("bad character: #\\{}", name)))?;
+                    return Ok(Value::Char(ch));
+                }
             }
-        }
-        Some(c) if c == 'f' || c == 'F' => {
-            let rest = read_token(src, "");
-            if rest.is_empty() || rest == "alse" {
-                Ok(Value::Bool(false))
-            } else {
-                err(format!("bad # syntax: #{}{}", c, rest))
-            }
-        }
-        Some('\\') => {
-            let first = match src.next_char() {
-                None => return Err(ReadError::Eof),
-                Some(c) => c,
+            // R6RS 4.2.6: character names are case sensitive.
+            let c = match name.as_str() {
+                "nul" => '\0',
+                "alarm" => '\u{7}',
+                "backspace" => '\u{8}',
+                "tab" => '\t',
+                "linefeed" | "newline" => '\n',
+                "vtab" => '\u{b}',
+                "page" => '\u{c}',
+                "return" => '\r',
+                "esc" => '\u{1b}',
+                "space" => ' ',
+                "delete" => '\u{7f}',
+                _ => return err(format!("unknown character name: #\\{}", name)),
             };
-            let rest = read_token(src, "");
-            if rest.is_empty() {
-                return Ok(Value::Char(first));
-            }
-            let name: String = std::iter::once(first).chain(rest.chars()).collect();
-            match name.to_ascii_lowercase().as_str() {
-                "space" => Ok(Value::Char(' ')),
-                "newline" => Ok(Value::Char('\n')),
-                "tab" => Ok(Value::Char('\t')),
-                "return" => Ok(Value::Char('\r')),
-                "null" => Ok(Value::Char('\0')),
-                _ => err(format!("unknown character name: #\\{}", name)),
-            }
+            return Ok(Value::Char(c));
         }
-        Some('(') => {
-            let lst = read_list(src)?;
-            let items = crate::value::proper_list(&lst)
-                .ok_or_else(|| ReadError::Msg("bad vector literal".into()))?;
-            Ok(Value::Vector(std::rc::Rc::new(std::cell::RefCell::new(
-                items,
-            ))))
+        // R5RS: historical case-insensitive names.
+        match name.to_ascii_lowercase().as_str() {
+            "space" => Ok(Value::Char(' ')),
+            "newline" => Ok(Value::Char('\n')),
+            "tab" => Ok(Value::Char('\t')),
+            "return" => Ok(Value::Char('\r')),
+            "null" => Ok(Value::Char('\0')),
+            _ => err(format!("unknown character name: #\\{}", name)),
         }
-        Some(c) if "bodxei".contains(c.to_ascii_lowercase()) => {
-            // number with radix/exactness prefix; token may contain more prefixes
-            let tok = read_token(src, &c.to_string());
-            let full = format!("#{}", tok);
-            match number::parse_number(&full) {
-                Some(v) => Ok(v),
-                None => err(format!("bad number: {}", full)),
-            }
-        }
-        Some(c) => err(format!("unknown # syntax: #{}", c)),
     }
-}
 
-/// Read the remainder of a token (until delimiter/EOF), prefixed by `init`.
-fn read_token(src: &mut dyn CharSource, init: &str) -> String {
-    let mut tok = init.to_string();
-    loop {
-        match src.peek_char() {
-            Some(c) if !is_delimiter(c) => {
-                tok.push(c);
-                src.next_char();
+    /// `|...|` identifier (R6RS 4.2.4). Contents are case-sensitive; `\x<hex>;`
+    /// escapes are recognized, and a backslash quotes the next character.
+    fn read_bar_symbol(&mut self) -> ReadResult<Value> {
+        let mut s = String::new();
+        loop {
+            match self.next() {
+                None => return Err(ReadError::Eof),
+                Some('|') => return Ok(Value::Symbol(intern(&s))),
+                Some('\\') => match self.next() {
+                    None => return Err(ReadError::Eof),
+                    Some('x') => s.push(self.read_hex_escape(';')?),
+                    Some(c) => s.push(c),
+                },
+                Some(c) => s.push(c),
             }
-            _ => break,
         }
     }
-    tok
-}
 
-fn read_atom(src: &mut dyn CharSource, first: char) -> ReadResult<Value> {
-    let tok = read_token(src, &first.to_string());
-    // number?
-    if let Some(v) = number::parse_number(&tok) {
-        return Ok(v);
+    // -----------------------------------------------------------------------
+    // Atoms
+
+    /// Read the remainder of a token (until delimiter/EOF), prefixed by `init`.
+    fn read_token(&mut self, init: &str) -> String {
+        let mut tok = init.to_string();
+        while let Some(c) = self.peek() {
+            if self.delimiter(c) {
+                break;
+            }
+            tok.push(c);
+            self.next();
+        }
+        tok
     }
-    // must look like it *could* be a number to be an error; otherwise symbol
-    if looks_like_bad_number(&tok) {
-        return err(format!("bad number syntax: {}", tok));
+
+    fn read_atom(&mut self, first: char) -> ReadResult<Value> {
+        let tok = self.read_token(&first.to_string());
+        if let Some(v) = number::parse_number(&tok) {
+            return Ok(v);
+        }
+        // must look like it *could* be a number to be an error; otherwise symbol
+        if looks_like_bad_number(&tok) {
+            return err(format!("bad number syntax: {}", tok));
+        }
+        // R5RS folds identifiers to lower case; R6RS is case sensitive.
+        let name = if self.opts.dialect.folds_case() {
+            tok.to_lowercase()
+        } else {
+            tok
+        };
+        Ok(Value::Symbol(intern(&name)))
     }
-    // R5RS: case is not distinguished in identifiers (but string->symbol
-    // preserves case, so folding happens only here in the reader)
-    Ok(Value::Symbol(intern(&tok.to_lowercase())))
 }
 
 fn looks_like_bad_number(tok: &str) -> bool {
@@ -264,16 +620,32 @@ fn looks_like_bad_number(tok: &str) -> bool {
     !t.is_empty() && t.chars().next().unwrap().is_ascii_digit()
 }
 
-/// Read all datums from a string.
+// ---------------------------------------------------------------------------
+// Public entry points
+
+/// Read one datum with the default (R5RS) options.
+pub fn read_datum(src: &mut dyn CharSource) -> ReadResult<Value> {
+    read_datum_with(src, ReadOptions::default())
+}
+
+pub fn read_datum_with(src: &mut dyn CharSource, opts: ReadOptions) -> ReadResult<Value> {
+    Reader::new(src, opts).read_datum()
+}
+
+/// Read all datums, silently dropping an unterminated trailing datum.
 ///
-/// 宽松版：末尾 datum 未写完会被静默丢弃。生产路径都用严格版
-/// `read_all_strict`，此函数目前仅供 benches 压 reader 吞吐，以及测试里
-/// 快速把字符串读成 Value 列表。
+/// 供 benches 压 reader 吞吐，以及测试里快速把字符串读成 Value 列表。
+/// 生产路径用 `read_all_strict` / `read_program`。
 pub fn read_all(s: &str) -> ReadResult<Vec<Value>> {
+    read_all_with(s, ReadOptions::default())
+}
+
+pub fn read_all_with(s: &str, opts: ReadOptions) -> ReadResult<Vec<Value>> {
     let mut src = StrSource::new(s);
+    let mut r = Reader::new(&mut src, opts);
     let mut out = Vec::new();
     loop {
-        match read_datum(&mut src) {
+        match r.read_datum() {
             Ok(v) => out.push(v),
             Err(ReadError::Eof) => return Ok(out),
             Err(e) => return Err(e),
@@ -281,20 +653,79 @@ pub fn read_all(s: &str) -> ReadResult<Vec<Value>> {
     }
 }
 
-/// Like `read_all`, but an unterminated final datum is an error (Eof),
-/// instead of being silently ignored. Used by the REPL to decide whether to
-/// ask for a continuation line.
-///
-/// 与 read_all 的区别：末尾 datum 未写完时返回 Err(Eof)，REPL 据此进入
-/// 续行模式；read_all 则会把它静默丢掉。
+/// Like `read_all`, but an unterminated final datum is an error.
 pub fn read_all_strict(s: &str) -> ReadResult<Vec<Value>> {
+    read_all_strict_with(s, ReadOptions::default())
+}
+
+pub fn read_all_strict_with(s: &str, opts: ReadOptions) -> ReadResult<Vec<Value>> {
     let mut src = StrSource::new(s);
+    let mut r = Reader::new(&mut src, opts);
     let mut out = Vec::new();
     loop {
-        skip_ws(&mut src);
-        if src.peek_char().is_none() {
+        r.skip_atmosphere()?;
+        if r.peek().is_none() {
             return Ok(out);
         }
-        out.push(read_datum(&mut src)?);
+        out.push(r.read_datum()?);
+    }
+}
+
+/// Like `read_all_strict_with`, but on a read error returns the datums that
+/// were read successfully before it, together with the error. Used by the
+/// conformance harness to say *where* a corpus stops being readable instead
+/// of just "unexpected end of input".
+pub fn read_all_strict_partial(s: &str, opts: ReadOptions) -> (Vec<Value>, Option<ReadError>) {
+    let mut src = StrSource::new(s);
+    let mut r = Reader::new(&mut src, opts);
+    let mut out = Vec::new();
+    loop {
+        if let Err(e) = r.skip_atmosphere() {
+            return (out, Some(e));
+        }
+        if r.peek().is_none() {
+            return (out, None);
+        }
+        match r.read_datum() {
+            Ok(v) => out.push(v),
+            Err(e) => return (out, Some(e)),
+        }
+    }
+}
+
+/// Read a whole program, honouring a leading `#!r6rs` directive.
+///
+/// Returns the dialect the program should be evaluated in (the directive
+/// overrides `default`) together with its top-level forms. The directive
+/// itself is consumed and not returned as a datum.
+pub fn read_program(s: &str, default: Dialect) -> ReadResult<(Dialect, Vec<Value>)> {
+    let mut src = StrSource::new(s);
+    let mut r = Reader::new(
+        &mut src,
+        ReadOptions {
+            dialect: default,
+            allow_directive: true,
+        },
+    );
+    let mut dialect = default;
+    let mut out = Vec::new();
+    let mut seen_any = false;
+    loop {
+        r.skip_atmosphere()?;
+        if r.peek().is_none() {
+            return Ok((dialect, out));
+        }
+        let v = r.read_datum()?;
+        if is_r6rs_directive(&v) {
+            if seen_any {
+                return err("#!r6rs is only allowed at the start of a program");
+            }
+            dialect = Dialect::R6rs;
+            r.opts.dialect = Dialect::R6rs;
+            seen_any = true;
+            continue;
+        }
+        out.push(v);
+        seen_any = true;
     }
 }

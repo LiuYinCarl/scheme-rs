@@ -1289,6 +1289,20 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
         }
         "let-syntax" => let_syntax(m, &args, env, false),
         "letrec-syntax" => let_syntax(m, &args, env, true),
+        "endianness" => {
+            if args.len() != 1 {
+                return Err("endianness: malformed".into());
+            }
+            match &args[0] {
+                Value::Symbol(s) if matches!(sym_str(*s).as_str(), "big" | "little") => {
+                    Ok(State::Return(Value::Symbol(*s)))
+                }
+                other => Err(format!(
+                    "endianness: expected big or little, got {}",
+                    write_to_string(other)
+                )),
+            }
+        }
         other => Err(format!("unknown special form: {}", other)),
     }
 }
@@ -1847,10 +1861,13 @@ pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, String> {
 }
 
 pub fn eval_str(s: &str, env: &Rc<Env>) -> Result<Value, String> {
-    let forms = reader::read_all_strict(s).map_err(|e| match e {
+    let (dialect, forms) = reader::read_program(s, env.dialect()).map_err(|e| match e {
         reader::ReadError::Eof => "unexpected end of input".to_string(),
         reader::ReadError::Msg(m) => m,
     })?;
+    if dialect != env.dialect() {
+        env.set_dialect(dialect);
+    }
     eval_program(forms, env)
 }
 
