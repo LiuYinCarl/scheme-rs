@@ -25,7 +25,10 @@
 1.9 Derived forms and macros/let 1
 1.9 Derived forms and macros/let 2
 10 Expansion process/expr 1
+10 Expansion process/expr 2
 10 Expansion process/expr 4
+10 Expansion process/restriction 1
+10 Expansion process/restriction 2
 10 Expansion process/restriction 3
 11.10 Symbols/symbol 1
 11.10 Symbols/symbol 10

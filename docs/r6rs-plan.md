@@ -129,6 +129,14 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 的多个操作数。R5RS 模式仍是单操作数，"多操作数即 malformed"的行为由
 dialect 分派（`tests/r6rs_quasiquote.rs`）。
 
+body 处理按 report §10 的展开过程实现：内部 `define` 现在会为后续 form
+遮蔽同名的外层关键字/宏（例如 `(define lambda list)` 之后的 `(lambda x x)`
+是对 `list` 的调用），并且会检测"定义绑定的标识符此前已被用来确定某个
+更早 form 的含义"这一限制（报告要求按语法违规处理）。R6RS body 用一个
+body 局部环境承载定义占位与宏重命名，保证宏模板里的自由标识符解析到与
+运行时相同的 location（`tests/r6rs_core.rs` 的
+`expansion_process_restriction_is_a_syntax_violation` 等）。
+
 ### P3 数字塔（已完成）
 
 - 复数（`make-rectangular` 等）与实数的完整谓词/运算；

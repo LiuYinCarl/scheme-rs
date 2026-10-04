@@ -1209,7 +1209,7 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
                 env2.define_loc(r, list_from_vec(args[c.fixed.len()..].to_vec()));
             }
             let prep = prepare_body(&c.body, &env2)?;
-            Ok(kick_body(m, prep, env2))
+            Ok(kick_body(m, prep))
         }
         Value::Continuation(k) => {
             // R5RS 6.4: an escape procedure accepts the same number of
@@ -1268,6 +1268,59 @@ fn wind_parent(w: &WindList) -> WindList {
 pub struct BodyPrep {
     pub defines: Vec<(Sym, Value)>,
     pub rest: Vec<Value>,
+    /// Body-local environment. It is a fresh child of the environment passed
+    /// to `prepare_body`, so internal definitions shadow enclosing bindings
+    /// and (for R6RS) macro-expansion-time renames point at the same locations
+    /// the body is later evaluated in.
+    pub env: Rc<Env>,
+    /// Placeholder locations for `defines`, in order, already bound in `env`.
+    pub locs: Vec<Rc<RefCell<Value>>>,
+}
+
+/// Coarse identity of an identifier's denotation, used by the R6RS
+/// "definition must not change a binding that was already used" check
+/// (report §10, Expansion process).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Denot {
+    Var(usize),
+    Macro(usize),
+    Keyword(Sym),
+    Unbound,
+}
+
+fn denot_of(m: &Meaning) -> Denot {
+    match m {
+        Meaning::Var(l) => Denot::Var(Rc::as_ptr(l) as usize),
+        Meaning::Macro(t) => Denot::Macro(Rc::as_ptr(t) as usize),
+        Meaning::Keyword(k) => Denot::Keyword(*k),
+        Meaning::Unbound => Denot::Unbound,
+    }
+}
+
+/// Report §10: it is a syntax violation for a definition to bind an
+/// identifier whose denotation was already used to determine the meaning of
+/// an earlier (undeferred) form.
+fn check_rebind(
+    r6rs: bool,
+    used: &std::collections::HashMap<Sym, Denot>,
+    body_env: &Rc<Env>,
+    name: Sym,
+) -> Result<(), String> {
+    if !r6rs {
+        return Ok(());
+    }
+    if let Some(d) = used.get(&name) {
+        if *d == denot_of(&resolve(body_env, name)) {
+            return Err(crate::error::tag(
+                "syntax",
+                format!(
+                    "definition of `{}` conflicts with an earlier use of its binding",
+                    crate::value::display_name(name)
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Scan the front of a body: splice `begin`s, expand macro uses, process
@@ -1275,6 +1328,13 @@ pub struct BodyPrep {
 pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> {
     let mut forms: Vec<Value> = forms.to_vec();
     let mut defines: Vec<(Sym, Value)> = Vec::new();
+    let r6rs = env.dialect().is_r6rs();
+    // Body-local environment: an internal `define` shadows an enclosing
+    // keyword/macro for the *following* forms, and macro-expansion-time
+    // renames resolve against the same locations the body runs in.
+    let body_env = Env::new(Some(env.clone()));
+    let mut locs: Vec<Rc<RefCell<Value>>> = Vec::new();
+    let mut used: std::collections::HashMap<Sym, Denot> = std::collections::HashMap::new();
     let mut i = 0;
     while i < forms.len() {
         let f = forms[i].clone();
@@ -1282,14 +1342,18 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
         if let Value::Pair(p) = &f {
             let head = p.borrow().0.clone();
             if let Value::Symbol(s) = head {
-                match resolve(env, s) {
+                let meaning = resolve(&body_env, s);
+                if r6rs {
+                    used.entry(s).or_insert_with(|| denot_of(&meaning));
+                }
+                match meaning {
                     Meaning::Macro(t) => {
                         if t.procedure.is_some() {
                             // Procedure transformers need the machine; leave
                             // the form for runtime evaluation.
                             break;
                         }
-                        forms[i] = syntax_rules::expand(&t, &f, env)
+                        forms[i] = syntax_rules::expand(&t, &f, &body_env)
                             .map_err(|e| crate::error::tag("syntax", e))?;
                         action_taken = true;
                     }
@@ -1310,6 +1374,10 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 let (items, _) = list_to_vec(&cdr)
                                     .ok_or_else(|| "define: circular".to_string())?;
                                 let (n, rhs) = parse_define(&items)?;
+                                check_rebind(r6rs, &used, &body_env, n)?;
+                                // Subsequent forms see `n` as a variable, not
+                                // as an enclosing macro/keyword.
+                                locs.push(body_env.define_loc(n, Value::Unassigned));
                                 defines.push((n, rhs));
                                 i += 1;
                                 action_taken = true;
@@ -1317,7 +1385,10 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                             "define-syntax" => {
                                 let (items, _) = list_to_vec(&cdr)
                                     .ok_or_else(|| "define-syntax: circular".to_string())?;
-                                do_define_syntax(&items, env)?;
+                                if let Some(Value::Symbol(n)) = items.first() {
+                                    check_rebind(r6rs, &used, &body_env, *n)?;
+                                }
+                                do_define_syntax(&items, &body_env)?;
                                 forms.remove(i);
                                 action_taken = true;
                             }
@@ -1344,7 +1415,8 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 if !rest.is_nil() {
                                     return Err("define-record-type: malformed".into());
                                 }
-                                let d = crate::records::expand_define_record_type(&items, env)?;
+                                let d =
+                                    crate::records::expand_define_record_type(&items, &body_env)?;
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
@@ -1396,10 +1468,13 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
     Ok(BodyPrep {
         defines,
         rest: forms,
+        env: body_env,
+        locs,
     })
 }
 
-pub fn kick_body(m: &mut Machine, prep: BodyPrep, env: Rc<Env>) -> State {
+pub fn kick_body(m: &mut Machine, prep: BodyPrep) -> State {
+    let env = prep.env;
     if prep.defines.is_empty() {
         return seq(m, prep.rest, env);
     }
@@ -1407,25 +1482,21 @@ pub fn kick_body(m: &mut Machine, prep: BodyPrep, env: Rc<Env>) -> State {
     // 再依次求值各右值，最后统一写回（BodyInit 的 batch 赋值）。统一写回
     // 与 desugar_letrec 的 temps+assign 同理——pitfall 1.1/1.2 要求重入
     // 初始化表达式的续延时能看到后写的值。
-    let e2 = Env::new(Some(env));
-    let mut locs = Vec::new();
-    for (name, _) in &prep.defines {
-        locs.push(e2.define_loc(*name, Value::Unassigned));
-    }
+    let locs = prep.locs;
     let mut rhss: Vec<Value> = prep.defines.into_iter().map(|(_, r)| r).collect();
     let first = rhss.remove(0);
     // R6RS bodies give internal definitions letrec* semantics; R5RS keeps the
     // batch assignment that the pitfall suite depends on.
-    let sequential = e2.dialect().is_r6rs();
+    let sequential = env.dialect().is_r6rs();
     m.push(ContKind::BodyInit {
         temps: Vec::new(),
         pending: rhss,
         locs: Rc::new(locs),
         body: prep.rest,
-        env: e2.clone(),
+        env: env.clone(),
         sequential,
     });
-    State::Eval(first, e2)
+    State::Eval(first, env)
 }
 
 /// Parse the cdr of a `define` form into (name, value-expression),
@@ -2024,7 +2095,7 @@ fn let_syntax(
     if bindings.is_empty() {
         // empty bindings: no new scope
         let prep = prepare_body(&args[1..], &env)?;
-        return Ok(kick_body(m, prep, env));
+        return Ok(kick_body(m, prep));
     }
     let e2 = Env::new(Some(env.clone()));
     for b in bindings {
@@ -2042,7 +2113,7 @@ fn let_syntax(
         e2.define_macro(name, t);
     }
     let prep = prepare_body(&args[1..], &e2)?;
-    Ok(kick_body(m, prep, e2))
+    Ok(kick_body(m, prep))
 }
 
 // ---------------------------------------------------------------------------

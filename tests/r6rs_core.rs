@@ -168,3 +168,49 @@ fn case_clause_requires_a_datum_list() {
     let err = ev_err(Dialect::R6rs, "(case 0 (x 'bad))");
     assert!(err.contains("clause datum"), "unexpected error: {}", err);
 }
+
+#[test]
+fn expansion_process_restriction_is_a_syntax_violation() {
+    // Report §10: a definition must not bind an identifier whose denotation
+    // was already used to determine the meaning of an earlier form.
+    let err = ev_err(Dialect::R6rs, "(let () (define define 17) (list define))");
+    assert!(err.contains("conflicts"), "unexpected error: {}", err);
+    let err = ev_err(
+        Dialect::R6rs,
+        "(let-syntax ((def0 (syntax-rules () ((_ x) (define x 0)))))
+           (let ((z 3)) (def0 z) (define def0 list) (list z)))",
+    );
+    assert!(err.contains("conflicts"), "unexpected error: {}", err);
+}
+
+#[test]
+fn internal_define_shadows_enclosing_macro_for_following_forms() {
+    // The same shape is *not* a violation when the variable definition comes
+    // first: later forms must see the new variable binding.
+    assert_eq!(
+        r6rs(
+            "(let-syntax ((def0 (syntax-rules () ((_ x) (define x 0)))))
+                (let ((z 3)) (define def0 list) (def0 z) (list z)))"
+        ),
+        "(3)"
+    );
+    // An internal `define` also shadows a keyword for following forms.
+    assert_eq!(
+        r6rs("(let ((x 5)) (define lambda list) (lambda x x))"),
+        "(5 5)"
+    );
+    // Macro-introduced recursion where a later define-syntax is used from a
+    // deferred right-hand side still resolves to the body-local location.
+    assert_eq!(
+        r6rs(
+            "((lambda (x)
+                 (define-syntax defun
+                   (syntax-rules () ((_ x a e) (define x (lambda a e)))))
+                 (defun even? (n) (or (= n 0) (odd? (- n 1))))
+                 (define-syntax odd? (syntax-rules () ((_ n) (not (even? n)))))
+                 (odd? (if (odd? x) (* x x) x)))
+               4)"
+        ),
+        "#f"
+    );
+}
