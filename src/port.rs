@@ -516,22 +516,30 @@ fn fill_stdin_line(buf: &mut VecDeque<char>) -> bool {
     true
 }
 
+/// Length of the UTF-8 sequence introduced by `b`, or `None` for a byte that
+/// cannot start one.
+fn utf8_leading_len(b: u8) -> Option<usize> {
+    if b < 0x80 {
+        Some(1)
+    } else if (0xC2..=0xDF).contains(&b) {
+        Some(2)
+    } else if (0xE0..=0xEF).contains(&b) {
+        Some(3)
+    } else if (0xF0..=0xF4).contains(&b) {
+        Some(4)
+    } else {
+        None
+    }
+}
+
 /// Decode one UTF-8 scalar value at `pos`; `None` for an invalid or truncated
 /// sequence (R6RS raises `&i/o-decoding` in that case).
 fn decode_utf8_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
     let b0 = *bytes.get(pos)?;
-    if b0 < 0x80 {
+    let len = utf8_leading_len(b0)?;
+    if len == 1 {
         return Some((b0 as char, 1));
     }
-    let len = if b0 >= 0xF0 {
-        4
-    } else if b0 >= 0xE0 {
-        3
-    } else if b0 >= 0xC0 {
-        2
-    } else {
-        return None;
-    };
     let slice = bytes.get(pos..pos + len)?;
     std::str::from_utf8(slice)
         .ok()
@@ -549,18 +557,13 @@ fn read_one_char_unbuffered(f: &mut File) -> Option<char> {
         Ok(_) => {}
     }
     let b = first[0];
-    if b < 0x80 {
+    let len = match utf8_leading_len(b) {
+        Some(l) => l,
+        None => return Some('\u{FFFD}'),
+    };
+    if len == 1 {
         return Some(b as char);
     }
-    let len = if (0xC2..=0xDF).contains(&b) {
-        2
-    } else if (0xE0..=0xEF).contains(&b) {
-        3
-    } else if (0xF0..=0xF4).contains(&b) {
-        4
-    } else {
-        return Some('\u{FFFD}');
-    };
     let mut buf = vec![b];
     for _ in 1..len {
         let mut nb = [0u8; 1];
@@ -586,21 +589,18 @@ fn read_one_char(r: &mut BufReader<File>) -> Option<char> {
         return None;
     }
     let b = buf[0];
-    if b < 0x80 {
+    let len = match utf8_leading_len(b) {
+        Some(l) => l,
+        None => {
+            // 孤立 continuation byte 或非法 leading byte：只跳过这一个字节
+            r.consume(1);
+            return Some('\u{FFFD}');
+        }
+    };
+    if len == 1 {
         r.consume(1);
         return Some(b as char);
     }
-    let len = if (0xC2..=0xDF).contains(&b) {
-        2
-    } else if (0xE0..=0xEF).contains(&b) {
-        3
-    } else if (0xF0..=0xF4).contains(&b) {
-        4
-    } else {
-        // 孤立 continuation byte 或非法 leading byte：只跳过这一个字节
-        r.consume(1);
-        return Some('\u{FFFD}');
-    };
     if buf.len() < len {
         // BufReader 缓冲空时一次 read 通常取回剩余全部内容，因此缓冲里
         // 凑不齐 len 即序列在 EOF 处被截断；丢弃残余字节，返回 U+FFFD。

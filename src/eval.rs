@@ -1627,55 +1627,11 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                     forms.splice(i..=i, items[1..].iter().cloned());
                                     action_taken = true;
                                 } else if r6rs {
-                                    // R6RS: in a definition context the inner
-                                    // forms' definitions get the same region
-                                    // as the enclosing body. Pre-expand the
-                                    // inner body with the keyword bindings
-                                    // visible and, when it yields internal
-                                    // definitions, splice them into the
-                                    // enclosing body (an expression-context
-                                    // let-syntax is left for runtime).
-                                    let rec = name == "letrec-syntax";
-                                    let e2 = Env::new(Some(body_env.clone()));
-                                    let mut ok = true;
-                                    for b in &bindings {
-                                        let pair = match proper_list(b) {
-                                            Some(p) if p.len() == 2 => p,
-                                            _ => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        };
-                                        let bname = match &pair[0] {
-                                            Value::Symbol(s) => *s,
-                                            _ => {
-                                                ok = false;
-                                                break;
-                                            }
-                                        };
-                                        let def_env =
-                                            if rec { e2.clone() } else { body_env.clone() };
-                                        let t = make_transformer(&pair[1], &def_env)?;
-                                        e2.define_macro(bname, t);
-                                    }
-                                    if ok {
-                                        let inner = prepare_body(&items[1..], &e2)?;
-                                        if !inner.defines.is_empty() {
-                                            let mut replacement: Vec<Value> = inner
-                                                .defines
-                                                .iter()
-                                                .map(|(n, r)| {
-                                                    vl(vec![
-                                                        vs("define"),
-                                                        Value::Symbol(*n),
-                                                        r.clone(),
-                                                    ])
-                                                })
-                                                .collect();
-                                            replacement.extend(inner.rest);
-                                            forms.splice(i..=i, replacement);
-                                            action_taken = true;
-                                        }
+                                    if let Some(replacement) = splice_definition_context_let_syntax(
+                                        &name, &bindings, &items, &body_env,
+                                    )? {
+                                        forms.splice(i..=i, replacement);
+                                        action_taken = true;
                                     }
                                 }
                             }
@@ -1799,6 +1755,45 @@ fn make_transformer(
         let variable = matches!(proc, Value::VariableTransformer(_));
         Ok(syntax_rules::procedure_transformer(proc, def_env, variable))
     }
+}
+
+/// R6RS: a `let-syntax`/`letrec-syntax` in a definition context gives its
+/// inner definitions the same region as the enclosing body. Pre-expand the
+/// inner body with the keyword bindings visible; if it yields internal
+/// definitions, return the forms to splice into the enclosing body (an
+/// expression-context let-syntax stays for the runtime path).
+fn splice_definition_context_let_syntax(
+    kw: &str,
+    bindings: &[Value],
+    items: &[Value],
+    body_env: &Rc<Env>,
+) -> Result<Option<Vec<Value>>, String> {
+    let rec = kw == "letrec-syntax";
+    let e2 = Env::new(Some(body_env.clone()));
+    for b in bindings {
+        let pair = proper_list(b).ok_or_else(|| format!("{}: bad binding", kw))?;
+        if pair.len() != 2 {
+            return Err(format!("{}: bad binding", kw));
+        }
+        let name = match &pair[0] {
+            Value::Symbol(s) => *s,
+            _ => return Err(format!("{}: name must be identifier", kw)),
+        };
+        let def_env = if rec { e2.clone() } else { body_env.clone() };
+        let t = make_transformer(&pair[1], &def_env)?;
+        e2.define_macro(name, t);
+    }
+    let inner = prepare_body(&items[1..], &e2)?;
+    if inner.defines.is_empty() {
+        return Ok(None);
+    }
+    let mut replacement: Vec<Value> = inner
+        .defines
+        .iter()
+        .map(|(n, r)| vl(vec![vs("define"), Value::Symbol(*n), r.clone()]))
+        .collect();
+    replacement.extend(inner.rest);
+    Ok(Some(replacement))
 }
 
 /// `(syntax-rules ...)` (possibly reached through a renamed identifier).
