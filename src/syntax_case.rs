@@ -37,7 +37,7 @@ type Proj = Vec<(Sym, Vec<usize>)>;
 pub fn expand_template(tmpl: &Value, env: &Rc<Env>) -> Result<Value, String> {
     let proj: Proj = Vec::new();
     let mut renames = std::collections::HashMap::new();
-    expand(tmpl, env, &proj, &mut renames)
+    expand(tmpl, env, &proj, &mut renames, false)
 }
 
 fn pattern_var(env: &Rc<Env>, s: Sym) -> Option<Rc<SyntaxObj>> {
@@ -55,11 +55,17 @@ fn expand(
     env: &Rc<Env>,
     proj: &Proj,
     renames: &mut std::collections::HashMap<Sym, Sym>,
+    escape: bool,
 ) -> Result<Value, String> {
     match v {
         Value::Symbol(s) => {
             if let Some(obj) = pattern_var(env, *s) {
                 return project(&obj, *s, proj);
+            }
+            // Within an escape, an ellipsis is an ordinary (but literal)
+            // identifier: keep it so the generated macro still sees `...`.
+            if escape && is_ellipsis(v) {
+                return Ok(v.clone());
             }
             // One fresh identifier per template identifier per expansion, so
             // an introduced binding and its references agree.
@@ -76,10 +82,17 @@ fn expand(
         Value::Pair(_) => {
             let (items, tail) =
                 list_to_vec(v).ok_or_else(|| "syntax: circular template".to_string())?;
+            // `(<ellipsis> <template>)` escape: the subtemplate is copied with
+            // ellipses having no special meaning. Escapes are not nested: a
+            // `(... ...)` inside is copied literally, so a macro that builds a
+            // macro can add one escaping level per nesting level.
+            if !escape && items.len() == 2 && tail.is_nil() && is_ellipsis(&items[0]) {
+                return expand(&items[1], env, proj, renames, true);
+            }
             let mut out: Vec<Value> = Vec::new();
             let mut i = 0;
             while i < items.len() {
-                if i + 1 < items.len() && is_ellipsis(&items[i + 1]) {
+                if !escape && i + 1 < items.len() && is_ellipsis(&items[i + 1]) {
                     let vars = template_vars(&items[i], env);
                     if vars.is_empty() {
                         return Err(
@@ -96,15 +109,15 @@ fn expand(
                                 sub.push((*var, vec![j]));
                             }
                         }
-                        out.push(expand(&items[i], env, &sub, renames)?);
+                        out.push(expand(&items[i], env, &sub, renames, false)?);
                     }
                     i += 2;
                 } else {
-                    out.push(expand(&items[i], env, proj, renames)?);
+                    out.push(expand(&items[i], env, proj, renames, escape)?);
                     i += 1;
                 }
             }
-            let mut out_v = expand(&tail, env, proj, renames)?;
+            let mut out_v = expand(&tail, env, proj, renames, escape)?;
             for x in out.into_iter().rev() {
                 out_v = cons(x, out_v);
             }
@@ -113,7 +126,7 @@ fn expand(
         Value::Vector(items) => {
             let items = items.borrow().clone();
             let as_list = crate::value::list_from_vec(items);
-            let expanded = expand(&as_list, env, proj, renames)?;
+            let expanded = expand(&as_list, env, proj, renames, escape)?;
             let vec_items =
                 proper_list(&expanded).ok_or_else(|| "syntax: bad vector template".to_string())?;
             Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(

@@ -353,7 +353,8 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
   用 `SyntaxCase`/`SyntaxFender` 帧求值输入、匹配（含字面量、`_`、ellipsis、
   **3 元 fender 子句**、点对 pattern）并在绑定模式变量的子环境中求值输出；
 - `syntax` 模板展开（模式变量替换 + 其余标识符按当前环境重命名，保持卫生；
-  ellipsis 按匹配树迭代）、`with-syntax`、`syntax->datum`、`datum->syntax`、
+  ellipsis 按匹配树迭代）、`(... <template>)` 省略号转义（每层嵌套加一层
+  转义，`(... ...)` 生成字面 `...`）、`with-syntax`、`syntax->datum`、`datum->syntax`、
   `identifier?`、`free-identifier=?`、`bound-identifier=?`、
   `generate-temporaries`（参数可为列表或包列表的语法对象）；
 - **标识符宏**：在表达式位置（裸符号）也会展开；`identifier-syntax`（一元与

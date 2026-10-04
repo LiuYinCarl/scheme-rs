@@ -2218,7 +2218,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 return Err("quasisyntax: malformed".into());
             }
             let mut renames = std::collections::HashMap::new();
-            let t = quasi_rename(&args[0], &env, &mut renames)?;
+            let t = quasi_rename(&args[0], &env, &mut renames, false)?;
             m.push(ContKind::QuasiSyntax { env: env.clone() });
             kick_quasi(m, &t, 1, &env)
         }
@@ -3355,9 +3355,15 @@ fn quasi_rename(
     t: &Value,
     env: &Rc<Env>,
     renames: &mut std::collections::HashMap<Sym, Sym>,
+    escape: bool,
 ) -> Result<Value, String> {
     match t {
         Value::Symbol(s) => {
+            // Inside an escape the ellipsis stays a literal identifier so a
+            // nested macro still recognizes it.
+            if escape && sym_str(*s) == "..." {
+                return Ok(t.clone());
+            }
             let fresh = match renames.get(s) {
                 Some(f) => *f,
                 None => {
@@ -3372,13 +3378,21 @@ fn quasi_rename(
             let items = items.borrow().clone();
             let mut out = Vec::with_capacity(items.len());
             for it in &items {
-                out.push(quasi_rename(it, env, renames)?);
+                out.push(quasi_rename(it, env, renames, escape)?);
             }
             Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(out))))
         }
         Value::Pair(_) => {
             let (items, tail) =
                 list_to_vec(t).ok_or_else(|| "quasisyntax: circular template".to_string())?;
+            // `(... <template>)` escape (nested escapes collapse one level).
+            if !escape
+                && items.len() == 2
+                && tail.is_nil()
+                && matches!(&items[0], Value::Symbol(s) if sym_str(*s) == "...")
+            {
+                return quasi_rename(&items[1], env, renames, true);
+            }
             if let Some(Value::Symbol(h)) = items.first() {
                 if let Some(kw) = aux_name(env, *h)? {
                     match kw.as_str() {
@@ -3397,7 +3411,7 @@ fn quasi_rename(
                             if items.len() != 2 || !tail.is_nil() {
                                 return Err("quasisyntax: malformed".into());
                             }
-                            let inner = quasi_rename(&items[1], env, renames)?;
+                            let inner = quasi_rename(&items[1], env, renames, false)?;
                             return Ok(vl(vec![vs("quasiquote"), inner]));
                         }
                         _ => {}
@@ -3406,9 +3420,9 @@ fn quasi_rename(
             }
             let mut out = Vec::with_capacity(items.len());
             for it in &items {
-                out.push(quasi_rename(it, env, renames)?);
+                out.push(quasi_rename(it, env, renames, escape)?);
             }
-            let mut tail_v = quasi_rename(&tail, env, renames)?;
+            let mut tail_v = quasi_rename(&tail, env, renames, escape)?;
             for x in out.into_iter().rev() {
                 tail_v = cons(x, tail_v);
             }

@@ -194,6 +194,44 @@ fn let_syntax_in_definition_context_shares_the_region() {
 }
 
 #[test]
+fn syntax_template_ellipsis_escape() {
+    // `(... ...)` inside a template emits a literal `...`, letting a macro
+    // expand into a macro that uses ellipses.
+    let single = "
+      (define-syntax mk
+        (lambda (x)
+          (syntax-case x ()
+            ((_ name)
+             (syntax (define-syntax name
+                       (lambda (x)
+                         (syntax-case x ()
+                           ((_ e (... ...)) (syntax (begin e (... ...))))))))))))
+      (mk mybegin)
+      (mybegin 1 2 3)";
+    assert_eq!(ev(single), "3");
+
+    // Each nesting level adds one escape level.
+    let double = "
+      (define-syntax mk2
+        (lambda (x)
+          (syntax-case x ()
+            ((_ name1)
+             (syntax (define-syntax name1
+                       (lambda (x)
+                         (syntax-case x ()
+                           ((_ name2)
+                            (syntax (define-syntax name2
+                                      (lambda (x)
+                                        (syntax-case x ()
+                                          ((_ e0 e1 (... (... ...)))
+                                           (syntax (begin e0 e1 (... (... ...))))))))))))))))))
+      (mk2 foo)
+      (foo bar)
+      (bar 4 5 6)";
+    assert_eq!(ev(double), "6");
+}
+
+#[test]
 fn datum_conversions() {
     let src = "
       (define-syntax check-datum
