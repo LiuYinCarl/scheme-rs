@@ -535,6 +535,7 @@
 4.2.8  Numbers/precision 3
 4.3.2 Pairs and lists/list
 4.3.3 Vectors/vector
+4.3.3 Vectors/vector exn 1
 4.3.4 Bytevectors/bytevector
 4.3.5 Abbreviations/abbrev 1
 4.3.5 Abbreviations/abbrev 2

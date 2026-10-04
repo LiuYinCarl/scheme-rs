@@ -144,3 +144,27 @@ fn define_values_at_top_level_and_in_bodies() {
         "2"
     );
 }
+
+#[test]
+fn r6rs_vector_literals_are_not_expressions() {
+    // R6RS lex.tex: `#(...)` is the external representation of a vector, not
+    // an expression; vector constants must be quoted.
+    let err = ev_err(Dialect::R6rs, "(vector-length #(1 2 3))");
+    assert!(err.contains("vector literal"), "unexpected error: {}", err);
+    // Quoting is fine, and bytevector literals are expressions.
+    assert_eq!(r6rs("(vector-ref '#(1 2 3) 1)"), "2");
+    assert_eq!(r6rs("(bytevector-u8-ref #vu8(2 24 123) 1)"), "24");
+    // R5RS keeps self-evaluating vector literals.
+    assert_eq!(ev(Dialect::R5rs, "(vector-ref #(1 2 3) 1)"), "2");
+}
+
+#[test]
+fn case_clause_requires_a_datum_list() {
+    // R6RS: a non-`else` clause starts with a list of datums. A bare
+    // identifier is a syntax violation, not a runtime `memv` error.
+    let err = ev_err(Dialect::R6rs, "(let ((else #f)) (case 0 (else 'oops)))");
+    assert!(err.contains("clause datum"), "unexpected error: {}", err);
+    // A quoted single datum still has to be a list.
+    let err = ev_err(Dialect::R6rs, "(case 0 (x 'bad))");
+    assert!(err.contains("clause datum"), "unexpected error: {}", err);
+}

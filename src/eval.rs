@@ -573,6 +573,14 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, String
                 combination(m, &expr, env)
             }
         }
+        // R6RS lex.tex §Vectors: a vector literal is the external
+        // representation of a vector, not an expression; vector constants must
+        // be quoted. (Bytevector literals, by contrast, are expressions.)
+        Value::Vector(_) if env.dialect().is_r6rs() => Err(crate::error::tag(
+            "syntax",
+            "vector literal is not an expression (quote it): ".to_string()
+                + &write_to_string(&expr),
+        )),
         _ => Ok(State::Return(expr.clone())),
     }
 }
@@ -2780,10 +2788,25 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
         if clause.is_empty() {
             return Err("case: empty clause".into());
         }
-        if let Value::Symbol(s) = &clause[0] {
-            if aux_name(env, *s)?.as_deref() == Some("else") && i + 1 != clauses.len() {
+        let is_else = matches!(
+            &clause[0],
+            Value::Symbol(s) if aux_name(env, *s)?.as_deref() == Some("else")
+        );
+        if is_else {
+            if i + 1 != clauses.len() {
                 return Err("case: else must be last".into());
             }
+        } else if proper_list(&clause[0]).is_none() {
+            // R6RS/R5RS: a non-`else` clause starts with a list of datums.
+            // A bare identifier here (e.g. `else` rebound as a variable) is a
+            // syntax violation rather than a runtime `memv` error.
+            return Err(crate::error::tag(
+                "syntax",
+                format!(
+                    "case: clause datum must be a list: {}",
+                    write_to_string(&clause[0])
+                ),
+            ));
         }
     }
     let mut rest = Value::Unspecified;

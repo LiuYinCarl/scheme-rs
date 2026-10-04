@@ -658,7 +658,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
                 uid_value,
                 Value::Bool(sealed),
                 Value::Bool(opaque),
-                fields_vec,
+                list_from_vec(vec![Value::sym("quote"), fields_vec]),
             ]),
         ),
         define_form(
