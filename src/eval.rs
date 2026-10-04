@@ -946,7 +946,9 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
         }
         ContKind::QuasiVec => {
             let items = proper_list(&v).ok_or_else(|| "bad vector quasiquote".to_string())?;
-            Ok(State::Return(Value::Vector(Rc::new(RefCell::new(items)))))
+            Ok(State::Return(Value::Vector(Rc::new(
+                crate::value::VectorObj::new(items),
+            ))))
         }
         ContKind::MacroExpand { env } => {
             // A procedure transformer returned its expansion (a syntax
@@ -1726,7 +1728,12 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             }
             // Quoted data must not expose hygienic renames: a template's
             // `(quote x)` yields the plain symbol `x`.
-            Ok(State::Return(crate::syntax_case::datum_of(&args[0])))
+            let datum = crate::syntax_case::datum_of(&args[0]);
+            // R6RS constants are immutable (report §11.4.1).
+            if env.dialect().is_r6rs() {
+                crate::value::freeze_literals(&datum);
+            }
+            Ok(State::Return(datum))
         }
         "lambda" => {
             if args.is_empty() {

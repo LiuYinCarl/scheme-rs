@@ -223,6 +223,77 @@ pub struct Promise {
 /// 超过即视为无进展的自引用死循环。
 pub const MAX_FORCE_DEPTH: u32 = 10_000;
 
+/// A vector's heap cell. `mutable` is false for vectors that came from a
+/// literal (`quote` of a vector datum in R6RS); `vector-set!` must reject
+/// mutation of those with an `&assertion` (report §11.13).
+pub struct VectorObj {
+    pub items: RefCell<Vec<Value>>,
+    pub mutable: std::cell::Cell<bool>,
+}
+
+impl VectorObj {
+    pub fn new(items: Vec<Value>) -> Self {
+        Self {
+            items: RefCell::new(items),
+            mutable: std::cell::Cell::new(true),
+        }
+    }
+    pub fn literal(items: Vec<Value>) -> Self {
+        Self {
+            items: RefCell::new(items),
+            mutable: std::cell::Cell::new(false),
+        }
+    }
+    /// Inherent `borrow`/`borrow_mut` so existing `.borrow()` call sites keep
+    /// working after the representation change.
+    pub fn borrow(&self) -> std::cell::Ref<'_, Vec<Value>> {
+        self.items.borrow()
+    }
+    pub fn borrow_mut(&self) -> std::cell::RefMut<'_, Vec<Value>> {
+        self.items.borrow_mut()
+    }
+    pub fn is_mutable(&self) -> bool {
+        self.mutable.get()
+    }
+    pub fn set_mutable(&self, m: bool) {
+        self.mutable.set(m);
+    }
+}
+
+/// Construct a fresh (mutable) vector value.
+pub fn vector(items: Vec<Value>) -> Value {
+    Value::Vector(Rc::new(VectorObj::new(items)))
+}
+
+/// Recursively mark every vector reachable from `v` as immutable (used by
+/// R6RS `quote`: constants are immutable).
+pub fn freeze_literals(v: &Value) {
+    let mut stack = vec![v.clone()];
+    let mut seen: std::collections::HashSet<usize> = std::collections::HashSet::new();
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Vector(vec) => {
+                if !seen.insert(Rc::as_ptr(&vec) as usize) {
+                    continue;
+                }
+                vec.set_mutable(false);
+                for it in vec.borrow().iter() {
+                    stack.push(it.clone());
+                }
+            }
+            Value::Pair(p) => {
+                if !seen.insert(Rc::as_ptr(&p) as usize) {
+                    continue;
+                }
+                let b = p.borrow();
+                stack.push(b.0.clone());
+                stack.push(b.1.clone());
+            }
+            _ => {}
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Value {
     Nil,
@@ -235,7 +306,7 @@ pub enum Value {
     Str(Rc<RefCell<String>>),
     Symbol(Sym),
     Pair(Rc<RefCell<Pair>>),
-    Vector(Rc<RefCell<Vec<Value>>>),
+    Vector(Rc<VectorObj>),
     Bytevector(Rc<RefCell<Vec<u8>>>),
     Primitive(&'static str),
     Closure(Rc<Closure>),

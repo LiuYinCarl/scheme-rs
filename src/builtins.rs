@@ -611,7 +611,7 @@ fn want_radix(name: &str, v: &Value) -> Result<u32, String> {
     Ok(n as u32)
 }
 
-fn want_vec(name: &str, v: &Value) -> Result<Rc<RefCell<Vec<Value>>>, String> {
+fn want_vec(name: &str, v: &Value) -> Result<Rc<crate::value::VectorObj>, String> {
     match v {
         Value::Vector(x) => Ok(x.clone()),
         _ => Err(assert_err(format!(
@@ -1348,9 +1348,11 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 Value::Int(num_bigint::BigInt::from(0))
             };
-            ret(Value::Vector(Rc::new(RefCell::new(vec![fill; k]))))
+            ret(Value::Vector(Rc::new(crate::value::VectorObj::new(
+                vec![fill; k],
+            ))))
         }
-        "vector" => ret(Value::Vector(Rc::new(RefCell::new(args)))),
+        "vector" => ret(Value::Vector(Rc::new(crate::value::VectorObj::new(args)))),
         "vector-length" => {
             arity(name, &args, 1)?;
             let v = want_vec(name, &args[0])?;
@@ -1371,6 +1373,11 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 3)?;
             let v = want_vec(name, &args[0])?;
             let k = want_usize(name, &args[1])?;
+            if !v.is_mutable() {
+                return Err(assert_err(
+                    "vector-set!: immutable vector (literal)".to_string(),
+                ));
+            }
             let mut b = v.borrow_mut();
             if k >= b.len() {
                 return Err("vector-set!: index out of range".into());
@@ -1388,11 +1395,16 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 1)?;
             let items =
                 proper_list(&args[0]).ok_or_else(|| "list->vector: not a list".to_string())?;
-            ret(Value::Vector(Rc::new(RefCell::new(items))))
+            ret(Value::Vector(Rc::new(crate::value::VectorObj::new(items))))
         }
         "vector-fill!" => {
             arity(name, &args, 2)?;
             let v = want_vec(name, &args[0])?;
+            if !v.is_mutable() {
+                return Err(assert_err(
+                    "vector-fill!: immutable vector (literal)".to_string(),
+                ));
+            }
             for x in v.borrow_mut().iter_mut() {
                 *x = args[1].clone();
             }

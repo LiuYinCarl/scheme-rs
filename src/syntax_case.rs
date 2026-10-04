@@ -116,7 +116,9 @@ fn expand(
             let expanded = expand(&as_list, env, proj, renames)?;
             let vec_items =
                 proper_list(&expanded).ok_or_else(|| "syntax: bad vector template".to_string())?;
-            Ok(Value::Vector(Rc::new(std::cell::RefCell::new(vec_items))))
+            Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(
+                vec_items,
+            ))))
         }
         other => Ok(other.clone()),
     }
@@ -298,7 +300,7 @@ pub fn datum_of(v: &Value) -> Value {
         }
         Value::Vector(items) => {
             let items: Vec<Value> = items.borrow().iter().map(datum_of).collect();
-            Value::Vector(Rc::new(std::cell::RefCell::new(items)))
+            Value::Vector(Rc::new(crate::value::VectorObj::new(items)))
         }
         other => other.clone(),
     }
@@ -324,7 +326,7 @@ pub fn strip_syntax(v: &Value) -> Value {
         }
         Value::Vector(items) => {
             let items: Vec<Value> = items.borrow().iter().map(strip_syntax).collect();
-            Value::Vector(Rc::new(std::cell::RefCell::new(items)))
+            Value::Vector(Rc::new(crate::value::VectorObj::new(items)))
         }
         other => other.clone(),
     }

@@ -532,7 +532,7 @@ impl<'a> Expander<'a> {
                 let expanded = self.expand_tmpl(&as_list, b, escape, data)?;
                 let v = crate::value::proper_list(&expanded)
                     .ok_or_else(|| "syntax-rules: bad vector template".to_string())?;
-                Ok(Value::Vector(Rc::new(std::cell::RefCell::new(v))))
+                Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(v))))
             }
             other => Ok(other.clone()),
         }

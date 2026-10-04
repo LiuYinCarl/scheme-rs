@@ -441,7 +441,7 @@ impl<'a> Reader<'a> {
                 let lst = self.read_list(')')?;
                 let items = crate::value::proper_list(&lst)
                     .ok_or_else(|| ReadError::Msg("bad vector literal".into()))?;
-                Ok(Value::Vector(Rc::new(RefCell::new(items))))
+                Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(items))))
             }
             Some('v') if self.r6rs() => {
                 // #vu8(1 2 3): R6RS bytevector literal.

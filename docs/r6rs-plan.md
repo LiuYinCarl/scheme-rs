@@ -137,6 +137,11 @@ body 局部环境承载定义占位与宏重命名，保证宏模板里的自由
 运行时相同的 location（`tests/r6rs_core.rs` 的
 `expansion_process_restriction_is_a_syntax_violation` 等）。
 
+词法/常量语义也按报告收口：R6RS 下 `#(...)` 是向量的外部表示、不是表达式
+（必须 `quote`），`#vu8(...)` 才是表达式；`quote` 得到的向量是常量，
+`vector-set!`/`vector-fill!` 改动常量按 `&assertion` 处理（`Value::Vector`
+现在带 immutable 标志，`crate::value::freeze_literals`）。R5RS 模式不变。
+
 ### P3 数字塔（已完成）
 
 - 复数（`make-rectangular` 等）与实数的完整谓词/运算；

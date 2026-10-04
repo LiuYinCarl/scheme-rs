@@ -159,6 +159,27 @@ fn r6rs_vector_literals_are_not_expressions() {
 }
 
 #[test]
+fn r6rs_vector_constants_are_immutable() {
+    // Report §11.13: passing an immutable vector to `vector-set!` raises
+    // `&assertion`. A quoted vector is a constant.
+    let err = ev_err(Dialect::R6rs, "(vector-set! '#(0 1 2) 1 \"doe\")");
+    assert!(err.contains("immutable"), "unexpected error: {}", err);
+    assert_eq!(
+        r6rs("(let ((v (vector 0 1 2))) (vector-set! v 1 9) (vector-ref v 1))"),
+        "9"
+    );
+    // The vector inside a quoted list constant is immutable too.
+    let err = ev_err(Dialect::R6rs, "(vector-set! (car '(#(0 1))) 0 9)");
+    assert!(err.contains("immutable"), "unexpected error: {}", err);
+    // R5RS keeps mutable quoted vectors.
+    let env = standard_env_with(Dialect::R5rs);
+    assert_eq!(
+        write_to_string(&eval_str("(let ((v '#(0 1))) (vector-set! v 0 9) v)", &env).unwrap()),
+        "#(9 1)"
+    );
+}
+
+#[test]
 fn case_clause_requires_a_datum_list() {
     // R6RS: a non-`else` clause starts with a list of datums. A bare
     // identifier is a syntax violation, not a runtime `memv` error.

@@ -150,7 +150,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "%%hashtable-keys" => {
             let h = want_ht(name, &args[0])?;
             let keys: Vec<Value> = h.entries.borrow().iter().map(|(k, _)| k.clone()).collect();
-            Ok(Value::Vector(Rc::new(RefCell::new(keys))))
+            Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(keys))))
         }
         "%%hashtable-entries" => {
             let h = want_ht(name, &args[0])?;
@@ -158,8 +158,8 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let keys: Vec<Value> = entries.iter().map(|(k, _)| k.clone()).collect();
             let vals: Vec<Value> = entries.iter().map(|(_, v)| v.clone()).collect();
             Ok(Value::Values(Rc::new(vec![
-                Value::Vector(Rc::new(RefCell::new(keys))),
-                Value::Vector(Rc::new(RefCell::new(vals))),
+                Value::Vector(Rc::new(crate::value::VectorObj::new(keys))),
+                Value::Vector(Rc::new(crate::value::VectorObj::new(vals))),
             ])))
         }
         "%%hashtable-clear!" => {

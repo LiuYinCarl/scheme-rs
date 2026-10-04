@@ -450,7 +450,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "record-type-field-names" => {
             let rtd = want_rtd(name, &args[0])?;
             let names: Vec<Value> = rtd.fields.iter().map(|s| Value::Symbol(*s)).collect();
-            Ok(Value::Vector(Rc::new(RefCell::new(names))))
+            Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(names))))
         }
         "record-field-mutable?" => {
             let rtd = want_rtd(name, &args[0])?;
@@ -623,7 +623,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
             list_from_vec(parts)
         })
         .collect();
-    let fields_vec = Value::Vector(Rc::new(RefCell::new(field_specs)));
+    let fields_vec = Value::Vector(Rc::new(crate::value::VectorObj::new(field_specs)));
 
     // uid: quoted symbol, or #f. An absent uid is generative; `(nongenerative)`
     // without a uid gets a fresh generated uid at expansion time.
