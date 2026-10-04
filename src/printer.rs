@@ -115,6 +115,21 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
             }
             out.push(')');
         }
+        Value::Complex(c) => {
+            // Rectangular notation: `<re>+<im>i` / `<re>-<im>i`.
+            let mut re = String::new();
+            let mut im = String::new();
+            fmt_value(&c.re, true, &mut re, &mut HashSet::new());
+            fmt_value(&c.im, true, &mut im, &mut HashSet::new());
+            let (sign, mag) = if let Some(rest) = im.strip_prefix('-') {
+                ('-', rest)
+            } else if let Some(rest) = im.strip_prefix('+') {
+                ('+', rest)
+            } else {
+                ('+', im.as_str())
+            };
+            out.push_str(&format!("{}{}{}i", re, sign, mag));
+        }
         Value::Vector(items) => {
             let ptr = Rc::as_ptr(items) as usize;
             if !seen.insert(ptr) {

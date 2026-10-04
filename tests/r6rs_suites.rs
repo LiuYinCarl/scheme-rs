@@ -57,6 +57,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 struct Outcome {
     passes: BTreeSet<String>,
     fails: usize,
+    fail_details: Vec<String>,
     errors: Vec<String>,
     read_error: Option<String>,
 }
@@ -107,13 +108,28 @@ fn run_program(env: &Rc<Env>, src: &str) -> Outcome {
 
     port::set_current_output(saved);
     let text = out.get_output_string().unwrap_or_default();
-    for line in text.lines() {
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
         if let Some(rest) = line.strip_prefix("#PASS\t") {
             if let Some((section, name)) = rest.split_once('\t') {
                 outcome.passes.insert(format!("{}/{}", section, name));
             }
-        } else if line.starts_with("#FAIL\t") {
+        } else if let Some(rest) = line.strip_prefix("#FAIL\t") {
             outcome.fails += 1;
+            let mut detail = rest.to_string();
+            if let Some(e) = lines
+                .get(i + 1)
+                .and_then(|l| l.strip_prefix("; expected: "))
+            {
+                detail.push_str(&format!("  expected={}", e));
+            }
+            if let Some(g) = lines
+                .get(i + 2)
+                .and_then(|l| l.strip_prefix("; got:      "))
+            {
+                detail.push_str(&format!("  got={}", g));
+            }
+            outcome.fail_details.push(detail);
         }
     }
     outcome
@@ -202,6 +218,16 @@ fn report(name: &str, outcome: &Outcome) {
     }
     for e in outcome.errors.iter().take(8) {
         eprintln!("[r6rs] {}: {}", name, e);
+    }
+    for f in outcome.fail_details.iter().take(20) {
+        eprintln!("[r6rs] {}: FAIL {}", name, f);
+    }
+    if outcome.fail_details.len() > 20 {
+        eprintln!(
+            "[r6rs] {}: ... {} more failure(s)",
+            name,
+            outcome.fail_details.len() - 20
+        );
     }
     if outcome.errors.len() > 8 {
         eprintln!(

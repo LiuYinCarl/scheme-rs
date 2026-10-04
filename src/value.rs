@@ -125,6 +125,15 @@ pub fn unbound_msg(s: Sym) -> String {
 
 pub struct Pair(pub Value, pub Value);
 
+/// Complex number: two real components (`Int`/`Rational`/`Real`), never
+/// nested. R6RS distinguishes `-2.5+0i` (real) from `-2.5+0.0i` (a complex
+/// with an inexact zero imaginary part), so an *exact* zero imaginary part is
+/// canonicalized away but an inexact one is kept.
+pub struct Complex {
+    pub re: Value,
+    pub im: Value,
+}
+
 impl Drop for Pair {
     /// 长 cdr 链（如 10 万元素的表）按默认方式 drop 会沿链递归，深度
     /// 足以撑爆 Rust 栈。这里改为迭代拆链：逐个把后继节点的 cdr 换成
@@ -197,6 +206,7 @@ pub enum Value {
     Int(BigInt),
     Rational(Rc<BigRational>),
     Real(f64),
+    Complex(Rc<Complex>),
     Char(char),
     Str(Rc<RefCell<String>>),
     Symbol(Sym),
@@ -283,7 +293,11 @@ fn num_eqv(a: &Value, b: &Value) -> bool {
             y.is_integer() && y.numer() == x
         }
         (Rational(x), Rational(y)) => x == y,
-        (Real(x), Real(y)) => x == y,
+        // R6RS: `eqv?`/`eq?` distinguish +0.0 from -0.0.
+        (Real(x), Real(y)) => x == y && x.is_sign_negative() == y.is_sign_negative(),
+        (Complex(x), Complex(y)) => num_eqv(&x.re, &y.re) && num_eqv(&x.im, &y.im),
+        (Complex(x), _) => num_eqv(&x.re, b) && crate::number::is_exact_zero(&x.im),
+        (_, Complex(y)) => num_eqv(a, &y.re) && crate::number::is_exact_zero(&y.im),
         _ => false,
     }
 }
@@ -295,7 +309,7 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (Bool(x), Bool(y)) => x == y,
         (Symbol(x), Symbol(y)) => x == y,
         (Char(x), Char(y)) => x == y,
-        (Int(_), _) | (Rational(_), _) | (Real(_), _) => num_eqv(a, b),
+        (Int(_), _) | (Rational(_), _) | (Real(_), _) | (Complex(_), _) => num_eqv(a, b),
         (Str(x), Str(y)) => Rc::ptr_eq(x, y),
         (Pair(x), Pair(y)) => Rc::ptr_eq(x, y),
         (Vector(x), Vector(y)) => Rc::ptr_eq(x, y),

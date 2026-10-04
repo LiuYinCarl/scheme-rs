@@ -123,7 +123,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 已实现全部形式（`letrec*` 见 P1）。语料验收要等 P3 解决 `3+4i` 复数字面量
 之后才能越过 11.7 读到 11.16–11.18 段。
 
-### P3 数字塔
+### P3 数字塔（进行中）
 
 - 复数（`make-rectangular` 等）与实数的完整谓词/运算；
 - `div`/`mod`/`div0`/`mod0`/`div-and-mod`/`exact-integer-sqrt`；
@@ -131,6 +131,26 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 - `+inf.0`/`+nan.0` 打印与比较。
 
 验收：`r6rs-lib.scm` 第 3/4 章通过。
+
+已完成：复数的表示（`Value::Complex`，实部/虚部各为实数；**精确零虚部
+规范化掉**，以区分 `(real? -2.5+0i)` 与 `(real? -2.5+0.0i)`）、直角/极坐标
+字面量与打印、`real?`/`real-valued?`/`rational?`/`integer?` 等类型谓词、
+`+ - * / =`、`make-rectangular`/`make-polar`/`real-part`/`imag-part`/
+`magnitude`/`angle`/`exact`/`inexact`、复数的 `sqrt`/`exp`/`log`/`expt`、
+`div`/`mod`/`div0`/`mod0`/`div-and-mod`/`div0-and-mod0`/
+`exact-integer-sqrt`、`finite?`/`infinite?`/`nan?`，以及
+`eqv?` 区分 `+0.0`/`-0.0` 与 `+inf.0`/`+nan.0` 打印。
+
+未完成：`(rnrs arithmetic fixnums)`、`(rnrs arithmetic flonums)`、
+`(rnrs arithmetic bitwise)`（`fx`/`fl`/`bitwise` 前缀的大量过程）。
+
+已知（报告允许的）偏差：
+
+- `(* 0 +inf.0)`、`(* 0 +nan.0)`、`(* 1.0 0)` 返回 IEEE 结果；
+  R6RS 11.7.4.3 明确允许"精确 0"或 IEEE 两种结果，本实现选后者。
+- `(magnitude 1.1@2.2)`/`(angle 1.1@2.2)` 因内部用直角坐标存储而不保证
+  与输入完全相等（要精确需按极坐标存储复数值）。
+- `(expt 0 -5)` 报除零错误（R5RS 语义），而报告该情形是 unspecified。
 
 ### P4 库系统
 
@@ -218,7 +238,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | P0 基础设施 | 已完成 | 文档/语料/harness/计划书落地（`e6ddbef`） |
 | P1 词法与读取器 | 已完成 | reader 词法/bytevector/letrec*/body/REPL；复数字面量归 P3 |
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
-| P3 数字塔 | 未开始 | |
+| P3 数字塔 | 进行中 | 复数/谓词/除法族完成；余 fx/fl/bitwise |
 | P4 库系统 | 未开始 | |
 | P5 记录/哈希表/枚举 | 未开始 | |
 | P6 条件与异常 | 未开始 | |

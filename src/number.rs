@@ -18,14 +18,22 @@ use num_integer::Integer;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
+use crate::value::Complex;
 use crate::value::Value;
 
 pub fn is_number(v: &Value) -> bool {
-    matches!(v, Value::Int(_) | Value::Rational(_) | Value::Real(_))
+    matches!(
+        v,
+        Value::Int(_) | Value::Rational(_) | Value::Real(_) | Value::Complex(_)
+    )
 }
 
 pub fn is_exact(v: &Value) -> bool {
-    matches!(v, Value::Int(_) | Value::Rational(_))
+    match v {
+        Value::Int(_) | Value::Rational(_) => true,
+        Value::Complex(c) => is_exact(&c.re) && is_exact(&c.im),
+        _ => false,
+    }
 }
 
 /// Normalize a rational: denominator 1 becomes an Int.
@@ -95,12 +103,265 @@ pub fn want_num(name: &str, v: &Value) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
+// Complex numbers (R6RS 11.7)
+//
+// A `Value::Complex` holds two real components. An *exact* zero imaginary
+// part is canonicalized away (R6RS 11.7.4.1: `(real? -2.5+0i)` => #t) while
+// an inexact zero is kept (`(real? -2.5+0.0i)` => #f).
+
+pub fn is_exact_zero(v: &Value) -> bool {
+    match v {
+        Value::Int(i) => i.is_zero(),
+        Value::Rational(r) => r.is_zero(),
+        _ => false,
+    }
+}
+
+fn is_zero_value(v: &Value) -> bool {
+    match v {
+        Value::Int(i) => i.is_zero(),
+        Value::Rational(r) => r.is_zero(),
+        Value::Real(f) => *f == 0.0,
+        _ => false,
+    }
+}
+
+/// Real and imaginary parts of any number; a real has an exact zero imag.
+pub fn complex_parts(v: &Value) -> (Value, Value) {
+    match v {
+        Value::Complex(c) => (c.re.clone(), c.im.clone()),
+        other => (other.clone(), Value::Int(BigInt::zero())),
+    }
+}
+
+/// Build a complex number, canonicalizing an exact-zero imaginary part.
+pub fn make_complex(re: Value, im: Value) -> Value {
+    if is_exact_zero(&im) {
+        return re;
+    }
+    Value::Complex(std::rc::Rc::new(Complex { re, im }))
+}
+
+fn exact_rat(v: &Value) -> Option<BigRational> {
+    match v {
+        Value::Int(i) => Some(BigRational::from_integer(i.clone())),
+        Value::Rational(r) => Some(r.as_ref().clone()),
+        _ => None,
+    }
+}
+
+fn any_complex(args: &[Value]) -> bool {
+    args.iter().any(|a| matches!(a, Value::Complex(_)))
+}
+
+fn pair_inexact(v: &Value) -> (f64, f64) {
+    let (r, i) = complex_parts(v);
+    (to_f64_lossy(&r), to_f64_lossy(&i))
+}
+
+/// `real?` (the type predicate): a complex with an inexact zero imaginary
+/// part is *not* real; an exact zero imag has been canonicalized away.
+pub fn is_real(v: &Value) -> bool {
+    matches!(v, Value::Int(_) | Value::Rational(_) | Value::Real(_))
+}
+
+/// `real-valued?`: equal to a real, or a complex with zero imaginary part.
+pub fn is_real_valued(v: &Value) -> bool {
+    match v {
+        Value::Complex(c) => is_zero_value(&c.im) && is_real_valued(&c.re),
+        Value::Int(_) | Value::Rational(_) | Value::Real(_) => true,
+        _ => false,
+    }
+}
+
+pub fn is_rational(v: &Value) -> bool {
+    match v {
+        Value::Int(_) | Value::Rational(_) => true,
+        Value::Real(f) => f.is_finite(),
+        _ => false,
+    }
+}
+
+pub fn is_rational_valued(v: &Value) -> bool {
+    match v {
+        Value::Complex(c) => is_zero_value(&c.im) && is_rational_valued(&c.re),
+        _ => is_rational(v),
+    }
+}
+
+pub fn is_integer(v: &Value) -> bool {
+    match v {
+        Value::Int(_) => true,
+        Value::Rational(r) => r.is_integer(),
+        Value::Real(f) => f.fract() == 0.0 && f.is_finite(),
+        _ => false,
+    }
+}
+
+pub fn is_integer_valued(v: &Value) -> bool {
+    match v {
+        Value::Complex(c) => is_zero_value(&c.im) && is_integer_valued(&c.re),
+        _ => is_integer(v),
+    }
+}
+
+pub fn is_inexact(v: &Value) -> bool {
+    is_number(v) && !is_exact(v)
+}
+
+fn complex_add(args: &[Value]) -> Result<Value, String> {
+    if args.iter().any(|a| !is_exact(a)) {
+        let mut re = 0.0;
+        let mut im = 0.0;
+        for a in args {
+            let (r, i) = pair_inexact(a);
+            re += r;
+            im += i;
+        }
+        Ok(make_complex(Value::Real(re), Value::Real(im)))
+    } else {
+        let mut re = BigRational::zero();
+        let mut im = BigRational::zero();
+        for a in args {
+            let (r, i) = complex_parts(a);
+            re += exact_rat(&r).ok_or_else(|| "+: not a number".to_string())?;
+            im += exact_rat(&i).ok_or_else(|| "+: not a number".to_string())?;
+        }
+        Ok(make_complex(norm(re), norm(im)))
+    }
+}
+
+fn complex_sub(args: &[Value]) -> Result<Value, String> {
+    if args.len() == 1 {
+        if !is_exact(&args[0]) {
+            let (r, i) = pair_inexact(&args[0]);
+            return Ok(make_complex(Value::Real(-r), Value::Real(-i)));
+        }
+        let (r, i) = complex_parts(&args[0]);
+        return Ok(make_complex(
+            norm(-exact_rat(&r).ok_or_else(|| "-: not a number".to_string())?),
+            norm(-exact_rat(&i).ok_or_else(|| "-: not a number".to_string())?),
+        ));
+    }
+    if args.iter().any(|a| !is_exact(a)) {
+        let (mut re, mut im) = pair_inexact(&args[0]);
+        for a in &args[1..] {
+            let (r, i) = pair_inexact(a);
+            re -= r;
+            im -= i;
+        }
+        Ok(make_complex(Value::Real(re), Value::Real(im)))
+    } else {
+        let (r0, i0) = complex_parts(&args[0]);
+        let mut re = exact_rat(&r0).ok_or_else(|| "-: not a number".to_string())?;
+        let mut im = exact_rat(&i0).ok_or_else(|| "-: not a number".to_string())?;
+        for a in &args[1..] {
+            let (r, i) = complex_parts(a);
+            re -= exact_rat(&r).ok_or_else(|| "-: not a number".to_string())?;
+            im -= exact_rat(&i).ok_or_else(|| "-: not a number".to_string())?;
+        }
+        Ok(make_complex(norm(re), norm(im)))
+    }
+}
+
+fn complex_mul(args: &[Value]) -> Result<Value, String> {
+    if args.iter().any(|a| !is_exact(a)) {
+        let (mut re, mut im) = (1.0f64, 0.0f64);
+        for a in args {
+            let (r, i) = pair_inexact(a);
+            let nr = re * r - im * i;
+            let ni = re * i + im * r;
+            re = nr;
+            im = ni;
+        }
+        Ok(make_complex(Value::Real(re), Value::Real(im)))
+    } else {
+        let (mut re, mut im) = (BigRational::one(), BigRational::zero());
+        for a in args {
+            let (r, i) = complex_parts(a);
+            let r = exact_rat(&r).ok_or_else(|| "*: not a number".to_string())?;
+            let i = exact_rat(&i).ok_or_else(|| "*: not a number".to_string())?;
+            let nr = &re * &r - &im * &i;
+            let ni = &re * &i + &im * &r;
+            re = nr;
+            im = ni;
+        }
+        Ok(make_complex(norm(re), norm(im)))
+    }
+}
+
+fn complex_div2(a: &Value, b: &Value) -> Result<Value, String> {
+    if !is_exact(a) || !is_exact(b) {
+        let (a1, a2) = pair_inexact(a);
+        let (b1, b2) = pair_inexact(b);
+        let den = b1 * b1 + b2 * b2;
+        if den == 0.0 {
+            return Err("/: division by zero".into());
+        }
+        Ok(make_complex(
+            Value::Real((a1 * b1 + a2 * b2) / den),
+            Value::Real((a2 * b1 - a1 * b2) / den),
+        ))
+    } else {
+        let (a1, a2) = complex_parts(a);
+        let (b1, b2) = complex_parts(b);
+        let a1 = exact_rat(&a1).ok_or_else(|| "/: not a number".to_string())?;
+        let a2 = exact_rat(&a2).ok_or_else(|| "/: not a number".to_string())?;
+        let b1 = exact_rat(&b1).ok_or_else(|| "/: not a number".to_string())?;
+        let b2 = exact_rat(&b2).ok_or_else(|| "/: not a number".to_string())?;
+        let den = &b1 * &b1 + &b2 * &b2;
+        if den.is_zero() {
+            return Err("/: division by zero".into());
+        }
+        Ok(make_complex(
+            norm((&a1 * &b1 + &a2 * &b2) / &den),
+            norm((&a2 * &b1 - &a1 * &b2) / &den),
+        ))
+    }
+}
+
+fn complex_div(args: &[Value]) -> Result<Value, String> {
+    if args.len() == 1 {
+        return complex_div2(&Value::Int(BigInt::one()), &args[0]);
+    }
+    let mut acc = args[0].clone();
+    for a in &args[1..] {
+        acc = complex_div2(&acc, a)?;
+    }
+    Ok(acc)
+}
+
+/// Numeric `=` (exactness-insensitive), extended to complex numbers.
+fn num_equal(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Complex(x), Value::Complex(y)) => {
+            num_equal(&x.re, &y.re) && num_equal(&x.im, &y.im)
+        }
+        (Value::Complex(x), _) => num_equal(&x.re, b) && is_zero_value(&x.im),
+        (_, Value::Complex(y)) => num_equal(a, &y.re) && is_zero_value(&y.im),
+        _ => {
+            if let (Some(x), Some(y)) = (to_exact(a), to_exact(b)) {
+                x == y
+            } else {
+                to_f64_lossy(a) == to_f64_lossy(b)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Arithmetic
 
 pub fn add(args: &[Value]) -> Result<Value, String> {
+    if any_complex(args) {
+        return complex_add(args);
+    }
     if args.iter().any(|a| matches!(a, Value::Real(_))) {
-        let mut s = 0.0;
-        for a in args {
+        // Seed with the first argument so `(+ -0.0 -0.0)` keeps the sign of
+        // zero (R6RS 11.7.4.3).
+        let mut it = args.iter();
+        let mut s = to_f64(it.next().unwrap())?;
+        for a in it {
             s += to_f64(a)?;
         }
         return Ok(Value::Real(s));
@@ -115,6 +376,9 @@ pub fn add(args: &[Value]) -> Result<Value, String> {
 pub fn sub(args: &[Value]) -> Result<Value, String> {
     if args.is_empty() {
         return Err("-: needs at least one argument".into());
+    }
+    if any_complex(args) {
+        return complex_sub(args);
     }
     if args.iter().any(|a| matches!(a, Value::Real(_))) {
         let mut it = args.iter();
@@ -139,6 +403,9 @@ pub fn sub(args: &[Value]) -> Result<Value, String> {
 }
 
 pub fn mul(args: &[Value]) -> Result<Value, String> {
+    if any_complex(args) {
+        return complex_mul(args);
+    }
     if args.iter().any(|a| matches!(a, Value::Real(_))) {
         let mut s = 1.0;
         for a in args {
@@ -156,6 +423,9 @@ pub fn mul(args: &[Value]) -> Result<Value, String> {
 pub fn div(args: &[Value]) -> Result<Value, String> {
     if args.is_empty() {
         return Err("/: needs at least one argument".into());
+    }
+    if any_complex(args) {
+        return complex_div(args);
     }
     if args.iter().any(|a| matches!(a, Value::Real(_))) {
         let mut it = args.iter();
@@ -192,6 +462,22 @@ pub fn div(args: &[Value]) -> Result<Value, String> {
 pub fn compare(op: &str, args: &[Value]) -> Result<Value, String> {
     if args.len() < 2 {
         return Ok(Value::Bool(true));
+    }
+    if args.iter().any(|a| matches!(a, Value::Complex(_))) {
+        // Only `=` is defined on complex numbers; the orderings require reals
+        // (R6RS 11.7.4.3).
+        if op != "=" {
+            return Err(format!("{}: not a real number", op));
+        }
+        let mut result = true;
+        for w in args.windows(2) {
+            want_num(op, &w[0])?;
+            want_num(op, &w[1])?;
+            if !num_equal(&w[0], &w[1]) {
+                result = false;
+            }
+        }
+        return Ok(Value::Bool(result));
     }
     let inexact = args.iter().any(|a| matches!(a, Value::Real(_)));
     let mut result = true;
@@ -422,6 +708,16 @@ pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, String> {
     if args.is_empty() {
         return Err("max/min: needs arguments".into());
     }
+    for a in args {
+        if !is_real(a) {
+            return Err(format!(
+                "{}{}: not a real number: {}",
+                if is_max { "max" } else { "min" },
+                "",
+                crate::printer::write_to_string(a)
+            ));
+        }
+    }
     let mut best = args[0].clone();
     want_num("max/min", &best)?;
     let mut inexact = matches!(best, Value::Real(_));
@@ -466,6 +762,9 @@ pub fn expt(args: &[Value]) -> Result<Value, String> {
     let exp = &args[1];
     want_num("expt", base)?;
     want_num("expt", exp)?;
+    if matches!(base, Value::Complex(_)) || matches!(exp, Value::Complex(_)) {
+        return complex_pow(base, exp);
+    }
     // exact integer exponent
     if let Value::Int(e) = exp {
         if let Some(b) = to_exact(base) {
@@ -512,6 +811,16 @@ pub fn expt(args: &[Value]) -> Result<Value, String> {
 
 pub fn sqrt_op(v: &Value) -> Result<Value, String> {
     want_num("sqrt", v)?;
+    if let Value::Complex(c) = v {
+        let (r, i) = (to_f64_lossy(&c.re), to_f64_lossy(&c.im));
+        let m = (r * r + i * i).sqrt();
+        let a = i.atan2(r) / 2.0;
+        let sm = m.sqrt();
+        return Ok(Value::Complex(std::rc::Rc::new(Complex {
+            re: Value::Real(sm * a.cos()),
+            im: Value::Real(sm * a.sin()),
+        })));
+    }
     if let Some(r) = to_exact(v) {
         if !r.is_negative() {
             // perfect square?
@@ -520,13 +829,28 @@ pub fn sqrt_op(v: &Value) -> Result<Value, String> {
             if let (Some(sn), Some(sd)) = (bigint_sqrt(&n), bigint_sqrt(&d)) {
                 return Ok(norm(BigRational::new(sn, sd)));
             }
+        } else {
+            // Negative exact: exact when |x| is a perfect-square rational,
+            // otherwise the inexact result below.
+            let abs = -r;
+            let n = abs.numer().clone();
+            let d = abs.denom().clone();
+            if let (Some(sn), Some(sd)) = (bigint_sqrt(&n), bigint_sqrt(&d)) {
+                return Ok(make_complex(
+                    Value::Int(BigInt::zero()),
+                    norm(BigRational::new(sn, sd)),
+                ));
+            }
         }
     }
     let f = to_f64(v)?;
-    if f < 0.0 {
-        return Err("sqrt: negative number (complex numbers unsupported)".into());
+    if f.is_nan() || f >= 0.0 {
+        return Ok(Value::Real(f.sqrt()));
     }
-    Ok(Value::Real(f.sqrt()))
+    Ok(Value::Complex(std::rc::Rc::new(Complex {
+        re: Value::Real(0.0),
+        im: Value::Real((-f).sqrt()),
+    })))
 }
 
 fn bigint_sqrt(n: &BigInt) -> Option<BigInt> {
@@ -548,6 +872,220 @@ fn bigint_sqrt(n: &BigInt) -> Option<BigInt> {
         }
         x = y;
     }
+}
+
+/// Floor of the integer square root (always succeeds for nonnegative inputs).
+fn bigint_floor_sqrt(n: &BigInt) -> Option<BigInt> {
+    if n.is_negative() {
+        return None;
+    }
+    if n.is_zero() {
+        return Some(BigInt::zero());
+    }
+    let mut x: BigInt = BigInt::one() << ((n.bits() as usize + 2) / 2);
+    loop {
+        let y = (&x + n / &x) >> 1;
+        if y >= x {
+            return Some(x);
+        }
+        x = y;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Complex-aware transcendental functions
+
+fn complex_pow(base: &Value, exp: &Value) -> Result<Value, String> {
+    let (br, bi) = pair_inexact(base);
+    let (er, ei) = pair_inexact(exp);
+    if br == 0.0 && bi == 0.0 {
+        if er > 0.0 {
+            return Ok(Value::Real(0.0));
+        }
+        return Ok(Value::Complex(std::rc::Rc::new(Complex {
+            re: Value::Real(f64::NAN),
+            im: Value::Real(f64::NAN),
+        })));
+    }
+    // z^w = exp(w * log z)
+    let log_re = (br * br + bi * bi).sqrt().ln();
+    let log_im = bi.atan2(br);
+    let re = er * log_re - ei * log_im;
+    let im = er * log_im + ei * log_re;
+    let m = re.exp();
+    Ok(Value::Complex(std::rc::Rc::new(Complex {
+        re: Value::Real(m * im.cos()),
+        im: Value::Real(m * im.sin()),
+    })))
+}
+
+pub fn exp_op(v: &Value) -> Result<Value, String> {
+    want_num("exp", v)?;
+    match v {
+        Value::Complex(c) => {
+            let (r, i) = (to_f64_lossy(&c.re), to_f64_lossy(&c.im));
+            let m = r.exp();
+            Ok(Value::Complex(std::rc::Rc::new(Complex {
+                re: Value::Real(m * i.cos()),
+                im: Value::Real(m * i.sin()),
+            })))
+        }
+        _ => Ok(Value::Real(to_f64(v)?.exp())),
+    }
+}
+
+pub fn log_op(v: &Value) -> Result<Value, String> {
+    want_num("log", v)?;
+    match v {
+        Value::Complex(c) => {
+            let (r, i) = (to_f64_lossy(&c.re), to_f64_lossy(&c.im));
+            Ok(Value::Complex(std::rc::Rc::new(Complex {
+                re: Value::Real((r * r + i * i).sqrt().ln()),
+                im: Value::Real(i.atan2(r)),
+            })))
+        }
+        Value::Real(f) if *f < 0.0 => Ok(Value::Complex(std::rc::Rc::new(Complex {
+            re: Value::Real((-*f).ln()),
+            im: Value::Real(std::f64::consts::PI),
+        }))),
+        _ => Ok(Value::Real(to_f64(v)?.ln())),
+    }
+}
+
+pub fn make_rectangular(re: &Value, im: &Value) -> Result<Value, String> {
+    for v in [re, im] {
+        if !is_real(v) {
+            return Err(format!(
+                "make-rectangular: not a real number: {}",
+                crate::printer::write_to_string(v)
+            ));
+        }
+    }
+    Ok(make_complex(re.clone(), im.clone()))
+}
+
+pub fn make_polar(m: &Value, a: &Value) -> Result<Value, String> {
+    for v in [m, a] {
+        if !is_real(v) {
+            return Err(format!(
+                "make-polar: not a real number: {}",
+                crate::printer::write_to_string(v)
+            ));
+        }
+    }
+    let (mf, af) = (to_f64_lossy(m), to_f64_lossy(a));
+    Ok(Value::Complex(std::rc::Rc::new(Complex {
+        re: Value::Real(mf * af.cos()),
+        im: Value::Real(mf * af.sin()),
+    })))
+}
+
+pub fn real_part(v: &Value) -> Result<Value, String> {
+    want_num("real-part", v)?;
+    Ok(match v {
+        Value::Complex(c) => c.re.clone(),
+        other => other.clone(),
+    })
+}
+
+pub fn imag_part(v: &Value) -> Result<Value, String> {
+    want_num("imag-part", v)?;
+    Ok(match v {
+        Value::Complex(c) => c.im.clone(),
+        _ => Value::Int(BigInt::zero()),
+    })
+}
+
+pub fn magnitude(v: &Value) -> Result<Value, String> {
+    want_num("magnitude", v)?;
+    let (re, im) = complex_parts(v);
+    if is_exact(&re) && is_exact(&im) {
+        let sq = add(&[
+            mul(&[re.clone(), re.clone()])?,
+            mul(&[im.clone(), im.clone()])?,
+        ])?;
+        return sqrt_op(&sq);
+    }
+    let (r, i) = (to_f64_lossy(&re), to_f64_lossy(&im));
+    Ok(Value::Real(r.hypot(i)))
+}
+
+pub fn angle(v: &Value) -> Result<Value, String> {
+    want_num("angle", v)?;
+    let (re, im) = complex_parts(v);
+    Ok(Value::Real(to_f64_lossy(&im).atan2(to_f64_lossy(&re))))
+}
+
+pub fn finite_p(v: &Value) -> bool {
+    match v {
+        Value::Real(f) => f.is_finite(),
+        Value::Int(_) | Value::Rational(_) => true,
+        Value::Complex(c) => finite_p(&c.re) && finite_p(&c.im),
+        _ => false,
+    }
+}
+
+pub fn infinite_p(v: &Value) -> bool {
+    match v {
+        Value::Real(f) => f.is_infinite(),
+        Value::Complex(c) => infinite_p(&c.re) || infinite_p(&c.im),
+        _ => false,
+    }
+}
+
+pub fn nan_p(v: &Value) -> bool {
+    match v {
+        Value::Real(f) => f.is_nan(),
+        Value::Complex(c) => nan_p(&c.re) || nan_p(&c.im),
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// R6RS integer division (11.7.3.1)
+
+fn div_args(name: &str, args: &[Value]) -> Result<(BigInt, BigInt, bool), String> {
+    let (x, ix) = want_integer(name, &args[0])?;
+    let (y, iy) = want_integer(name, &args[1])?;
+    if y.is_zero() {
+        return Err(format!("{}: division by zero", name));
+    }
+    Ok((x, y, ix || iy))
+}
+
+/// `(div x y)`: quotient such that `0 <= (mod x y) < |y|`.
+pub fn div_op(args: &[Value]) -> Result<Value, String> {
+    let (x, y, inexact) = div_args("div", args)?;
+    let m = x.mod_floor(&y.abs());
+    Ok(int_result((x - m) / y, inexact))
+}
+
+pub fn mod_op(args: &[Value]) -> Result<Value, String> {
+    let (x, y, inexact) = div_args("mod", args)?;
+    Ok(int_result(x.mod_floor(&y.abs()), inexact))
+}
+
+/// `(div0 x y)` / `(mod0 x y)`: centered quotient, rounding half to even.
+pub fn div0_mod0(args: &[Value], name: &str) -> Result<(Value, Value), String> {
+    let (x, y, inexact) = div_args(name, args)?;
+    let q = round_op(&norm(BigRational::new(x.clone(), y.clone())))?;
+    let qi = match q {
+        Value::Int(i) => i,
+        _ => unreachable!("round_op on an exact rational returns an integer"),
+    };
+    let m = &x - &y * &qi;
+    Ok((int_result(qi, inexact), int_result(m, inexact)))
+}
+
+pub fn exact_integer_sqrt(v: &Value) -> Result<(Value, Value), String> {
+    let (n, _) = want_integer("exact-integer-sqrt", v)?;
+    if n.is_negative() {
+        return Err("exact-integer-sqrt: negative argument".into());
+    }
+    let s = bigint_floor_sqrt(&n)
+        .ok_or_else(|| "exact-integer-sqrt: implementation limit".to_string())?;
+    let r = &n - &s * &s;
+    Ok((Value::Int(s), Value::Int(r)))
 }
 
 pub fn numerator(v: &Value) -> Result<Value, String> {
@@ -578,6 +1116,10 @@ pub fn exact_to_inexact(v: &Value) -> Result<Value, String> {
     match v {
         Value::Int(_) | Value::Rational(_) => Ok(Value::Real(to_f64(v)?)),
         Value::Real(_) => Ok(v.clone()),
+        Value::Complex(c) => Ok(Value::Complex(std::rc::Rc::new(Complex {
+            re: exact_to_inexact(&c.re)?,
+            im: exact_to_inexact(&c.im)?,
+        }))),
         _ => Err("exact->inexact: not a number".into()),
     }
 }
@@ -591,6 +1133,10 @@ pub fn inexact_to_exact(v: &Value) -> Result<Value, String> {
             Ok(norm(BigRational::from_float(*f).unwrap()))
         }
         Value::Int(_) | Value::Rational(_) => Ok(v.clone()),
+        Value::Complex(c) => Ok(make_complex(
+            inexact_to_exact(&c.re)?,
+            inexact_to_exact(&c.im)?,
+        )),
         _ => Err("inexact->exact: not a number".into()),
     }
 }
@@ -618,6 +1164,23 @@ pub fn number_to_string(v: &Value, radix: u32) -> Result<String, String> {
             } else {
                 Err("number->string: inexact numbers need radix 10".into())
             }
+        }
+        Value::Complex(c) => {
+            if radix != 10 {
+                return Err("number->string: complex numbers need radix 10".into());
+            }
+            let re = number_to_string(&c.re, 10)?;
+            let im = number_to_string(&c.im, 10)?;
+            // `fmt_real` prints NaN as "+nan.0", so split the sign off instead
+            // of blindly inserting one.
+            let (sign, mag) = if let Some(rest) = im.strip_prefix('-') {
+                ('-', rest)
+            } else if let Some(rest) = im.strip_prefix('+') {
+                ('+', rest)
+            } else {
+                ('+', im.as_str())
+            };
+            Ok(format!("{}{}{}i", re, sign, mag))
         }
         _ => Err("number->string: not a number".into()),
     }
@@ -666,21 +1229,95 @@ pub fn parse_number_radix(s: &str, default_radix: u32) -> Option<Value> {
             break;
         }
     }
-    match rest {
-        // R5RS：无穷/NaN 没有精确表示，#e 前缀下不是合法数字
-        // （返回 None，reader 报 "bad number"、string->number 返回 #f）
-        "+inf.0" | "-inf.0" | "+nan.0" | "-nan.0" if exactness == Some(true) => return None,
-        "+inf.0" => return Some(Value::Real(f64::INFINITY)),
-        "-inf.0" => return Some(Value::Real(f64::NEG_INFINITY)),
-        "+nan.0" | "-nan.0" => return Some(Value::Real(f64::NAN)),
-        _ => {}
+    // R5RS/R6RS：无穷/NaN 没有精确表示，#e 前缀下不是合法数字
+    // （返回 None，reader 报 "bad number"、string->number 返回 #f）
+    if exactness == Some(true) && matches!(rest, "+inf.0" | "-inf.0" | "+nan.0" | "-nan.0") {
+        return None;
     }
-    let body = parse_real_body(rest, radix)?;
+    let body = parse_real_component(rest, radix).or_else(|| {
+        if radix == 10 {
+            parse_complex_body(rest)
+        } else {
+            None
+        }
+    })?;
     Some(match exactness {
         Some(true) => inexact_to_exact(&body).ok()?,
         Some(false) => exact_to_inexact(&body).ok()?,
         None => body,
     })
+}
+
+/// A single real component: an infinity/NaN literal or a real body.
+fn parse_real_component(s: &str, radix: u32) -> Option<Value> {
+    match s {
+        "+inf.0" => return Some(Value::Real(f64::INFINITY)),
+        "-inf.0" => return Some(Value::Real(f64::NEG_INFINITY)),
+        "+nan.0" | "-nan.0" => return Some(Value::Real(f64::NAN)),
+        _ => {}
+    }
+    parse_real_body(s, radix)
+}
+
+/// R6RS complex literals: `a+bi`, `a-bi`, `+bi`, `-bi`, `a@b` (polar).
+fn parse_complex_body(s: &str) -> Option<Value> {
+    if let Some(at) = s.find('@') {
+        let m = parse_real_component(&s[..at], 10)?;
+        let a = parse_real_component(&s[at + 1..], 10)?;
+        if !is_real(&m) || !is_real(&a) {
+            return None;
+        }
+        let (mf, af) = (to_f64_lossy(&m), to_f64_lossy(&a));
+        return Some(Value::Complex(std::rc::Rc::new(Complex {
+            re: Value::Real(mf * af.cos()),
+            im: Value::Real(mf * af.sin()),
+        })));
+    }
+    let body = s.strip_suffix('i')?;
+    if body.is_empty() {
+        return None;
+    }
+    if body == "+" || body == "-" {
+        let im = if body == "+" {
+            Value::Int(BigInt::one())
+        } else {
+            Value::Int(-BigInt::one())
+        };
+        return Some(make_complex(Value::Int(BigInt::zero()), im));
+    }
+    // Split at the last `+`/`-` that is not an exponent sign.
+    let bytes = body.as_bytes();
+    let mut split = None;
+    for i in (1..bytes.len()).rev() {
+        let c = bytes[i];
+        if c == b'+' || c == b'-' {
+            let prev = bytes[i - 1];
+            if !matches!(
+                prev,
+                b'e' | b'E' | b's' | b'S' | b'f' | b'F' | b'd' | b'D' | b'l' | b'L'
+            ) {
+                split = Some(i);
+                break;
+            }
+        }
+    }
+    let (re_str, im_str, implicit_zero) = match split {
+        Some(i) => (&body[..i], &body[i..], false),
+        None => ("0", body, true),
+    };
+    let re = parse_real_component(re_str, 10)?;
+    let im = parse_real_component(im_str, 10)?;
+    if !is_real(&re) || !is_real(&im) {
+        return None;
+    }
+    // A pure-imaginary literal takes the exactness of its imaginary part for
+    // the implicit real zero, so `+inf.0i` and `(sqrt -inf.0)` agree.
+    let re = if implicit_zero && !is_exact(&im) {
+        Value::Real(0.0)
+    } else {
+        re
+    };
+    Some(make_complex(re, im))
 }
 
 /// Parse "123", "-3/4", "1.5e3" etc. in the given radix.
@@ -785,13 +1422,4 @@ fn strip_mantissa_width(s: &str) -> &str {
         }
     }
     s
-}
-
-pub fn is_integer_valued(v: &Value) -> bool {
-    match v {
-        Value::Int(_) => true,
-        Value::Rational(_) => false,
-        Value::Real(f) => f.fract() == 0.0 && f.is_finite(),
-        _ => false,
-    }
 }
