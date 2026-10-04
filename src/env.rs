@@ -116,6 +116,7 @@ pub const KEYWORDS: &[&str] = &[
     "let",
     "let*",
     "letrec",
+    "letrec*",
     "do",
     "delay",
     "quasiquote",

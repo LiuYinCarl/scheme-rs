@@ -215,6 +215,10 @@ pub enum ContKind {
         locs: Rc<Vec<Rc<RefCell<Value>>>>,
         body: Vec<Value>,
         env: Rc<Env>,
+        /// R6RS bodies use `letrec*` semantics (assign each init before
+        /// evaluating the next); R5RS uses the batch `letrec` semantics
+        /// that the pitfall suite depends on.
+        sequential: bool,
     },
     DynWindBefore {
         before: WindHook,
@@ -634,7 +638,30 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
             locs,
             body,
             env,
+            sequential,
         } => {
+            if sequential {
+                // letrec*: the just-finished init is assigned before the next
+                // one is evaluated. `locs.len() - pending.len() - 1` is the
+                // index of the init that produced `v`: `pending` holds the
+                // inits that have not been evaluated yet.
+                let idx = locs.len() - pending.len() - 1;
+                *locs[idx].borrow_mut() = v;
+                if pending.is_empty() {
+                    return Ok(seq(m, body, env));
+                }
+                let mut pend = pending;
+                let next = pend.remove(0);
+                m.push(ContKind::BodyInit {
+                    temps: Vec::new(),
+                    pending: pend,
+                    locs,
+                    body,
+                    env: env.clone(),
+                    sequential: true,
+                });
+                return Ok(State::Eval(next, env));
+            }
             temps.push(v);
             if pending.is_empty() {
                 for (loc, val) in locs.iter().zip(temps) {
@@ -650,6 +677,7 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
                     locs,
                     body,
                     env: env.clone(),
+                    sequential: false,
                 });
                 Ok(State::Eval(next, env))
             }
@@ -1074,12 +1102,16 @@ pub fn kick_body(m: &mut Machine, prep: BodyPrep, env: Rc<Env>) -> State {
     }
     let mut rhss: Vec<Value> = prep.defines.into_iter().map(|(_, r)| r).collect();
     let first = rhss.remove(0);
+    // R6RS bodies give internal definitions letrec* semantics; R5RS keeps the
+    // batch assignment that the pitfall suite depends on.
+    let sequential = e2.dialect().is_r6rs();
     m.push(ContKind::BodyInit {
         temps: Vec::new(),
         pending: rhss,
         locs: Rc::new(locs),
         body: prep.rest,
         env: e2.clone(),
+        sequential,
     });
     State::Eval(first, e2)
 }
@@ -1258,6 +1290,10 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
         }
         "letrec" => {
             let d = desugar_letrec(&args)?;
+            Ok(State::Eval(d, env))
+        }
+        "letrec*" => {
+            let d = desugar_letrec_star(&args)?;
             Ok(State::Eval(d, env))
         }
         "do" => {
@@ -1504,6 +1540,32 @@ fn desugar_letrec(args: &[Value]) -> Result<Value, String> {
         outer_app.push(Value::Unspecified);
     }
     Ok(list_from_vec(outer_app))
+}
+
+/// `(letrec* ((v init) ...) body ...)` is `((lambda (v ...) (set! v init) ...
+/// body ...) <unspecified> ...)`: the parameters pre-bind every variable, so
+/// all inits see them, and the `set!`s run strictly left to right — each
+/// assignment happens before the next init is evaluated.
+fn desugar_letrec_star(args: &[Value]) -> Result<Value, String> {
+    if args.is_empty() {
+        return Err("letrec*: malformed".into());
+    }
+    let (vars, inits) = parse_bindings(&args[0])?;
+    let body = args[1..].to_vec();
+    if body.is_empty() {
+        return Err("letrec*: missing body".into());
+    }
+    let mut inner: Vec<Value> = Vec::new();
+    for (v, init) in vars.iter().zip(inits.iter()) {
+        inner.push(vl(vec![vs("set!"), Value::Symbol(*v), init.clone()]));
+    }
+    inner.extend(body);
+    let lam = make_lambda(vars.iter().map(|s| Value::Symbol(*s)).collect(), inner);
+    let mut app = vec![lam];
+    for _ in &vars {
+        app.push(Value::Unspecified);
+    }
+    Ok(list_from_vec(app))
 }
 
 fn desugar_do(args: &[Value]) -> Result<Value, String> {

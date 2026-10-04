@@ -30,6 +30,7 @@
 11.2.2 Syntax definitions/stx 1
 11.2.2 Syntax definitions/stx 2
 11.3 Bodies/body 1
+11.3 Bodies/body 2
 11.4.1 Quotation/quote 1
 11.4.1 Quotation/quote 10
 11.4.1 Quotation/quote 11
@@ -77,6 +78,7 @@
 11.4.6 Binding constructs/let 1
 11.4.6 Binding constructs/let 2
 11.4.6 Binding constructs/letrec
+11.4.6 Binding constructs/letrec*
 11.4.7 Sequencing/begin
 11.5 Equivalence predicates/eq 1
 11.5 Equivalence predicates/eq 2

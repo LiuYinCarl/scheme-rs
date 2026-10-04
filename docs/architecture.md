@@ -206,7 +206,9 @@ body"。之后 `(set! x 1)` 改了 x，再 `(c 0)` 重入：写回动作必须�
 同一语义：所有 init 先求值到**临时变量**，再统一 `set!` 回各变量——
 即"先求值完全部 init，再统一赋值"，这正是 R5RS 4.2.2 的措辞顺序，
 也是 pitfall 1.1/1.2 通过的必要条件（顺序 set! 展开会给错答案）。
-内部 define 走同一套语义（src/eval.rs:753 `kick_body` 的批量赋值）。
+内部 define 走同一套语义（`kick_body` 的批量赋值）——仅限 R5RS 模式；
+R6RS 模式下 body 的内部 define 按报告 11.4.8 用 letrec* 语义（每个
+init 求值后立即赋值），由 `BodyInit` 帧的 `sequential` 标志区分。
 
 `resolve`（src/env.rs:134）在变量/宏两个命名空间逐帧查找，都没命中
 时查 rename 表回退到宏定义处环境——这是宏卫生的解析一侧，详见

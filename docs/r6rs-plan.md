@@ -105,10 +105,11 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 `.sls` 后缀自动启用）、块/数据注释、`[ ]`、`|...|`、R6RS 字符名与
 `#\x...`、字符串转义与行延续、`#'`/`` #` ``/`#,`/`#,@`、`s|f|d|l`
 指数标记与 `<mantissa width>`（`1.1|53`）、`#vu8(...)` 与完整的
-`(rnrs bytevectors)` 核心过程。
+`(rnrs bytevectors)` 核心过程、`letrec*`，以及 R6RS body 的内部 define
+采用 letrec* 语义（R5RS 仍是批量赋值，pitfall 套件保持通过）。
 
-未完成：R6RS body 语义（内部 define = `letrec*`）、`letrec*` 形式、
-REPL 的方言贯通、`#!eof`。`r6rs.scm` 目前读到 `3+4i`（复数，P3）为止。
+未完成：REPL 的方言贯通、`#!eof`。`r6rs.scm` 目前读到 `3+4i`
+（复数，P3）为止。
 
 ### P2 核心表达式与派生形式
 
