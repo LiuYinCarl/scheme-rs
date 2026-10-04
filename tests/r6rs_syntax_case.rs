@@ -174,6 +174,26 @@ fn bound_identifier_equality_distinguishes_scopes() {
 }
 
 #[test]
+fn let_syntax_in_definition_context_shares_the_region() {
+    // R6RS: a let-syntax in a body splices its definitions into the enclosing
+    // body, so the defined name is visible afterwards.
+    assert_eq!(
+        ev("(let ()
+              (let-syntax ((def (syntax-rules () ((def stuff ...) (define stuff ...)))))
+                (def foo 42))
+              foo)"),
+        "42"
+    );
+    // An expression-context let-syntax still introduces its own scope.
+    assert_eq!(
+        ev("(let ((x 'outer))
+              (let-syntax ((m (syntax-rules () ((m) x))))
+                (let ((x 'inner)) (m))))"),
+        "outer"
+    );
+}
+
+#[test]
 fn datum_conversions() {
     let src = "
       (define-syntax check-datum

@@ -91,6 +91,7 @@
 11.17 Quasiquotation/qq lit 3
 11.18 Binding constructs for syntactic keywords/stx 1
 11.18 Binding constructs for syntactic keywords/stx 2
+11.18 Binding constructs for syntactic keywords/stx 3
 11.18 Binding constructs for syntactic keywords/stx 4
 11.18 Binding constructs for syntactic keywords/stx 5
 11.18 Binding constructs for syntactic keywords/stx 6

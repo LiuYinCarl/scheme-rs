@@ -1613,14 +1613,64 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                             "let-syntax" | "letrec-syntax" => {
                                 let (items, _) = list_to_vec(&cdr)
                                     .ok_or_else(|| "let-syntax: circular".to_string())?;
-                                let empty = match items.first() {
-                                    Some(b) => matches!(proper_list(b), Some(v) if v.is_empty()),
-                                    None => false,
-                                };
-                                if empty {
+                                let bindings =
+                                    items.first().and_then(proper_list).unwrap_or_default();
+                                if bindings.is_empty() {
                                     // no new scope: splice the body
                                     forms.splice(i..=i, items[1..].iter().cloned());
                                     action_taken = true;
+                                } else if r6rs {
+                                    // R6RS: in a definition context the inner
+                                    // forms' definitions get the same region
+                                    // as the enclosing body. Pre-expand the
+                                    // inner body with the keyword bindings
+                                    // visible and, when it yields internal
+                                    // definitions, splice them into the
+                                    // enclosing body (an expression-context
+                                    // let-syntax is left for runtime).
+                                    let rec = name == "letrec-syntax";
+                                    let e2 = Env::new(Some(body_env.clone()));
+                                    let mut ok = true;
+                                    for b in &bindings {
+                                        let pair = match proper_list(b) {
+                                            Some(p) if p.len() == 2 => p,
+                                            _ => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        };
+                                        let bname = match &pair[0] {
+                                            Value::Symbol(s) => *s,
+                                            _ => {
+                                                ok = false;
+                                                break;
+                                            }
+                                        };
+                                        let def_env =
+                                            if rec { e2.clone() } else { body_env.clone() };
+                                        let t = syntax_rules::parse_transformer(&pair[1], &def_env)
+                                            .map_err(|e| crate::error::tag("syntax", e))?;
+                                        e2.define_macro(bname, t);
+                                    }
+                                    if ok {
+                                        let inner = prepare_body(&items[1..], &e2)?;
+                                        if !inner.defines.is_empty() {
+                                            let mut replacement: Vec<Value> = inner
+                                                .defines
+                                                .iter()
+                                                .map(|(n, r)| {
+                                                    vl(vec![
+                                                        vs("define"),
+                                                        Value::Symbol(*n),
+                                                        r.clone(),
+                                                    ])
+                                                })
+                                                .collect();
+                                            replacement.extend(inner.rest);
+                                            forms.splice(i..=i, replacement);
+                                            action_taken = true;
+                                        }
+                                    }
                                 }
                             }
                             _ => {}

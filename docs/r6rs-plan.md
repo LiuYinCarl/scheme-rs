@@ -345,6 +345,9 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 - 语法对象 `Value::Syntax`（datum + 词法环境 + 模式匹配树）；
 - `quasisyntax`/`unsyntax`/`unsyntax-splicing`：把模板标识符做卫生重命名后
   复用 quasiquote 的求值机（`#,`/`#,@` 求值后插回），结果包成语法对象；
+- R6RS body 里处于**定义上下文**的 `let-syntax`/`letrec-syntax`：先用其
+  关键字绑定展开内层 body，若产生内部定义就折回外层 body（与外层定义同
+  region）；表达式上下文仍走运行时的独立作用域（R5RS 行为不变）；
 - `define-syntax` 支持**过程型 transformer**：展开时把宏用法包成语法对象交给
   过程，用 `MacroExpand` 帧接收返回的语法对象并继续求值；`syntax-case`
   用 `SyntaxCase`/`SyntaxFender` 帧求值输入、匹配（含字面量、`_`、ellipsis、
