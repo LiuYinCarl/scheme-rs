@@ -123,7 +123,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 已实现全部形式（`letrec*` 见 P1）。语料验收要等 P3 解决 `3+4i` 复数字面量
 之后才能越过 11.7 读到 11.16–11.18 段。
 
-### P3 数字塔（进行中）
+### P3 数字塔（已完成）
 
 - 复数（`make-rectangular` 等）与实数的完整谓词/运算；
 - `div`/`mod`/`div0`/`mod0`/`div-and-mod`/`exact-integer-sqrt`；
@@ -141,8 +141,10 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 `exact-integer-sqrt`、`finite?`/`infinite?`/`nan?`，以及
 `eqv?` 区分 `+0.0`/`-0.0` 与 `+inf.0`/`+nan.0` 打印。
 
-未完成：`(rnrs arithmetic fixnums)`、`(rnrs arithmetic flonums)`、
-`(rnrs arithmetic bitwise)`（`fx`/`fl`/`bitwise` 前缀的大量过程）。
+另已完成三个算术库（`src/rnrs_arith.rs`）：`(rnrs arithmetic bitwise)`
+全部过程、`(rnrs arithmetic fixnums)`（fixnum 定义为 64 位精确整数，
+溢出报实现限制，含 `fx+/carry` 等三组进位过程）、
+`(rnrs arithmetic flonums)` 全部过程。
 
 已知（报告允许的）偏差：
 
@@ -238,7 +240,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | P0 基础设施 | 已完成 | 文档/语料/harness/计划书落地（`e6ddbef`） |
 | P1 词法与读取器 | 已完成 | reader 词法/bytevector/letrec*/body/REPL；复数字面量归 P3 |
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
-| P3 数字塔 | 进行中 | 复数/谓词/除法族完成；余 fx/fl/bitwise |
+| P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
 | P4 库系统 | 未开始 | |
 | P5 记录/哈希表/枚举 | 未开始 | |
 | P6 条件与异常 | 未开始 | |

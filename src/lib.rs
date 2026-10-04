@@ -7,5 +7,6 @@ pub mod port;
 pub mod printer;
 pub mod reader;
 pub mod repl;
+pub mod rnrs_arith;
 pub mod syntax_rules;
 pub mod value;

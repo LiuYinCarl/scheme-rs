@@ -353,6 +353,10 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in CXR_NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
+    // R6RS arithmetic libraries (fixnums / flonums / bitwise).
+    for name in crate::rnrs_arith::NAMES {
+        env.define(intern(name), Value::Primitive(name));
+    }
     GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     env
 }
@@ -1769,6 +1773,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(Value::Unspecified)
         }
 
+        other if crate::rnrs_arith::is_primitive(other) => {
+            ret(crate::rnrs_arith::dispatch(other, &args)?)
+        }
         other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),
     }

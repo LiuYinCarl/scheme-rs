@@ -15,6 +15,58 @@
 1.1 Characters/char 9
 1.2 Strings/str 20
 1.2 Strings/str 21
+11.2 Fixnums/fix 1
+11.2 Fixnums/fix 2
+11.2 Fixnums/fix 3
+11.2 Fixnums/fix 4
+11.3 Flonums/flo 1
+11.3 Flonums/flo 11
+11.3 Flonums/flo 12
+11.3 Flonums/flo 13
+11.3 Flonums/flo 14
+11.3 Flonums/flo 15
+11.3 Flonums/flo 16
+11.3 Flonums/flo 17
+11.3 Flonums/flo 18
+11.3 Flonums/flo 19
+11.3 Flonums/flo 2
+11.3 Flonums/flo 20
+11.3 Flonums/flo 21
+11.3 Flonums/flo 22
+11.3 Flonums/flo 23
+11.3 Flonums/flo 24
+11.3 Flonums/flo 25
+11.3 Flonums/flo 26
+11.3 Flonums/flo 27
+11.3 Flonums/flo 28
+11.3 Flonums/flo 29
+11.3 Flonums/flo 3
+11.3 Flonums/flo 30
+11.3 Flonums/flo 31
+11.3 Flonums/flo 32
+11.3 Flonums/flo 33
+11.3 Flonums/flo 34
+11.3 Flonums/flo 35
+11.3 Flonums/flo 36
+11.3 Flonums/flo 37
+11.3 Flonums/flo 38
+11.3 Flonums/flo 39
+11.3 Flonums/flo 4
+11.3 Flonums/flo 5
+11.3 Flonums/flo 6
+11.3 Flonums/flo 7
+11.3 Flonums/flo 8
+11.3 Flonums/flo 9
+11.4 Exact bitwise arithmetic/bit 1
+11.4 Exact bitwise arithmetic/bit 10
+11.4 Exact bitwise arithmetic/bit 2
+11.4 Exact bitwise arithmetic/bit 3
+11.4 Exact bitwise arithmetic/bit 4
+11.4 Exact bitwise arithmetic/bit 5
+11.4 Exact bitwise arithmetic/bit 6
+11.4 Exact bitwise arithmetic/bit 7
+11.4 Exact bitwise arithmetic/bit 8
+11.4 Exact bitwise arithmetic/bit 9
 2.2 General operations/bv 1
 2.3 Operations on bytes and octets/bv 2
 2.3 Operations on bytes and octets/bv 3
