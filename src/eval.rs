@@ -282,9 +282,20 @@ pub enum ContKind {
         splice: bool,
     },
     /// quasiquote 模板构造：depth>1 的 unquote/quasiquote/unquote-splicing，
-    /// 给构造结果包回标签符号（`(tag <v>)`）。
+    /// 给构造结果包回标签符号。`tail` 为真时结果是 `(tag . v)`
+    /// （v 已是操作数列表），否则是 `(tag v)`。
     QuasiWrap {
         tag: Value,
+        tail: bool,
+    },
+    /// quasiquote 模板构造：`depth==1` 的多操作数 unquote / unquote-splicing。
+    /// 依次求值各操作数，收集结果，最终返回一个列表（splicing 时把各列表
+    /// 拼接起来）。该列表将交给栈里的 QuasiCar（splice=true）插入模板。
+    QuasiValues {
+        splicing: bool,
+        pending: Vec<Value>,
+        collected: Vec<Value>,
+        env: Rc<Env>,
     },
     /// quasiquote 模板构造：列表结果转回向量（须仍是 proper list）。
     QuasiVec,
@@ -478,6 +489,7 @@ fn frame_label(kind: &ContKind) -> String {
         }
         ContKind::QuasiCdr { .. } => "quasiquote: pair rest".into(),
         ContKind::QuasiWrap { .. } => "quasiquote: nested".into(),
+        ContKind::QuasiValues { .. } => "quasiquote: unquote operands".into(),
         ContKind::QuasiVec => "quasiquote: vector".into(),
         ContKind::MacroExpand { .. } => "macro expansion".into(),
         ContKind::SyntaxCase { .. } => "syntax-case".into(),
@@ -885,7 +897,45 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
                 Ok(State::Return(cons(head, v)))
             }
         }
-        ContKind::QuasiWrap { tag } => Ok(State::Return(vl(vec![tag, v]))),
+        ContKind::QuasiWrap { tag, tail } => {
+            if tail {
+                Ok(State::Return(cons(tag, v)))
+            } else {
+                Ok(State::Return(vl(vec![tag, v])))
+            }
+        }
+        ContKind::QuasiValues {
+            splicing,
+            mut pending,
+            mut collected,
+            env,
+        } => {
+            collected.push(v);
+            pending.remove(0);
+            if let Some(next) = pending.first().cloned() {
+                m.push(ContKind::QuasiValues {
+                    splicing,
+                    pending,
+                    collected,
+                    env: env.clone(),
+                });
+                return Ok(State::Eval(next, env));
+            }
+            if splicing {
+                let mut out = Vec::new();
+                for item in &collected {
+                    let (items, tail) = list_to_vec(item)
+                        .ok_or_else(|| "unquote-splicing: circular list".to_string())?;
+                    if !tail.is_nil() {
+                        return Err("unquote-splicing: not a list".into());
+                    }
+                    out.extend(items);
+                }
+                Ok(State::Return(list_from_vec(out)))
+            } else {
+                Ok(State::Return(list_from_vec(collected)))
+            }
+        }
         ContKind::QuasiVec => {
             let items = proper_list(&v).ok_or_else(|| "bad vector quasiquote".to_string())?;
             Ok(State::Return(Value::Vector(Rc::new(RefCell::new(items)))))
@@ -2814,16 +2864,32 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                 if aux_name(env, *s)?.as_deref() == Some("unquote") {
                     let (xs, tail) =
                         list_to_vec(&d).ok_or_else(|| "unquote: circular".to_string())?;
-                    if xs.len() == 1 && tail.is_nil() {
-                        if depth == 1 {
+                    if !tail.is_nil() || xs.is_empty() {
+                        return Err("unquote: malformed".into());
+                    }
+                    if !env.dialect().is_r6rs() && xs.len() != 1 {
+                        // R5RS unquote takes exactly one operand.
+                        return Err("unquote: malformed".into());
+                    }
+                    if depth == 1 {
+                        if xs.len() == 1 {
                             // 模板的值就是这个表达式的值：直接在当前续延下
                             // 求值（尾位置，不压帧）。
                             return Ok(State::Eval(xs[0].clone(), env.clone()));
                         }
-                        m.push(ContKind::QuasiWrap { tag: vs("unquote") });
-                        return kick_quasi(m, &xs[0], depth - 1, env);
+                        // 多操作数 unquote 只允许出现在列表/向量模板中；那
+                        // 种情形由调用方识别后走 QuasiValues，这里说明它在
+                        // 其它位置出现，属语法错误。
+                        return Err("unquote: multi-operand form outside list template".into());
                     }
-                    return Err("unquote: malformed".into());
+                    // depth>1：重建 `(unquote <各操作数于 depth-1 展开>)`。
+                    // 操作数本身是 depth-1 的 qq 模板，作为列表处理，其中的
+                    // 内层 unquote/unquote-splicing（如 `,,x`）会自然展开。
+                    m.push(ContKind::QuasiWrap {
+                        tag: vs("unquote"),
+                        tail: true,
+                    });
+                    return kick_quasi(m, &d, depth - 1, env);
                 }
                 if aux_name(env, *s)?.as_deref() == Some("quasiquote") {
                     let (xs, tail) =
@@ -2831,6 +2897,7 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                     if xs.len() == 1 && tail.is_nil() {
                         m.push(ContKind::QuasiWrap {
                             tag: vs("quasiquote"),
+                            tail: false,
                         });
                         return kick_quasi(m, &xs[0], depth + 1, env);
                     }
@@ -2846,22 +2913,55 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                     if aux_name(env, *s)?.as_deref() == Some("unquote-splicing") {
                         let (xs, tail) = list_to_vec(&ad)
                             .ok_or_else(|| "unquote-splicing: circular".to_string())?;
-                        if xs.len() == 1 && tail.is_nil() {
+                        if !tail.is_nil() || xs.is_empty() {
+                            return Err("unquote-splicing: malformed".into());
+                        }
+                        if !env.dialect().is_r6rs() && xs.len() != 1 {
+                            // R5RS unquote-splicing takes exactly one operand.
+                            return Err("unquote-splicing: malformed".into());
+                        }
+                        if depth == 1 {
                             m.push(ContKind::QuasiCar {
                                 d,
                                 depth,
                                 env: env.clone(),
-                                splice: depth == 1,
+                                splice: true,
                             });
-                            if depth == 1 {
+                            if xs.len() == 1 {
                                 return Ok(State::Eval(xs[0].clone(), env.clone()));
                             }
-                            m.push(ContKind::QuasiWrap {
-                                tag: vs("unquote-splicing"),
-                            });
-                            return kick_quasi(m, &xs[0], depth - 1, env);
+                            return eval_quasi_values(m, true, xs, env);
                         }
-                        return Err("unquote-splicing: malformed".into());
+                        m.push(ContKind::QuasiWrap {
+                            tag: vs("unquote-splicing"),
+                            tail: true,
+                        });
+                        return kick_quasi(m, &ad, depth - 1, env);
+                    }
+                }
+            }
+            // 多操作数 `(unquote e1 ... en)`（n>1）出现在列表/向量模板的
+            // 元素位置：各表达式的值都插入模板（等价于 splice）。
+            if depth == 1 && env.dialect().is_r6rs() {
+                if let Value::Pair(ap) = &a {
+                    let (aa, ad) = {
+                        let b = ap.borrow();
+                        (b.0.clone(), b.1.clone())
+                    };
+                    if let Value::Symbol(s) = &aa {
+                        if aux_name(env, *s)?.as_deref() == Some("unquote") {
+                            let (xs, tail) =
+                                list_to_vec(&ad).ok_or_else(|| "unquote: circular".to_string())?;
+                            if tail.is_nil() && xs.len() > 1 {
+                                m.push(ContKind::QuasiCar {
+                                    d,
+                                    depth,
+                                    env: env.clone(),
+                                    splice: true,
+                                });
+                                return eval_quasi_values(m, false, xs, env);
+                            }
+                        }
                     }
                 }
             }
@@ -2883,6 +2983,26 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
 }
 
 /// Does `t` contain no `quasiquote`/`unquote`/`unquote-splicing` at all?
+/// Push a `QuasiValues` frame for the (R6RS) multi-operand unquote form and
+/// start evaluating its first operand. The frame returns the list of results
+/// (`splicing` controls list concatenation) to the `QuasiCar` already on the
+/// stack.
+fn eval_quasi_values(
+    m: &mut Machine,
+    splicing: bool,
+    operands: Vec<Value>,
+    env: &Rc<Env>,
+) -> Result<State, String> {
+    let first = operands[0].clone();
+    m.push(ContKind::QuasiValues {
+        splicing,
+        pending: operands,
+        collected: Vec::new(),
+        env: env.clone(),
+    });
+    Ok(State::Eval(first, env.clone()))
+}
+
 fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String> {
     match t {
         Value::Pair(p) => {

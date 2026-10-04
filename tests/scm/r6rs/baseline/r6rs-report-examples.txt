@@ -77,7 +77,13 @@
 11.17 Quasiquotation/qq 3
 11.17 Quasiquotation/qq 4
 11.17 Quasiquotation/qq 5
+11.17 Quasiquotation/qq 6
+11.17 Quasiquotation/qq 7
+11.17 Quasiquotation/qq 8
+11.17 Quasiquotation/qq 9
 11.17 Quasiquotation/qq lit 1
+11.17 Quasiquotation/qq lit 2
+11.17 Quasiquotation/qq lit 3
 11.18 Binding constructs for syntactic keywords/stx 1
 11.18 Binding constructs for syntactic keywords/stx 2
 11.18 Binding constructs for syntactic keywords/stx 4
@@ -144,6 +150,8 @@
 11.4.6 Binding constructs/exn 1
 11.4.6 Binding constructs/exn 2
 11.4.6 Binding constructs/exn 3
+11.4.6 Binding constructs/exn 4
+11.4.6 Binding constructs/exn 5
 11.4.6 Binding constructs/exn 6
 11.4.6 Binding constructs/exn 7
 11.4.6 Binding constructs/let & let*
@@ -185,7 +193,9 @@
 11.5 Equivalence predicates/inf equal 3
 11.5 Equivalence predicates/inf equal 4
 11.5 Equivalence predicates/inf equal 5
+11.5 Equivalence predicates/inf equal 6
 11.5 Equivalence predicates/inf equal 7
+11.5 Equivalence predicates/inf equal 8
 11.5 Equivalence predicates/negative zero 1
 11.5 Equivalence predicates/negative zero 2
 11.5 Equivalence predicates/negative zero 3
@@ -252,6 +262,7 @@
 11.7.4.1 Numerical type predicates/num type 8
 11.7.4.1 Numerical type predicates/num type 9
 11.7.4.3 Arithmetic operations/
+11.7.4.3 Arithmetic operations/log exn
 11.7.4.3 Arithmetic operations/opr 1
 11.7.4.3 Arithmetic operations/opr 10
 11.7.4.3 Arithmetic operations/opr 100
@@ -318,6 +329,9 @@
 11.7.4.3 Arithmetic operations/opr 33
 11.7.4.3 Arithmetic operations/opr 34
 11.7.4.3 Arithmetic operations/opr 35
+11.7.4.3 Arithmetic operations/opr 36
+11.7.4.3 Arithmetic operations/opr 37
+11.7.4.3 Arithmetic operations/opr 38
 11.7.4.3 Arithmetic operations/opr 39
 11.7.4.3 Arithmetic operations/opr 4
 11.7.4.3 Arithmetic operations/opr 40

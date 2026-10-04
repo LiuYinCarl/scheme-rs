@@ -123,6 +123,12 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 已实现全部形式（`letrec*` 见 P1）。语料验收要等 P3 解决 `3+4i` 复数字面量
 之后才能越过 11.7 读到 11.16–11.18 段。
 
+另补齐了 R6RS 的 quasiquote 语义（report §11.17）：多操作数
+`(unquote e ...)` / `(unquote-splicing e ...)` 按元素插入（splicing 时
+拼接列表），以及嵌套的 `,,@x` 会把内层 splice 的元素变成外层 `unquote`
+的多个操作数。R5RS 模式仍是单操作数，"多操作数即 malformed"的行为由
+dialect 分派（`tests/r6rs_quasiquote.rs`）。
+
 ### P3 数字塔（已完成）
 
 - 复数（`make-rectangular` 等）与实数的完整谓词/运算；
