@@ -38,7 +38,8 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 - **数字塔**：完整复数（直角/极坐标、精确零虚部规范化）、
   `div`/`mod`/`div0`/`mod0`/`div-and-mod`/`exact-integer-sqrt`、
   `(rnrs arithmetic fixnums)`/`flonums`/`bitwise`、`boolean=?`/`symbol=?`、
-  `rationalize` 的无穷退化区间。
+  `rationalize` 的无穷退化区间、`fixnum->flonum`、`&no-infinities`/
+  `&no-nans` 限制条件。
 - **库系统**：`library`/`export`/`(rename ...)`/`import` 与
   `only`/`except`/`prefix`/`rename`/`for` import set、按名字解析、磁盘
   `.sls` 加载（含循环依赖检测）、导入绑定共享 location、宏导出保持卫生、
@@ -51,6 +52,10 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
   规范化（NFC/NFD/NFKC/NFKD）。
 - **I/O**：bytevector 端口、字符/字节访问器、transcoder 值与
   `file-options`/`buffer-mode`/`eol-style`/`error-handling-mode`。
+- **Bytevector 补全**：全部定宽整数访问器 + IEEE-754
+  `bytevector-ieee-single/double-(native-)ref/set!`，以及
+  `string->utf8/16/32`、`utf8/16/32->string`（含 BOM 检测与
+  replacement 语义）。
 - **`syntax-case`**：过程型 transformer、语法对象、`syntax`/
   `quasisyntax`/`unsyntax`、`with-syntax`、`syntax->datum`/`datum->syntax`、
   `identifier?`/`free-identifier=?`/`bound-identifier=?`/

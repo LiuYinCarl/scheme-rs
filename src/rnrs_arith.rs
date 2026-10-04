@@ -67,6 +67,7 @@ pub const NAMES: &[&str] = &[
     "fxarithmetic-shift-right",
     "fxrotate-bit-field",
     "fxreverse-bit-field",
+    "fixnum->flonum",
     // (rnrs arithmetic flonums)
     "flonum?",
     "real->flonum",
@@ -139,8 +140,9 @@ pub fn is_primitive(name: &str) -> bool {
 }
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
-    // `real->flonum` is the one flonum name that does not start with `fl`.
-    if name.starts_with("fl") || name == "real->flonum" {
+    // `real->flonum`/`fixnum->flonum` are the flonum names that do not start
+    // with `fl`.
+    if name.starts_with("fl") || name == "real->flonum" || name == "fixnum->flonum" {
         flonum_dispatch(name, args)
     } else if name.starts_with("bitwise-") {
         bitwise_dispatch(name, args)
@@ -668,6 +670,10 @@ fn fl_div0(x: f64, y: f64) -> (f64, f64) {
 fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "flonum?" => Ok(Value::Bool(matches!(&args[0], Value::Real(_)))),
+        "fixnum->flonum" => {
+            let x = want_fx(name, &args[0])?;
+            Ok(fl(x as f64))
+        }
         "real->flonum" => {
             let f = match &args[0] {
                 Value::Real(f) => *f,

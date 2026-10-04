@@ -204,3 +204,54 @@ fn range_and_type_errors() {
     );
     assert!(ev_err("(bytevector-uint-ref #vu8(1) 0 (endianness big) 0)").contains("positive"));
 }
+
+#[test]
+fn ieee_754_accessors() {
+    assert_eq!(
+        ev("(bytevector-ieee-single-ref #vu8(63 128 0 0) 0 (endianness big))"),
+        "1.0"
+    );
+    assert_eq!(
+        ev("(bytevector-ieee-double-ref #vu8(63 240 0 0 0 0 0 0) 0 (endianness big))"),
+        "1.0"
+    );
+    assert_eq!(
+        ev("(let ((b (make-bytevector 8 0)))
+              (bytevector-ieee-double-set! b 0 1.5 (endianness little))
+              (bytevector-ieee-double-ref b 0 (endianness little)))"),
+        "1.5"
+    );
+    // Native variants round-trip too.
+    assert_eq!(
+        ev("(let ((b (make-bytevector 4 0)))
+              (bytevector-ieee-single-native-set! b 0 2.5)
+              (bytevector-ieee-single-native-ref b 0))"),
+        "2.5"
+    );
+}
+
+#[test]
+fn string_unicode_conversions() {
+    assert_eq!(ev("(utf8->string (string->utf8 \"héllo\"))"), "\"héllo\"");
+    assert_eq!(
+        ev("(let ((b (string->utf8 \"abc\"))) (list (bytevector-length b) (bytevector-u8-ref b 0)))"),
+        "(3 97)"
+    );
+    assert_eq!(
+        ev("(utf16->string (string->utf16 \"abc\") (endianness big))"),
+        "\"abc\""
+    );
+    assert_eq!(
+        ev("(utf16->string (string->utf16 \"abc\" (endianness little)) (endianness little))"),
+        "\"abc\""
+    );
+    assert_eq!(
+        ev("(utf32->string (string->utf32 \"λμ\") (endianness big))"),
+        "\"λμ\""
+    );
+    // A UTF-16 BOM selects the byte order when endianness-mandatory? is false.
+    assert_eq!(
+        ev("(utf16->string (bytevector 255 254 97 0) (endianness big))"),
+        "\"a\""
+    );
+}

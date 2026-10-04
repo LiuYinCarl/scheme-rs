@@ -278,6 +278,20 @@ pub const PRIMITIVES: &[&str] = &[
     "bytevector-s64-native-ref",
     "bytevector-u64-native-set!",
     "bytevector-s64-native-set!",
+    "bytevector-ieee-single-ref",
+    "bytevector-ieee-single-set!",
+    "bytevector-ieee-single-native-ref",
+    "bytevector-ieee-single-native-set!",
+    "bytevector-ieee-double-ref",
+    "bytevector-ieee-double-set!",
+    "bytevector-ieee-double-native-ref",
+    "bytevector-ieee-double-native-set!",
+    "string->utf8",
+    "string->utf16",
+    "string->utf32",
+    "utf8->string",
+    "utf16->string",
+    "utf32->string",
     // control
     "procedure?",
     "apply",
@@ -2403,6 +2417,15 @@ fn is_bytevector_primitive(name: &str) -> bool {
             | "uint-list->bytevector"
             | "sint-list->bytevector"
     ) || name.starts_with("bytevector")
+        || matches!(
+            name,
+            "string->utf8"
+                | "utf8->string"
+                | "string->utf16"
+                | "utf16->string"
+                | "string->utf32"
+                | "utf32->string"
+        )
 }
 
 // ---------------------------------------------------------------------------
@@ -2614,6 +2637,80 @@ fn fixed_set(
         sint_to_bv(name, &n, size, little)?
     } else {
         uint_to_bv(name, &n, size, little)?
+    };
+    let b = want_bytevector(name, &args[0])?;
+    {
+        let mut bv = b.borrow_mut();
+        want_range(name, &bv, k, size)?;
+        bv[k..k + size].copy_from_slice(&bytes);
+    }
+    Ok(Value::Unspecified)
+}
+
+/// IEEE-754 single/double reference (`native` picks the host byte order).
+fn ieee_ref(name: &str, args: &[Value], size: usize, native: bool) -> Result<Value, String> {
+    let (k, little) = if native {
+        arity(name, args, 2)?;
+        (want_usize(name, &args[1])?, cfg!(target_endian = "little"))
+    } else {
+        arity(name, args, 3)?;
+        (
+            want_usize(name, &args[1])?,
+            want_endianness(name, &args[2])?,
+        )
+    };
+    let b = want_bytevector(name, &args[0])?;
+    let bv = b.borrow();
+    want_range(name, &bv, k, size)?;
+    let chunk = &bv[k..k + size];
+    let x = if size == 4 {
+        let mut a = [0u8; 4];
+        a.copy_from_slice(chunk);
+        (if little {
+            f32::from_le_bytes(a)
+        } else {
+            f32::from_be_bytes(a)
+        }) as f64
+    } else {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(chunk);
+        if little {
+            f64::from_le_bytes(a)
+        } else {
+            f64::from_be_bytes(a)
+        }
+    };
+    Ok(Value::Real(x))
+}
+
+fn ieee_set(name: &str, args: &[Value], size: usize, native: bool) -> Result<Value, String> {
+    let (k, x, little) = if native {
+        arity(name, args, 3)?;
+        (
+            want_usize(name, &args[1])?,
+            &args[2],
+            cfg!(target_endian = "little"),
+        )
+    } else {
+        arity(name, args, 4)?;
+        (
+            want_usize(name, &args[1])?,
+            &args[2],
+            want_endianness(name, &args[3])?,
+        )
+    };
+    let v = number::to_f64(x)?;
+    let bytes: Vec<u8> = if size == 4 {
+        let f = v as f32;
+        if little {
+            f.to_le_bytes().to_vec()
+        } else {
+            f.to_be_bytes().to_vec()
+        }
+    } else if little {
+        v.to_le_bytes().to_vec()
+    } else {
+        v.to_be_bytes().to_vec()
     };
     let b = want_bytevector(name, &args[0])?;
     {
@@ -2919,6 +3016,118 @@ fn bytevector_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "bytevector-s64-native-ref" => fixed_ref(name, args, 8, true, true),
         "bytevector-u64-native-set!" => fixed_set(name, args, 8, false, true),
         "bytevector-s64-native-set!" => fixed_set(name, args, 8, true, true),
+        "bytevector-ieee-single-ref" => ieee_ref(name, args, 4, false),
+        "bytevector-ieee-single-native-ref" => ieee_ref(name, args, 4, true),
+        "bytevector-ieee-double-ref" => ieee_ref(name, args, 8, false),
+        "bytevector-ieee-double-native-ref" => ieee_ref(name, args, 8, true),
+        "bytevector-ieee-single-set!" => ieee_set(name, args, 4, false),
+        "bytevector-ieee-single-native-set!" => ieee_set(name, args, 4, true),
+        "bytevector-ieee-double-set!" => ieee_set(name, args, 8, false),
+        "bytevector-ieee-double-native-set!" => ieee_set(name, args, 8, true),
+        "string->utf8" => {
+            arity(name, args, 1)?;
+            let s = want_str(name, &args[0])?.borrow().clone();
+            Ok(Value::Bytevector(Rc::new(RefCell::new(s.into_bytes()))))
+        }
+        "utf8->string" => {
+            arity(name, args, 1)?;
+            let b = want_bytevector(name, &args[0])?;
+            let bv = b.borrow();
+            Ok(make_string(String::from_utf8_lossy(&bv).into_owned()))
+        }
+        "string->utf16" | "string->utf32" => {
+            arity_range(name, args, 1, 2)?;
+            let s = want_str(name, &args[0])?.borrow().clone();
+            let little = if args.len() == 2 {
+                want_endianness(name, &args[1])?
+            } else {
+                false
+            };
+            let mut out = Vec::new();
+            if name == "string->utf16" {
+                for u in s.encode_utf16() {
+                    out.extend_from_slice(&if little {
+                        u.to_le_bytes()
+                    } else {
+                        u.to_be_bytes()
+                    });
+                }
+            } else {
+                for c in s.chars() {
+                    let u = c as u32;
+                    out.extend_from_slice(&if little {
+                        u.to_le_bytes()
+                    } else {
+                        u.to_be_bytes()
+                    });
+                }
+            }
+            Ok(Value::Bytevector(Rc::new(RefCell::new(out))))
+        }
+        "utf16->string" => {
+            arity_range(name, args, 2, 3)?;
+            let b = want_bytevector(name, &args[0])?;
+            let bv = b.borrow().clone();
+            let mut little = want_endianness(name, &args[1])?;
+            let mandatory = args.len() == 3 && !matches!(&args[2], Value::Bool(false));
+            // Optional BOM decides the byte order when it is not mandatory.
+            let mut start = 0;
+            if !mandatory && bv.len() >= 2 {
+                if bv[0] == 0xFE && bv[1] == 0xFF {
+                    little = false;
+                    start = 2;
+                } else if bv[0] == 0xFF && bv[1] == 0xFE {
+                    little = true;
+                    start = 2;
+                }
+            }
+            if (bv.len() - start) % 2 != 0 {
+                return Err(format!("{}: odd byte count", name));
+            }
+            let units: Vec<u16> = bv[start..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| {
+                    if little {
+                        u16::from_le_bytes([c[0], c[1]])
+                    } else {
+                        u16::from_be_bytes([c[0], c[1]])
+                    }
+                })
+                .collect();
+            Ok(make_string(String::from_utf16_lossy(&units)))
+        }
+        "utf32->string" => {
+            arity_range(name, args, 2, 3)?;
+            let b = want_bytevector(name, &args[0])?;
+            let bv = b.borrow().clone();
+            let mut little = want_endianness(name, &args[1])?;
+            let mandatory = args.len() == 3 && !matches!(&args[2], Value::Bool(false));
+            let mut start = 0;
+            if !mandatory && bv.len() >= 4 {
+                if bv[0] == 0x00 && bv[1] == 0x00 && bv[2] == 0xFE && bv[3] == 0xFF {
+                    little = false;
+                    start = 4;
+                } else if bv[0] == 0xFF && bv[1] == 0xFE && bv[2] == 0x00 && bv[3] == 0x00 {
+                    little = true;
+                    start = 4;
+                }
+            }
+            if (bv.len() - start) % 4 != 0 {
+                return Err(format!("{}: byte count not a multiple of 4", name));
+            }
+            let mut s = String::new();
+            for c in bv[start..].as_chunks::<4>().0 {
+                let u = if little {
+                    u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+                } else {
+                    u32::from_be_bytes([c[0], c[1], c[2], c[3]])
+                };
+                s.push(char::from_u32(u).unwrap_or('\u{FFFD}'));
+            }
+            Ok(make_string(s))
+        }
         _ => Err(format!("unbound variable: {}", name)),
     }
 }

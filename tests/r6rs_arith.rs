@@ -140,3 +140,19 @@ fn flonum_arithmetic_and_transcendentals() {
     assert_eq!(ev("(flsqrt -0.0)"), "-0.0");
     assert_eq!(ev("(flexpt 2.0 10.0)"), "1024.0");
 }
+
+#[test]
+fn fixnum_to_flonum_and_restriction_conditions() {
+    assert_eq!(ev("(fixnum->flonum 42)"), "42.0");
+    assert_eq!(ev("(fixnum->flonum -7)"), "-7.0");
+    // (rnrs arithmetic flonums) restriction condition types.
+    assert_eq!(ev("(no-nans-violation? (make-no-nans-violation))"), "#t");
+    assert_eq!(
+        ev("(no-infinities-violation? (make-no-infinities-violation))"),
+        "#t"
+    );
+    assert_eq!(
+        ev("(implementation-restriction-violation? (make-no-nans-violation))"),
+        "#t"
+    );
+}

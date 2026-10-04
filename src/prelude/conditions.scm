@@ -110,6 +110,12 @@
   make-i/o-encoding-error i/o-encoding-error?
   (char i/o-encoding-error-char))
 
+;; `(rnrs arithmetic flonums)` restriction conditions.
+(define-condition-type &no-infinities &implementation-restriction
+  make-no-infinities-violation no-infinities-violation?)
+(define-condition-type &no-nans &implementation-restriction
+  make-no-nans-violation no-nans-violation?)
+
 ;;; Exceptions (R6RS 11.8).
 
 (define (with-exception-handler handler thunk)
