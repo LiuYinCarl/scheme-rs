@@ -253,13 +253,29 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
   因此那种路径下 after thunk 不会重新执行（与既有 R5RS 文档一致）；
 - handler 返回后 Rust 路径按"返回其值"处理（guard 总是 escape，不受影响）。
 
-### P7 Unicode 字符串与字符
+### P7 Unicode 字符串与字符（已完成）
 
 - `string-upcase`/`downcase`/`foldcase`/`titlecase`（含
   `Straße → STRASSE`）、`char-general-category`、`char-title-case?`、
   `string-normalize-{nfd,nfc,nfkd,nfkc}`（引入 Unicode 数据依赖）。
 
 验收：`r6rs-lib.scm` 第 1/2 章通过。
+
+已完成（`src/unicode.rs` + `src/builtins.rs`，新增依赖
+`unicode-normalization`/`unicode-general-category`/`unicode-casefold`）：
+
+- 字符级**简单**大小写映射 `char-upcase`/`char-downcase`/`char-titlecase`/
+  `char-foldcase`（`ß` 无单字符大写 → 保持 `ß`；`ς` → `Σ`/`σ`）；
+  字符级 `char-ci=?` 系列改用简单折叠；
+- 字符串级**完整**映射 `string-upcase`/`downcase`/`titlecase`/`foldcase`
+  （`"Straße"` → `"STRASSE"`/`"strasse"`，`string-downcase` 实现 Unicode
+  的 final-sigma 上下文规则，`string-titlecase` 按词边界处理撇号）；
+- `char-title-case?`、`char-general-category`；`char-upper-case?`/
+  `char-lower-case?` 改用 Lu/Ll 通用类别（`U+00AA` 是 Lo）；
+- `string-normalize-nfd/nfc/nfkd/nfkc`；`string-ci=?` 系列改用完整折叠。
+
+顺带（P5/P6 收尾）：`(rnrs lists)`（`for-all`/`exists` 返回最后一个真值/
+第一个真值，与报告一致）、`(rnrs sorting)`。
 
 ### P8 I/O
 
@@ -315,7 +331,7 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 | P4 库系统 | 进行中 | 机制/import set/磁盘加载完成；余子库导出拆分与严格导入 |
 | P5 记录/哈希表/枚举 | 已完成 | 记录三库、哈希表、枚举全部落地 |
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
-| P7 Unicode | 未开始 | |
+| P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 未开始 | |
 | P9 `syntax-case` | 未开始 | |
 | P10 收尾 | 未开始 | |

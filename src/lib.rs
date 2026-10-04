@@ -15,4 +15,5 @@ pub mod records;
 pub mod repl;
 pub mod rnrs_arith;
 pub mod syntax_rules;
+pub mod unicode;
 pub mod value;

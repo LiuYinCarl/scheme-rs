@@ -183,6 +183,10 @@ pub const PRIMITIVES: &[&str] = &[
     "integer->char",
     "char-upcase",
     "char-downcase",
+    "char-titlecase",
+    "char-foldcase",
+    "char-title-case?",
+    "char-general-category",
     // strings
     "string?",
     "make-string",
@@ -206,6 +210,14 @@ pub const PRIMITIVES: &[&str] = &[
     "list->string",
     "string-copy",
     "string-fill!",
+    "string-upcase",
+    "string-downcase",
+    "string-titlecase",
+    "string-foldcase",
+    "string-normalize-nfd",
+    "string-normalize-nfc",
+    "string-normalize-nfkd",
+    "string-normalize-nfkc",
     // vectors
     "vector?",
     "make-vector",
@@ -1062,9 +1074,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 let a = want_char(name, &w[0])?;
                 let b = want_char(name, &w[1])?;
                 let ord = if ci {
-                    let la: String = a.to_lowercase().collect();
-                    let lb: String = b.to_lowercase().collect();
-                    la.cmp(&lb)
+                    crate::unicode::char_foldcase(a).cmp(&crate::unicode::char_foldcase(b))
                 } else {
                     a.cmp(&b)
                 };
@@ -1080,8 +1090,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 "char-alphabetic?" => c.is_alphabetic(),
                 "char-numeric?" => c.is_numeric(),
                 "char-whitespace?" => c.is_whitespace(),
-                "char-upper-case?" => c.is_uppercase(),
-                _ => c.is_lowercase(),
+                // R6RS: Lu / Ll general categories, not the derived
+                // Uppercase/Lowercase properties (U+00AA is Lo).
+                "char-upper-case?" => crate::unicode::general_category(c) == "Lu",
+                _ => crate::unicode::general_category(c) == "Ll",
             };
             ret(boolv(b))
         }
@@ -1101,12 +1113,32 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "char-upcase" => {
             arity(name, &args, 1)?;
             let c = want_char(name, &args[0])?;
-            ret(Value::Char(c.to_uppercase().next().unwrap_or(c)))
+            ret(Value::Char(crate::unicode::char_upcase(c)))
         }
         "char-downcase" => {
             arity(name, &args, 1)?;
             let c = want_char(name, &args[0])?;
-            ret(Value::Char(c.to_lowercase().next().unwrap_or(c)))
+            ret(Value::Char(crate::unicode::char_downcase(c)))
+        }
+        "char-titlecase" => {
+            arity(name, &args, 1)?;
+            let c = want_char(name, &args[0])?;
+            ret(Value::Char(crate::unicode::char_titlecase(c)))
+        }
+        "char-foldcase" => {
+            arity(name, &args, 1)?;
+            let c = want_char(name, &args[0])?;
+            ret(Value::Char(crate::unicode::char_foldcase(c)))
+        }
+        "char-title-case?" => {
+            arity(name, &args, 1)?;
+            let c = want_char(name, &args[0])?;
+            ret(boolv(crate::unicode::is_title_case(c)))
+        }
+        "char-general-category" => {
+            arity(name, &args, 1)?;
+            let c = want_char(name, &args[0])?;
+            ret(Value::Symbol(intern(crate::unicode::general_category(c))))
         }
 
         // ---- strings
@@ -1174,13 +1206,37 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 let sa = want_str(name, &w[0])?;
                 let sb = want_str(name, &w[1])?;
                 let ord = if ci {
-                    sa.borrow().to_lowercase().cmp(&sb.borrow().to_lowercase())
+                    crate::unicode::string_foldcase(&sa.borrow())
+                        .cmp(&crate::unicode::string_foldcase(&sb.borrow()))
                 } else {
                     sa.borrow().as_str().cmp(sb.borrow().as_str())
                 };
                 result = result && cmp_ord(suffix, ord);
             }
             ret(boolv(result))
+        }
+        "string-upcase"
+        | "string-downcase"
+        | "string-titlecase"
+        | "string-foldcase"
+        | "string-normalize-nfd"
+        | "string-normalize-nfc"
+        | "string-normalize-nfkd"
+        | "string-normalize-nfkc" => {
+            arity(name, &args, 1)?;
+            let s = want_str(name, &args[0])?;
+            let t = s.borrow().clone();
+            let out = match name {
+                "string-upcase" => crate::unicode::string_upcase(&t),
+                "string-downcase" => crate::unicode::string_downcase(&t),
+                "string-titlecase" => crate::unicode::string_titlecase(&t),
+                "string-foldcase" => crate::unicode::string_foldcase(&t),
+                "string-normalize-nfd" => crate::unicode::normalize("nfd", &t),
+                "string-normalize-nfc" => crate::unicode::normalize("nfc", &t),
+                "string-normalize-nfkd" => crate::unicode::normalize("nfkd", &t),
+                _ => crate::unicode::normalize("nfkc", &t),
+            };
+            ret(make_string(out))
         }
         "substring" => {
             arity(name, &args, 3)?;

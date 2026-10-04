@@ -7,22 +7,20 @@
           (else (loop (cdr l))))))
 
 (define (for-all proc list . rest)
-  (let loop ((ls (cons list rest)))
+  (let loop ((ls (cons list rest)) (result #t))
     (if (null? (car ls))
-        #t
-        (let ((heads (map car ls)))
-          (if (apply proc heads)
-              (loop (map cdr ls))
-              #f)))))
+        result
+        (let* ((heads (map car ls))
+               (r (apply proc heads)))
+          (if r (loop (map cdr ls) r) #f)))))
 
 (define (exists proc list . rest)
   (let loop ((ls (cons list rest)))
     (if (null? (car ls))
         #f
-        (let ((heads (map car ls)))
-          (if (apply proc heads)
-              #t
-              (loop (map cdr ls)))))))
+        (let* ((heads (map car ls))
+               (r (apply proc heads)))
+          (if r r (loop (map cdr ls)))))))
 
 (define (filter proc list)
   (let loop ((l list) (out '()))
