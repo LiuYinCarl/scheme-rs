@@ -363,6 +363,8 @@ bulk 读取器与 transcoder 访问器已补齐。）
 - **标识符宏**：在表达式位置（裸符号）也会展开；`identifier-syntax`（一元与
   `set!` 二元形式）、`make-variable-transformer` 与 `set!` 的变量 transformer
   分派；
+- `let-syntax`/`letrec-syntax` 的绑定右值可以是过程型 transformer（`lambda`），
+  与 `define-syntax` 一致；
 - R6RS 模式下禁止重定义导入绑定（`define`/`define-syntax`），这既更符合
   报告，也避免用户重定义 `let`/`cond`/`case` 污染标准过程。
 

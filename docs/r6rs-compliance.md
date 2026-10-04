@@ -10,8 +10,8 @@
 | 语料 | 断言 | 失败 | 未跑到的 form |
 |---|---|---|---|
 | `r6rs.scm`（报告正文） | 571/571 | 0 | 3 |
-| `r6rs-lib.scm`（标准库） | 295/295 | 0 | 9 |
-| `r6rs-more.scm`（实现级回归） | 22/24 | 2 | 20 |
+| `r6rs-lib.scm`（标准库） | 296/296 | 0 | 8 |
+| `r6rs-more.scm`（实现级回归） | 23/25 | 2 | 17 |
 
 ## 语言模式
 
@@ -59,7 +59,9 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 - **`syntax-case`**：过程型 transformer、语法对象、`syntax`/
   `quasisyntax`/`unsyntax`、`with-syntax`、`syntax->datum`/`datum->syntax`、
   `identifier?`/`free-identifier=?`/`bound-identifier=?`/
-  `generate-temporaries`、`identifier-syntax`/`make-variable-transformer`。
+  `generate-temporaries`、`identifier-syntax`/`make-variable-transformer`、
+  `(... <template>)` 省略号转义；`define-syntax`/`let-syntax` 的右值可以是
+  过程型 transformer（`lambda`）。
 - **`(rnrs r5rs)`**：R6RS 报告里 R5RS 兼容库所需的绑定都在标准环境里。
 - **`(rnrs programs)`/`(rnrs files)`/`(rnrs sorting)`**：
   `command-line`/`exit`、`file-exists?`/`delete-file`/`open-file-*`、
