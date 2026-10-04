@@ -27,6 +27,9 @@
    （`test-begin/end`、`test-equal`、`test-eval!`、各 violation 断言），
    并把结果按 `#PASS`/`#FAIL` 行写到当前输出端口。
 
+上游 `include` 示例用到相对路径 `./test/flib.ss`、`./test/glib.ss`；仓库
+根部的 `test/` 放了这两个小 fixture（README 之外的兼容数据）。
+
 ## 运行
 
 ```sh

@@ -184,7 +184,7 @@ form 逐条求值，一条失败不拖垮整份文件。
 转义、`#'` 等）、bytevector 与完整数字塔（复数、fixnum/flonum/bitwise）、
 库系统、记录/哈希表/枚举、条件与 `guard`、Unicode、bytevector 端口与
 `syntax-case`/`quasisyntax` 都已落地。三份语料全部可完整读出：
-`r6rs-report-examples` 571/571、`r6rs-stdlib-examples` 296/296 断言通过且
+`r6rs-report-examples` 571/571、`r6rs-stdlib-examples` 297/297 断言通过且
 0 失败，`r6rs-more` 23/25（余 2 条为已记录的 SRFI-149/patvar 边缘语义）。
 报告里逐条打印失败原因（含 expected/got），基线记录的就是这些"必须继续
 通过"的用例；覆盖范围与已知偏差见 [r6rs-compliance.md](r6rs-compliance.md)，
