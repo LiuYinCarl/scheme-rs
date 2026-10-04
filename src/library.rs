@@ -221,6 +221,7 @@ pub fn eval_library_form(args: &[Value], dialect: Dialect) -> Result<(), String>
 
     let lib_env = Env::new(None);
     lib_env.set_dialect(dialect);
+    lib_env.set_library();
     for spec in &import_specs {
         import_into(&lib_env, spec)?;
     }

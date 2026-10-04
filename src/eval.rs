@@ -1733,6 +1733,7 @@ fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<()
     // actually reachable here lets a library exclude it via `(except ...)`
     // and then define its own (r6rs-more's `Check issue 18`).
     if env.dialect().is_r6rs()
+        && !env.is_library()
         && crate::library::is_standard_binding(name)
         && !matches!(resolve(env, name), Meaning::Unbound)
     {

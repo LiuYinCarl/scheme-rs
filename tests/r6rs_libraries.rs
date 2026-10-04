@@ -133,3 +133,21 @@ fn import_for_levels_are_accepted() {
         "1"
     );
 }
+
+#[test]
+fn library_body_may_shadow_an_imported_binding() {
+    // Deviation (see docs/r6rs-plan.md): a library's own definitions may
+    // shadow what it imports, which the Ypsilon corpora rely on (e.g. an
+    // alternate `define-values`). The library still exports its own binding.
+    let src = "
+        (library (alt)
+          (export define-values)
+          (import (rnrs))
+          (define-syntax define-values
+            (syntax-rules ()
+              ((_ (a b) e) (begin (define a 1) (define b 2))))))
+        (import (alt))
+        (define-values (p q) (values 1 2))
+        (list p q)";
+    assert_eq!(ev(src), "(1 2)");
+}

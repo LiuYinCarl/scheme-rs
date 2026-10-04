@@ -253,8 +253,13 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             Ok(Value::Bool(s1 == s2 || free_id_eq(s1, &e1, s2, &e2)))
         }
         "generate-temporaries" => {
-            let items = proper_list(&args[0])
-                .ok_or_else(|| "generate-temporaries: not a list".to_string())?;
+            // R6RS accepts a list or a syntax object wrapping one.
+            let src = match &args[0] {
+                Value::Syntax(s) => s.datum.clone(),
+                other => other.clone(),
+            };
+            let items =
+                proper_list(&src).ok_or_else(|| "generate-temporaries: not a list".to_string())?;
             let out: Vec<Value> = items
                 .iter()
                 .map(|_| {

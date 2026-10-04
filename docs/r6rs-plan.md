@@ -205,6 +205,10 @@ body 局部环境承载定义占位与宏重命名，保证宏模板里的自由
   以 import set 构造。
 - `for` import set 的 phase level 被接受但忽略（所有子库都 re-export 整个
   标准环境）。
+- **库体**（`library` 的顶层）允许用 `define`/`define-syntax` 遮蔽自己
+  import 进来的绑定（程序顶层仍按报告禁止）。这是为了跑通 Ypsilon 语料里
+  自造 `define-values`/`define-record-type` 的库；严格 R6RS 会把库内
+  "导入 + 定义同名"判为冲突。
 
 ### P5 记录、哈希表、枚举（已完成）
 
@@ -346,7 +350,7 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 - `syntax` 模板展开（模式变量替换 + 其余标识符按当前环境重命名，保持卫生；
   ellipsis 按匹配树迭代）、`with-syntax`、`syntax->datum`、`datum->syntax`、
   `identifier?`、`free-identifier=?`、`bound-identifier=?`、
-  `generate-temporaries`；
+  `generate-temporaries`（参数可为列表或包列表的语法对象）；
 - **标识符宏**：在表达式位置（裸符号）也会展开；`identifier-syntax`（一元与
   `set!` 二元形式）、`make-variable-transformer` 与 `set!` 的变量 transformer
   分派；

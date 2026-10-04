@@ -126,6 +126,16 @@ fn with_syntax_and_generate_temporaries() {
 }
 
 #[test]
+fn generate_temporaries_accepts_a_syntax_object() {
+    // R6RS lets the argument be a list or a syntax object wrapping one.
+    assert_eq!(
+        ev("(let ((ts (generate-temporaries (syntax (a b)))))
+              (list (length ts) (identifier? (car ts)) (identifier? (cadr ts))))"),
+        "(2 #t #t)"
+    );
+}
+
+#[test]
 fn datum_conversions() {
     let src = "
       (define-syntax check-datum

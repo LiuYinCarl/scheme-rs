@@ -38,6 +38,11 @@ pub struct Env {
     /// from the parent at creation, so every frame agrees; only the root is
     /// ever changed (by `eval_str` seeing a `#!r6rs` directive, or the CLI).
     dialect: Cell<Dialect>,
+    /// True for the top-level environment of a `library` body. The R6RS
+    /// "cannot redefine an imported binding" rule is relaxed there so that
+    /// libraries can shadow standard bindings (the corpora — and Ypsilon they
+    /// come from — rely on this, e.g. an alternate `define-values`).
+    library: Cell<bool>,
 }
 
 impl Env {
@@ -48,6 +53,7 @@ impl Env {
             macros: RefCell::new(HashMap::new()),
             parent,
             dialect: Cell::new(dialect),
+            library: Cell::new(false),
         })
     }
 
@@ -59,6 +65,15 @@ impl Env {
     /// root environment, before evaluating the program.
     pub fn set_dialect(&self, d: Dialect) {
         self.dialect.set(d);
+    }
+
+    /// Mark this (root) environment as a library body's top level.
+    pub fn set_library(&self) {
+        self.library.set(true);
+    }
+
+    pub fn is_library(&self) -> bool {
+        self.library.get()
     }
 
     /// Define (or redefine) in *this* frame. Redefinition updates the same

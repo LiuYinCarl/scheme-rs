@@ -8,6 +8,8 @@ Check issue 32/
 Check issue 33.1/
 Check issue 33.2/
 Check issue 33.3/
+Check issue 67.1/
+Check issue 67.2/
 apply/
 bad utf8/
 be-like-begin-alt/
