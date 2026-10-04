@@ -377,8 +377,17 @@ pub fn run(state: State) -> Result<Value, String> {
                     }
                     w = n.parent.clone();
                 }
+                // Route the error to the innermost Scheme exception handler,
+                // if any. A `guard` handler always escapes through its
+                // continuation, so the nested evaluation returns the value of
+                // the continuation the escape reached.
+                if let Some(result) = crate::conditions::handle_runtime_error(&e) {
+                    return result;
+                }
                 print_trace(&m.cont);
-                return Err(e);
+                // The error class header has served its purpose (choosing a
+                // condition type); callers and users see the plain message.
+                return Err(crate::error::strip(&e).to_string());
             }
         };
     }
@@ -474,19 +483,22 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, String
     match &expr {
         Value::Symbol(s) => match lookup_var(&env, *s) {
             Some(loc) => Ok(State::Return(loc.borrow().clone())),
-            None => Err(crate::value::unbound_msg(*s)),
+            None => Err(crate::error::tag("syntax", crate::value::unbound_msg(*s))),
         },
         Value::Pair(p) => {
             let head = p.borrow().0.clone();
             if let Value::Symbol(s) = &head {
                 match resolve(&env, *s) {
                     Meaning::Macro(t) => {
-                        let out = syntax_rules::expand(&t, &expr, &env)?;
+                        let out = syntax_rules::expand(&t, &expr, &env)
+                            .map_err(|e| crate::error::tag("syntax", e))?;
                         Ok(State::Eval(out, env))
                     }
                     Meaning::Keyword(k) => special(m, k, &expr, env),
                     Meaning::Var(_) => combination(m, &expr, env),
-                    Meaning::Unbound => Err(crate::value::unbound_msg(*s)),
+                    Meaning::Unbound => {
+                        Err(crate::error::tag("syntax", crate::value::unbound_msg(*s)))
+                    }
                 }
             } else {
                 combination(m, &expr, env)
@@ -556,7 +568,10 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
                 *loc.borrow_mut() = v;
                 Ok(State::Return(Value::Unspecified))
             }
-            None => Err(format!("set!: {}", crate::value::unbound_msg(name))),
+            None => Err(crate::error::tag(
+                "syntax",
+                format!("set!: {}", crate::value::unbound_msg(name)),
+            )),
         },
         ContKind::TraceReturn { depth } => {
             // 被跟踪过程返回：打印结果后原样透传给下一帧
@@ -1027,7 +1042,8 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
             if let Value::Symbol(s) = head {
                 match resolve(env, s) {
                     Meaning::Macro(t) => {
-                        forms[i] = syntax_rules::expand(&t, &f, env)?;
+                        forms[i] = syntax_rules::expand(&t, &f, env)
+                            .map_err(|e| crate::error::tag("syntax", e))?;
                         action_taken = true;
                     }
                     Meaning::Keyword(k) => {
@@ -1092,6 +1108,16 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                     return Err("define-enumeration: malformed".into());
                                 }
                                 let d = desugar_define_enumeration(&items)?;
+                                forms.splice(i..=i, std::iter::once(d));
+                                action_taken = true;
+                            }
+                            "define-condition-type" => {
+                                let (items, rest) = list_to_vec(&cdr)
+                                    .ok_or_else(|| "define-condition-type: circular".to_string())?;
+                                if !rest.is_nil() {
+                                    return Err("define-condition-type: malformed".into());
+                                }
+                                let d = desugar_define_condition_type(&items)?;
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
@@ -1209,7 +1235,8 @@ fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), String> {
         Value::Symbol(s) => *s,
         _ => return Err("define-syntax: name must be identifier".into()),
     };
-    let t = syntax_rules::parse_transformer(&items[1], env)?;
+    let t = syntax_rules::parse_transformer(&items[1], env)
+        .map_err(|e| crate::error::tag("syntax", e))?;
     env.define_macro(name, t);
     Ok(())
 }
@@ -1217,7 +1244,20 @@ fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 // Special forms
 
+/// All errors raised while expanding/dispatching a special form are syntax
+/// violations (R6RS 11.18); errors already classified by the callee keep
+/// their tag.
 fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State, String> {
+    special_inner(m, kw, expr, env).map_err(|e| {
+        if crate::error::kind(&e).is_empty() {
+            crate::error::tag("syntax", e)
+        } else {
+            e
+        }
+    })
+}
+
+fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State, String> {
     let cdr = match expr {
         Value::Pair(p) => p.borrow().1.clone(),
         _ => unreachable!(),
@@ -1398,6 +1438,14 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
             let d = desugar_define_enumeration(&args)?;
             Ok(State::Eval(d, env))
         }
+        "define-condition-type" => {
+            let d = desugar_define_condition_type(&args)?;
+            Ok(State::Eval(d, env))
+        }
+        "guard" => {
+            let d = desugar_guard(&args)?;
+            Ok(State::Eval(d, env))
+        }
         "do" => {
             let d = desugar_do(&args)?;
             Ok(State::Eval(d, env))
@@ -1498,7 +1546,8 @@ fn let_syntax(
             _ => return Err("let-syntax: name must be identifier".into()),
         };
         let def_env = if is_rec { e2.clone() } else { env.clone() };
-        let t = syntax_rules::parse_transformer(&pair[1], &def_env)?;
+        let t = syntax_rules::parse_transformer(&pair[1], &def_env)
+            .map_err(|e| crate::error::tag("syntax", e))?;
         e2.define_macro(name, t);
     }
     let prep = prepare_body(&args[1..], &e2)?;
@@ -1805,6 +1854,188 @@ fn desugar_define_enumeration(args: &[Value]) -> Result<Value, String> {
         vl(vec![vs("syntax-rules"), Value::Nil, rule1, rule2]),
     ]);
     Ok(vl(vec![vs("begin"), enum_def, ctor_def]))
+}
+
+/// `(guard (var clause ...) body ...)` per R6RS 11.8: the handler escapes to
+/// the guard's continuation with a thunk that evaluates the clauses; if no
+/// clause matches, `(handler-k condition)` makes the handler return, which the
+/// non-continuable `raise` turns into a re-raise with the outer handlers.
+fn desugar_guard(args: &[Value]) -> Result<Value, String> {
+    if args.is_empty() {
+        return Err("guard: malformed".into());
+    }
+    let spec = proper_list(&args[0]).ok_or_else(|| "guard: bad clause list".to_string())?;
+    if spec.is_empty() {
+        return Err("guard: missing variable".into());
+    }
+    let var = match &spec[0] {
+        Value::Symbol(s) => *s,
+        _ => return Err("guard: variable must be an identifier".into()),
+    };
+    let clauses = spec[1..].to_vec();
+    let body = args[1..].to_vec();
+
+    let gk = gensym("guard-k");
+    let hk = gensym("handler-k");
+    let c = gensym("condition");
+    let rest = gensym("args");
+
+    let mut cond_items = vec![vs("cond")];
+    cond_items.extend(clauses);
+    let has_else = spec[1..]
+        .last()
+        .and_then(proper_list)
+        .and_then(|p| p.first().cloned())
+        .map(|f| matches!(f, Value::Symbol(s) if sym_str(s) == "else"))
+        .unwrap_or(false);
+    if !has_else {
+        cond_items.push(vl(vec![
+            vs("else"),
+            vl(vec![Value::Symbol(hk), Value::Symbol(c)]),
+        ]));
+    }
+    let cond_form = list_from_vec(cond_items);
+    let clauses_thunk = vl(vec![
+        vs("lambda"),
+        Value::Nil,
+        vl(vec![
+            vs("let"),
+            vl(vec![vl(vec![Value::Symbol(var), Value::Symbol(c)])]),
+            cond_form,
+        ]),
+    ]);
+    let handler = vl(vec![
+        vs("lambda"),
+        vl(vec![Value::Symbol(c)]),
+        vl(vec![
+            vs("call-with-current-continuation"),
+            vl(vec![
+                vs("lambda"),
+                vl(vec![Value::Symbol(hk)]),
+                vl(vec![Value::Symbol(gk), clauses_thunk]),
+            ]),
+        ]),
+    ]);
+    let body_seq = vl(vec![vs("begin")]).append_body(body);
+    let cwv = vl(vec![
+        vs("call-with-values"),
+        vl(vec![vs("lambda"), Value::Nil, body_seq]),
+        vl(vec![
+            vs("lambda"),
+            Value::Symbol(rest),
+            vl(vec![
+                Value::Symbol(gk),
+                vl(vec![
+                    vs("lambda"),
+                    Value::Nil,
+                    vl(vec![vs("apply"), vs("values"), Value::Symbol(rest)]),
+                ]),
+            ]),
+        ]),
+    ]);
+    let body_thunk = vl(vec![vs("lambda"), Value::Nil, cwv]);
+    let weh = vl(vec![vs("with-exception-handler"), handler, body_thunk]);
+    let outer = vl(vec![
+        vs("call-with-current-continuation"),
+        vl(vec![vs("lambda"), vl(vec![Value::Symbol(gk)]), weh]),
+    ]);
+    Ok(vl(vec![outer]))
+}
+
+/// `(define-condition-type <type> <parent> <constructor> <predicate>
+/// (field accessor) ...)` (R6RS 11.4.7): a record type deriving from
+/// `&condition`, with condition-aware predicate and accessors.
+fn desugar_define_condition_type(args: &[Value]) -> Result<Value, String> {
+    if args.len() < 4 {
+        return Err("define-condition-type: malformed".into());
+    }
+    let type_name = as_identifier("define-condition-type", &args[0])?;
+    let parent = args[1].clone();
+    let ctor = as_identifier("define-condition-type", &args[2])?;
+    let pred = as_identifier("define-condition-type", &args[3])?;
+    let internal_ctor = gensym("make-cond");
+    let internal_pred = gensym("cond?");
+    let mut record_fields = Vec::new();
+    let mut accessors: Vec<(Sym, Sym)> = Vec::new();
+    for spec in &args[4..] {
+        let parts =
+            proper_list(spec).ok_or_else(|| "define-condition-type: bad field spec".to_string())?;
+        if parts.len() != 2 {
+            return Err("define-condition-type: bad field spec".into());
+        }
+        let field = as_identifier("define-condition-type", &parts[0])?;
+        let accessor = as_identifier("define-condition-type", &parts[1])?;
+        let internal = gensym(&sym_str(accessor));
+        record_fields.push(vl(vec![
+            vs("immutable"),
+            Value::Symbol(field),
+            Value::Symbol(internal),
+        ]));
+        accessors.push((accessor, internal));
+    }
+
+    let mut record_clauses = vec![vl(vec![vs("parent"), parent])];
+    if !record_fields.is_empty() {
+        let mut fields_clause = vec![vs("fields")];
+        fields_clause.extend(record_fields);
+        record_clauses.push(list_from_vec(fields_clause));
+    }
+    // (define-record-type (type internal-ctor internal-pred) clauses...)
+    let mut record_def = vec![vs("define-record-type")];
+    record_def.push(vl(vec![
+        Value::Symbol(type_name),
+        Value::Symbol(internal_ctor),
+        Value::Symbol(internal_pred),
+    ]));
+    record_def.extend(record_clauses);
+
+    let mut forms = vec![
+        list_from_vec(record_def),
+        vl(vec![
+            vs("define"),
+            Value::Symbol(ctor),
+            vl(vec![
+                vs("record-constructor"),
+                vl(vec![
+                    vs("record-constructor-descriptor"),
+                    Value::Symbol(type_name),
+                ]),
+            ]),
+        ]),
+        vl(vec![
+            vs("define"),
+            Value::Symbol(pred),
+            vl(vec![
+                vs("condition-predicate"),
+                vl(vec![vs("record-type-descriptor"), Value::Symbol(type_name)]),
+            ]),
+        ]),
+    ];
+    for (accessor, internal) in accessors {
+        forms.push(vl(vec![
+            vs("define"),
+            Value::Symbol(accessor),
+            vl(vec![
+                vs("condition-accessor"),
+                vl(vec![vs("record-type-descriptor"), Value::Symbol(type_name)]),
+                Value::Symbol(internal),
+            ]),
+        ]));
+    }
+    let mut begin = vec![vs("begin")];
+    begin.extend(forms);
+    Ok(list_from_vec(begin))
+}
+
+fn as_identifier(what: &str, v: &Value) -> Result<Sym, String> {
+    match v {
+        Value::Symbol(s) => Ok(*s),
+        _ => Err(format!(
+            "{}: expected an identifier, got {}",
+            what,
+            write_to_string(v)
+        )),
+    }
 }
 
 fn desugar_let(args: &[Value]) -> Result<Value, String> {
@@ -2248,7 +2479,8 @@ pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, String> {
                 if let Value::Symbol(s) = head {
                     match resolve(env, s) {
                         Meaning::Macro(t) => {
-                            f = syntax_rules::expand(&t, &f, env)?;
+                            f = syntax_rules::expand(&t, &f, env)
+                                .map_err(|e| crate::error::tag("syntax", e))?;
                             done = false;
                         }
                         Meaning::Keyword(k) if sym_str(k) == "begin" => {

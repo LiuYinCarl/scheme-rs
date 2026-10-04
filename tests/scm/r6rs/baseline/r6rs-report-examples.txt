@@ -7,6 +7,7 @@
 1.10 Syntactic data and datum values/quote 6
 1.10 Syntactic data and datum values/quote 7
 1.11 Continuations/call/cc
+1.12 Libraries/library
 1.2 Expressions/expr 1
 1.2 Expressions/expr 2
 1.2 Expressions/expr 3
@@ -25,6 +26,7 @@
 1.9 Derived forms and macros/let 2
 10 Expansion process/expr 1
 10 Expansion process/expr 4
+10 Expansion process/restriction 3
 11.10 Symbols/symbol 1
 11.10 Symbols/symbol 10
 11.10 Symbols/symbol 11
@@ -53,6 +55,8 @@
 11.13 Vectors/vect 6
 11.13 Vectors/vect 7
 11.14 Errors and violations/fac 1
+11.14 Errors and violations/fac exn 1
+11.14 Errors and violations/fac exn 2
 11.15 Control features/ctrl 1
 11.15 Control features/ctrl 10
 11.15 Control features/ctrl 11
@@ -81,6 +85,7 @@
 11.18 Binding constructs for syntactic keywords/stx 7
 11.19 Macro transformers/mac 1
 11.19 Macro transformers/mac 2
+11.19 Macro transformers/mac 4
 11.2.1 Variable definitions/def 1
 11.2.1 Variable definitions/def 2
 11.2.2 Syntax definitions/stx 1
@@ -132,6 +137,11 @@
 11.4.5 Derived conditionals/stx or 2
 11.4.5 Derived conditionals/stx or 3
 11.4.5 Derived conditionals/stx or 4
+11.4.6 Binding constructs/exn 1
+11.4.6 Binding constructs/exn 2
+11.4.6 Binding constructs/exn 3
+11.4.6 Binding constructs/exn 6
+11.4.6 Binding constructs/exn 7
 11.4.6 Binding constructs/let & let*
 11.4.6 Binding constructs/let & let*-values
 11.4.6 Binding constructs/let & let-values
@@ -425,6 +435,8 @@
 11.9 Pairs and lists/pair 7
 11.9 Pairs and lists/pair 8
 11.9 Pairs and lists/pair 9
+11.9 Pairs and lists/pair exn 1
+11.9 Pairs and lists/pair exn 1 
 4.2.4 Identifiers/id 1
 4.2.4 Identifiers/id 10
 4.2.4 Identifiers/id 2
@@ -450,6 +462,15 @@
 4.2.6 Characters/hex8
 4.2.6 Characters/hex9
 4.2.6 Characters/lambda
+4.2.6 Characters/lex exn 1
+4.2.6 Characters/lex exn 2
+4.2.6 Characters/lex exn 3
+4.2.6 Characters/lex exn 4
+4.2.6 Characters/lex exn 5
+4.2.6 Characters/lex exn 6
+4.2.6 Characters/lex exn 7
+4.2.6 Characters/lex exn 8
+4.2.6 Characters/lex exn 9
 4.2.6 Characters/linefeed
 4.2.6 Characters/newline
 4.2.6 Characters/nul
@@ -459,10 +480,15 @@
 4.2.6 Characters/tab
 4.2.6 Characters/vtab
 4.2.7 Strings/esc
+4.2.7 Strings/lex exn 1
+4.2.7 Strings/lex exn 2
+4.2.7 Strings/lex exn 3
+4.2.7 Strings/lex exn 4
 4.2.7 Strings/str 1
 4.2.7 Strings/str 2
 4.2.7 Strings/str 3
 4.2.7 Strings/str 4
+4.2.7 Strings/str 5
 4.2.7 Strings/str 6
 4.2.7 Strings/str 7
 4.2.7 Strings/str 8
@@ -475,6 +501,14 @@
 4.3.2 Pairs and lists/list
 4.3.3 Vectors/vector
 4.3.4 Bytevectors/bytevector
+4.3.5 Abbreviations/abbrev 1
+4.3.5 Abbreviations/abbrev 2
+4.3.5 Abbreviations/abbrev 3
+4.3.5 Abbreviations/abbrev 4
+4.3.5 Abbreviations/abbrev 5
+4.3.5 Abbreviations/abbrev 6
+4.3.5 Abbreviations/abbrev 7
+4.3.5 Abbreviations/abbrev 8
 6.6 Evaluation examples/*
 6.6 Evaluation examples/atan
 9.1 Primitive expression types/bool

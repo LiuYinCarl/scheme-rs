@@ -226,6 +226,9 @@ pub enum Value {
     Record(Rc<crate::records::Record>),
     ConstructorDescriptor(Rc<crate::records::ConstructorDescriptor>),
     Hashtable(Rc<crate::hashtable::Hashtable>),
+    /// A compound condition: a list of simple conditions (records). A simple
+    /// condition is just the record itself.
+    Condition(Rc<RefCell<Vec<Value>>>),
 }
 
 impl Value {
@@ -330,6 +333,7 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (Record(x), Record(y)) => Rc::ptr_eq(x, y),
         (ConstructorDescriptor(x), ConstructorDescriptor(y)) => Rc::ptr_eq(x, y),
         (Hashtable(x), Hashtable(y)) => Rc::ptr_eq(x, y),
+        (Condition(x), Condition(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }

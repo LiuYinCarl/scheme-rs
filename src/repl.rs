@@ -731,7 +731,10 @@ fn eval_forms(
             if !is_reload {
                 match unload_file(&path, env, loads, defs) {
                     Ok(n) => println!("; unloaded {} ({} definitions)", path, n),
-                    Err(e) => println!("{}", colors.error(&format!("Error: {}", e))),
+                    Err(e) => println!(
+                        "{}",
+                        colors.error(&format!("Error: {}", crate::error::strip(&e)))
+                    ),
                 }
                 continue;
             }
@@ -752,7 +755,10 @@ fn eval_forms(
                 Ok(Err(e)) | Err(e) => {
                     // 即使中途出错也保留快照，之后仍可 unload 回滚部分定义
                     loads.insert(path, snap);
-                    println!("{}", colors.error(&format!("Error: {}", e)));
+                    println!(
+                        "{}",
+                        colors.error(&format!("Error: {}", crate::error::strip(&e)))
+                    );
                     return false;
                 }
             }
@@ -799,7 +805,10 @@ fn eval_forms(
                 if let Some((path, snap)) = pending {
                     loads.insert(path, snap);
                 }
-                println!("{}", colors.error(&format!("Error: {}", e)));
+                println!(
+                    "{}",
+                    colors.error(&format!("Error: {}", crate::error::strip(&e)))
+                );
                 return false;
             }
         }
@@ -1109,7 +1118,7 @@ mod tests {
         let eval = |s: &str| {
             crate::eval::eval_str(s, &env)
                 .map(|v| write_to_string(&v))
-                .unwrap_or_else(|e| format!("ERROR: {}", e))
+                .unwrap_or_else(|e| format!("ERROR: {}", crate::error::strip(&e)))
         };
         eval("(define (f x) (* x 2)) (define g 1)");
         // 模拟 load 前的快照（h 此时未定义）

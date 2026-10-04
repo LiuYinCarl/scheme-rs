@@ -22,7 +22,7 @@ use crate::printer::{display_to_string, write_to_string};
 use crate::reader::{self, CharSource};
 use crate::value::{
     cons, intern, list_from_vec, list_to_vec, proper_list, scm_eq, scm_equal, scm_eqv, sym_str,
-    Pair, Value,
+    Closure, Pair, Value,
 };
 
 thread_local! {
@@ -289,6 +289,8 @@ pub const PRIMITIVES: &[&str] = &[
     "close-input-port",
     "close-output-port",
     "read",
+    "get-datum",
+    "open-string-input-port",
     "read-char",
     "peek-char",
     "eof-object?",
@@ -306,6 +308,8 @@ pub const PRIMITIVES: &[&str] = &[
     "open-output-string",
     "get-output-string",
     "call-with-output-string",
+    "open-string-output-port",
+    "%%string-port-extract",
     "flush-output",
     "error",
     // misc
@@ -364,10 +368,15 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in crate::hashtable::NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
+    for name in crate::conditions::NAMES {
+        env.define(intern(name), Value::Primitive(name));
+    }
+    // Install the environment as the global one *before* evaluating the
+    // embedded Scheme prelude: error routing reaches for it.
+    GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     crate::records::reset();
     crate::prelude::install(&env);
     crate::library::install_standard_libraries(&env);
-    GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     env
 }
 
@@ -439,9 +448,20 @@ fn load_module(module: &str) -> Result<String, String> {
     }
 }
 
+/// Errors caused by a bad call (wrong arity or argument type) map to the
+/// R6RS `&assertion` condition type.
+fn assert_err(msg: impl Into<String>) -> String {
+    crate::error::tag("assertion", msg)
+}
+
 fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
     if args.len() != n {
-        Err(format!("{}: expected {} args, got {}", name, n, args.len()))
+        Err(assert_err(format!(
+            "{}: expected {} args, got {}",
+            name,
+            n,
+            args.len()
+        )))
     } else {
         Ok(())
     }
@@ -458,12 +478,12 @@ fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> Result<(), S
         } else {
             format!("{} to {}", lo, hi)
         };
-        Err(format!(
+        Err(assert_err(format!(
             "{}: expected {} args, got {}",
             name,
             want,
             args.len()
-        ))
+        )))
     } else {
         Ok(())
     }
@@ -472,21 +492,33 @@ fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> Result<(), S
 fn want_pair(name: &str, v: &Value) -> Result<Rc<RefCell<Pair>>, String> {
     match v {
         Value::Pair(p) => Ok(p.clone()),
-        _ => Err(format!("{}: not a pair: {}", name, write_to_string(v))),
+        _ => Err(assert_err(format!(
+            "{}: not a pair: {}",
+            name,
+            write_to_string(v)
+        ))),
     }
 }
 
 fn want_str(name: &str, v: &Value) -> Result<Rc<RefCell<String>>, String> {
     match v {
         Value::Str(s) => Ok(s.clone()),
-        _ => Err(format!("{}: not a string: {}", name, write_to_string(v))),
+        _ => Err(assert_err(format!(
+            "{}: not a string: {}",
+            name,
+            write_to_string(v)
+        ))),
     }
 }
 
 fn want_char(name: &str, v: &Value) -> Result<char, String> {
     match v {
         Value::Char(c) => Ok(*c),
-        _ => Err(format!("{}: not a char: {}", name, write_to_string(v))),
+        _ => Err(assert_err(format!(
+            "{}: not a char: {}",
+            name,
+            write_to_string(v)
+        ))),
     }
 }
 
@@ -498,17 +530,23 @@ fn want_usize(name: &str, v: &Value) -> Result<usize, String> {
 /// 让调用点报出与语义相符的错误。
 fn want_usize_as(name: &str, what: &str, v: &Value) -> Result<usize, String> {
     match v {
-        Value::Int(i) => {
-            num_traits::ToPrimitive::to_usize(i).ok_or_else(|| format!("{}: {}: {}", name, what, i))
-        }
-        _ => Err(format!("{}: not an integer: {}", name, write_to_string(v))),
+        Value::Int(i) => num_traits::ToPrimitive::to_usize(i)
+            .ok_or_else(|| assert_err(format!("{}: {}: {}", name, what, i))),
+        _ => Err(assert_err(format!(
+            "{}: not an integer: {}",
+            name,
+            write_to_string(v)
+        ))),
     }
 }
 
 fn want_radix(name: &str, v: &Value) -> Result<u32, String> {
     let n = want_usize(name, v)?;
     if !(2..=36).contains(&n) {
-        return Err(format!("{}: radix out of range (2-36): {}", name, n));
+        return Err(assert_err(format!(
+            "{}: radix out of range (2-36): {}",
+            name, n
+        )));
     }
     Ok(n as u32)
 }
@@ -516,21 +554,25 @@ fn want_radix(name: &str, v: &Value) -> Result<u32, String> {
 fn want_vec(name: &str, v: &Value) -> Result<Rc<RefCell<Vec<Value>>>, String> {
     match v {
         Value::Vector(x) => Ok(x.clone()),
-        _ => Err(format!("{}: not a vector: {}", name, write_to_string(v))),
+        _ => Err(assert_err(format!(
+            "{}: not a vector: {}",
+            name,
+            write_to_string(v)
+        ))),
     }
 }
 
 fn want_port_in(name: &str, v: &Value) -> Result<Rc<Port>, String> {
     match v {
         Value::Port(p) if p.input => Ok(p.clone()),
-        _ => Err(format!("{}: not an input port", name)),
+        _ => Err(assert_err(format!("{}: not an input port", name))),
     }
 }
 
 fn want_port_out(name: &str, v: &Value) -> Result<Rc<Port>, String> {
     match v {
         Value::Port(p) if p.output => Ok(p.clone()),
-        _ => Err(format!("{}: not an output port", name)),
+        _ => Err(assert_err(format!("{}: not an output port", name))),
     }
 }
 
@@ -1427,7 +1469,30 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             match reader::read_datum_with(&mut src, opts) {
                 Ok(v) => ret(v),
                 Err(reader::ReadError::Eof) => ret(Value::Eof),
-                Err(reader::ReadError::Msg(m)) => Err(format!("read: {}", m)),
+                Err(reader::ReadError::Msg(m)) => {
+                    Err(crate::error::tag("lexical", format!("read: {}", m)))
+                }
+            }
+        }
+        // R6RS (rnrs io ports): like `read`, but raises a &lexical condition.
+        "get-datum" => {
+            arity_range(name, &args, 0, 1)?;
+            let p = if args.is_empty() {
+                port::current_input()
+            } else {
+                want_port_in(name, &args[0])?
+            };
+            if p.is_closed() {
+                return Err("get-datum: port is closed".into());
+            }
+            let mut src = PortSource(p);
+            let opts = reader::ReadOptions::for_dialect(global_env().dialect());
+            match reader::read_datum_with(&mut src, opts) {
+                Ok(v) => ret(v),
+                Err(reader::ReadError::Eof) => ret(Value::Eof),
+                Err(reader::ReadError::Msg(m)) => {
+                    Err(crate::error::tag("lexical", format!("get-datum: {}", m)))
+                }
             }
         }
         "read-char" => {
@@ -1580,6 +1645,12 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let t = s.borrow().clone();
             ret(Value::Port(Port::open_input_string(&t)))
         }
+        "open-string-input-port" => {
+            arity(name, &args, 1)?;
+            let s = want_str(name, &args[0])?;
+            let t = s.borrow().clone();
+            ret(Value::Port(Port::open_input_string(&t)))
+        }
         "open-output-string" => {
             arity(name, &args, 0)?;
             ret(Value::Port(Port::open_output_string()))
@@ -1596,6 +1667,25 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let p = Port::open_output_string();
             m.push(ContKind::GetOutputString { port: p.clone() });
             Ok(State::Apply(args[0].clone(), vec![Value::Port(p)]))
+        }
+        "open-string-output-port" => {
+            arity(name, &args, 0)?;
+            let p = Port::open_output_string();
+            let extract = Value::Closure(Rc::new(Closure::new(
+                Vec::new(),
+                None,
+                Rc::new(vec![list_from_vec(vec![
+                    Value::sym("%%string-port-extract"),
+                    Value::Port(p.clone()),
+                ])]),
+                global_env(),
+            )));
+            ret(Value::Values(Rc::new(vec![Value::Port(p), extract])))
+        }
+        "%%string-port-extract" => {
+            arity(name, &args, 1)?;
+            let p = want_port_out(name, &args[0])?;
+            ret(make_string(p.take_output_string()?))
         }
         "flush-output" => {
             arity_range(name, &args, 0, 1)?;
@@ -1795,6 +1885,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         other if crate::hashtable::is_primitive(other) => {
             ret(crate::hashtable::dispatch(other, &args)?)
+        }
+        other if crate::conditions::is_primitive(other) => {
+            ret(crate::conditions::dispatch(other, &args)?)
         }
         other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),

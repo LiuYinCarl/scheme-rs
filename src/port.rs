@@ -189,6 +189,16 @@ impl Port {
             _ => Err("get-output-string: not a string output port".into()),
         }
     }
+
+    /// Return the accumulated text and reset the port (R6RS
+    /// `open-string-output-port`'s extractor procedure).
+    pub fn take_output_string(&self) -> Result<String, String> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::StringOut(s) => Ok(std::mem::take(s)),
+            _ => Err("string-port-extract: not a string output port".into()),
+        }
+    }
 }
 
 /// 缓冲区为空时从 stdin 读入一行填充；返回 false 表示 EOF 或读取出错。

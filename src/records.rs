@@ -103,6 +103,7 @@ pub const NAMES: &[&str] = &[
     "record-type-field-names",
     "record-field-mutable?",
     "record-type-descriptor",
+    "record-constructor-descriptor",
 ];
 
 pub fn is_primitive(name: &str) -> bool {

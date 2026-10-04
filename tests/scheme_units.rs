@@ -685,7 +685,9 @@ fn ext_files() {
 #[test]
 fn ext_require_modules() {
     // 不 require 时这些名字不存在（不与用户自定义冲突）
-    assert!(one("(filter odd? '(1 2 3))").starts_with("ERROR: unbound variable"));
+    // 注：filter/find 等已由 R6RS (rnrs lists) 预置，这里改用扩展库独有的
+    // 名字（iota）验证 lazy require 语义。
+    assert!(one("(iota 3)").starts_with("ERROR: unbound variable"));
     assert!(one("(sort '(1) <)").starts_with("ERROR: unbound variable"));
 
     // list 模块

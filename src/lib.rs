@@ -1,6 +1,8 @@
 pub mod builtins;
+pub mod conditions;
 pub mod dialect;
 pub mod env;
+pub mod error;
 pub mod eval;
 pub mod hashtable;
 pub mod library;

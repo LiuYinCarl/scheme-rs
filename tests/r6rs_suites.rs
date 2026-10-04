@@ -220,7 +220,7 @@ fn report(name: &str, outcome: &Outcome) {
         eprintln!("[r6rs] {}: read error: {}", name, e);
     }
     for e in outcome.errors.iter().take(8) {
-        eprintln!("[r6rs] {}: {}", name, e);
+        eprintln!("[r6rs] {}: {}", name, scheme_rs::error::strip(e));
     }
     for f in outcome.fail_details.iter().take(20) {
         eprintln!("[r6rs] {}: FAIL {}", name, f);

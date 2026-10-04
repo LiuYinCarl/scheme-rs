@@ -187,6 +187,14 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
         }
         Value::ConstructorDescriptor(_) => out.push_str("#<record-constructor-descriptor>"),
         Value::Hashtable(_) => out.push_str("#<hashtable>"),
+        Value::Condition(simples) => {
+            out.push_str("#<condition");
+            for c in simples.borrow().iter() {
+                out.push(' ');
+                fmt_value(c, write, out, seen);
+            }
+            out.push('>');
+        }
     }
 }
 

@@ -81,7 +81,7 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
     match repl::catch_internal(|| eval::eval_program(forms, env)) {
         Ok(Ok(_)) => ExitCode::SUCCESS,
         Ok(Err(e)) | Err(e) => {
-            eprintln!("Error: {}", e);
+            eprintln!("Error: {}", scheme_rs::error::strip(&e));
             ExitCode::FAILURE
         }
     }

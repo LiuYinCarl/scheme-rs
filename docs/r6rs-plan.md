@@ -222,7 +222,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
   `enum-set->list`、`enum-set-member?/subset?/=?`、
   `enum-set-union/intersection/difference/complement/projection`。
 
-### P6 条件与异常
+### P6 条件与异常（已完成）
 
 - `condition`/`condition-type`/`define-condition-type` 与标准条件类；
 - `raise`、`raise-continuable`、`with-exception-handler`、`guard`；
@@ -230,6 +230,28 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 - 抛出时 `dynamic-wind` 的 after 必须执行，`guard` 能续行。
 
 验收：全部 `test-*-violation` 断言通过，且 harness 收紧到校验条件类型。
+
+已完成（`src/conditions.rs` + `src/prelude/conditions.scm`）：
+
+- 条件对象：复合条件（`Value::Condition`）、`condition`、`condition?`、
+  `simple-conditions`、`condition-predicate`、`condition-accessor`；
+- `define-condition-type`（含父类型、字段、条件感知的谓词/访问器）与全部
+  标准条件类型（`&condition`/`&warning`/`&serious`/`&error`/`&violation`/
+  `&assertion`/`&irritants`/`&who`/`&non-continuable`/`&lexical`/`&syntax`/
+  `&undefined` 以及 `&i/o` 层次结构）；
+- `raise`、`raise-continuable`、`with-exception-handler`、`guard`；
+- `assertion-violation`、`syntax-violation`；`error` 保持 R5RS 语义。
+
+内部错误现在是**可捕获的**：`src/error.rs` 给参数/类型错误（`&assertion`）、
+宏展开错误（`&syntax`）、datum 词法错误（`&lexical`）、I/O 错误打分类标记，
+`run` 出错时把错误转成对应条件并交给最内层 Scheme handler（`guard` 的
+escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标记。
+
+已知取舍：
+
+- 带外（Rust）错误被路由到 handler 时已丢失机器的 dynamic-wind 环境，
+  因此那种路径下 after thunk 不会重新执行（与既有 R5RS 文档一致）；
+- handler 返回后 Rust 路径按"返回其值"处理（guard 总是 escape，不受影响）。
 
 ### P7 Unicode 字符串与字符
 
@@ -292,7 +314,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
 | P4 库系统 | 进行中 | 机制/import set/磁盘加载完成；余子库导出拆分与严格导入 |
 | P5 记录/哈希表/枚举 | 已完成 | 记录三库、哈希表、枚举全部落地 |
-| P6 条件与异常 | 未开始 | |
+| P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 未开始 | |
 | P8 I/O | 未开始 | |
 | P9 `syntax-case` | 未开始 | |

@@ -2,11 +2,17 @@
 Check issue 10/
 Check issue 16/
 Check issue 18/
+Check issue 29/
+Check issue 33.1/
+Check issue 33.2/
+Check issue 33.3/
 apply/
 be-like-begin-alt/
 issue #169 / 2/
 literal pattern match/
 nested escape ellipsis/
+patvar out of context/
+renamed ellipsis and literal, more variations/
 renamed ellipsis and literal/
 srfi-149 extensions/
 variable bound ellipsis/

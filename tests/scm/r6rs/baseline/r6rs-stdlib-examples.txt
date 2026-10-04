@@ -67,6 +67,10 @@
 11.4 Exact bitwise arithmetic/bit 7
 11.4 Exact bitwise arithmetic/bit 8
 11.4 Exact bitwise arithmetic/bit 9
+12.4 Parsing input and producing output/
+12.4 Parsing input and producing output/sc exn 1
+12.4 Parsing input and producing output/sc exn 2
+13.2 Procedures/ht 1
 2.2 General operations/bv 1
 2.3 Operations on bytes and octets/bv 2
 2.3 Operations on bytes and octets/bv 3
@@ -92,18 +96,57 @@
 2.7 Operations on 64-bit integers/bv 23
 2.7 Operations on 64-bit integers/bv 24
 2.7 Operations on 64-bit integers/bv 25
+3 List utilities/lst 1
+3 List utilities/lst 10
+3 List utilities/lst 12
+3 List utilities/lst 13
+3 List utilities/lst 14
+3 List utilities/lst 15
+3 List utilities/lst 16
+3 List utilities/lst 17
+3 List utilities/lst 18
+3 List utilities/lst 19
+3 List utilities/lst 2
+3 List utilities/lst 20
+3 List utilities/lst 21
+3 List utilities/lst 22
+3 List utilities/lst 23
+3 List utilities/lst 24
+3 List utilities/lst 25
+3 List utilities/lst 26
+3 List utilities/lst 27
+3 List utilities/lst 28
+3 List utilities/lst 29
+3 List utilities/lst 3
+3 List utilities/lst 30
+3 List utilities/lst 31
 3 List utilities/lst 32
 3 List utilities/lst 33
 3 List utilities/lst 34
 3 List utilities/lst 35
 3 List utilities/lst 36
 3 List utilities/lst 37
+3 List utilities/lst 38
+3 List utilities/lst 39
+3 List utilities/lst 4
 3 List utilities/lst 40
 3 List utilities/lst 41
 3 List utilities/lst 42
 3 List utilities/lst 43
 3 List utilities/lst 44
 3 List utilities/lst 45
+3 List utilities/lst 46
+3 List utilities/lst 47
+3 List utilities/lst 48
+3 List utilities/lst 5
+3 List utilities/lst 7
+3 List utilities/lst 8
+3 List utilities/lst 9
+3 List utilities/lst exn 1
+3 List utilities/lst exn 2
+4 Sorting/sort 1
+4 Sorting/sort 2
+4 Sorting/sort 3
 5 Control structures/ctrl 1
 5 Control structures/ctrl 10
 5 Control structures/ctrl 11
@@ -154,3 +197,49 @@
 6.3 Procedural layer/rec prc 7
 6.3 Procedural layer/rec prc 8
 6.3 Procedural layer/rec prc 9
+7.1 Exceptions/except 1
+7.1 Exceptions/except 2
+7.1 Exceptions/except 3
+7.1 Exceptions/except 4
+7.1 Exceptions/except 5
+7.1 Exceptions/except 6
+7.1 Exceptions/except 7
+7.2.1 Condition objects/cond 1
+7.2.1 Condition objects/cond 10
+7.2.1 Condition objects/cond 11
+7.2.1 Condition objects/cond 12
+7.2.1 Condition objects/cond 13
+7.2.1 Condition objects/cond 14
+7.2.1 Condition objects/cond 15
+7.2.1 Condition objects/cond 16
+7.2.1 Condition objects/cond 17
+7.2.1 Condition objects/cond 18
+7.2.1 Condition objects/cond 19
+7.2.1 Condition objects/cond 2
+7.2.1 Condition objects/cond 20
+7.2.1 Condition objects/cond 21
+7.2.1 Condition objects/cond 22
+7.2.1 Condition objects/cond 23
+7.2.1 Condition objects/cond 24
+7.2.1 Condition objects/cond 25
+7.2.1 Condition objects/cond 26
+7.2.1 Condition objects/cond 27
+7.2.1 Condition objects/cond 28
+7.2.1 Condition objects/cond 29
+7.2.1 Condition objects/cond 3
+7.2.1 Condition objects/cond 30
+7.2.1 Condition objects/cond 31
+7.2.1 Condition objects/cond 32
+7.2.1 Condition objects/cond 33
+7.2.1 Condition objects/cond 34
+7.2.1 Condition objects/cond 35
+7.2.1 Condition objects/cond 36
+7.2.1 Condition objects/cond 37
+7.2.1 Condition objects/cond 38
+7.2.1 Condition objects/cond 39
+7.2.1 Condition objects/cond 4
+7.2.1 Condition objects/cond 5
+7.2.1 Condition objects/cond 6
+7.2.1 Condition objects/cond 7
+7.2.1 Condition objects/cond 8
+7.2.1 Condition objects/cond 9
