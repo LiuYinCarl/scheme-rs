@@ -75,8 +75,12 @@
 11.4.5 Derived conditionals/stx or 3
 11.4.5 Derived conditionals/stx or 4
 11.4.6 Binding constructs/let & let*
+11.4.6 Binding constructs/let & let*-values
+11.4.6 Binding constructs/let & let-values
 11.4.6 Binding constructs/let 1
 11.4.6 Binding constructs/let 2
+11.4.6 Binding constructs/let-values 1
+11.4.6 Binding constructs/let-values 2
 11.4.6 Binding constructs/letrec
 11.4.6 Binding constructs/letrec*
 11.4.7 Sequencing/begin

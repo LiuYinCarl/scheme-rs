@@ -25,6 +25,8 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 
+use num_bigint::BigInt;
+
 use crate::env::{aux_name, lookup_var, resolve, Env, Meaning};
 use crate::printer::write_to_string;
 use crate::reader;
@@ -1056,6 +1058,20 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 forms.remove(i);
                                 action_taken = true;
                             }
+                            "define-values" => {
+                                // Replace with its `begin` desugaring; the
+                                // next iteration splices that, so the inner
+                                // `define`s are collected as real internal
+                                // definitions (and thus get letrec* in R6RS).
+                                let (items, rest) = list_to_vec(&cdr)
+                                    .ok_or_else(|| "define-values: circular".to_string())?;
+                                if !rest.is_nil() {
+                                    return Err("define-values: malformed".into());
+                                }
+                                let d = desugar_define_values(&items)?;
+                                forms.splice(i..=i, std::iter::once(d));
+                                action_taken = true;
+                            }
                             "let-syntax" | "letrec-syntax" => {
                                 let (items, _) = list_to_vec(&cdr)
                                     .ok_or_else(|| "let-syntax: circular".to_string())?;
@@ -1187,7 +1203,8 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
     if !rest.is_nil() {
         return Err(format!("malformed special form: {}", write_to_string(expr)));
     }
-    match sym_str(kw).as_str() {
+    let name = sym_str(kw);
+    match name.as_str() {
         "quote" => {
             if args.len() != 1 {
                 return Err("quote: needs one argument".into());
@@ -1294,6 +1311,50 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
         }
         "letrec*" => {
             let d = desugar_letrec_star(&args)?;
+            Ok(State::Eval(d, env))
+        }
+        "let-values" => {
+            let d = desugar_let_values(&args, false)?;
+            Ok(State::Eval(d, env))
+        }
+        "let*-values" => {
+            let d = desugar_let_values(&args, true)?;
+            Ok(State::Eval(d, env))
+        }
+        "define-values" => {
+            let d = desugar_define_values(&args)?;
+            Ok(State::Eval(d, env))
+        }
+        "when" | "unless" => {
+            if args.len() < 2 {
+                return Err(format!("{}: needs a test and a body", name));
+            }
+            let test = args[0].clone();
+            let body = vl(vec![vs("begin")]).append_body(args[1..].to_vec());
+            let d = if name == "when" {
+                vl(vec![vs("if"), test, body, Value::Unspecified])
+            } else {
+                vl(vec![vs("if"), test, Value::Unspecified, body])
+            };
+            Ok(State::Eval(d, env))
+        }
+        "assert" => {
+            if args.len() != 1 {
+                return Err("assert: malformed".into());
+            }
+            let d = vl(vec![
+                vs("if"),
+                args[0].clone(),
+                Value::Unspecified,
+                vl(vec![
+                    vs("error"),
+                    Value::Str(Rc::new(RefCell::new("assertion failed".to_string()))),
+                ]),
+            ]);
+            Ok(State::Eval(d, env))
+        }
+        "case-lambda" => {
+            let d = desugar_case_lambda(&args)?;
             Ok(State::Eval(d, env))
         }
         "do" => {
@@ -1451,6 +1512,214 @@ fn make_lambda(params: Vec<Value>, body: Vec<Value>) -> Value {
     let mut l = vec![vs("lambda"), list_from_vec(params)];
     l.extend(body);
     list_from_vec(l)
+}
+
+fn make_lambda_value(formals: Value, body: Vec<Value>) -> Value {
+    let mut l = vec![vs("lambda"), formals];
+    l.extend(body);
+    list_from_vec(l)
+}
+
+/// Build a possibly-improper list from `items` with `tail`.
+fn list_with_tail(items: Vec<Value>, tail: Value) -> Value {
+    let mut out = tail;
+    for x in items.into_iter().rev() {
+        out = cons(x, out);
+    }
+    out
+}
+
+/// Fresh gensym formals matching `formals`, plus (original, temp) pairs.
+///
+/// `let-values` evaluates every init in the outer scope, so its lambda
+/// formals must not be visible to user code; gensyms keep that boundary
+/// without disturbing the real bindings, which are installed by the trailing
+/// `let`.
+fn fresh_formals(formals: &Value) -> Result<(Value, Vec<(Sym, Sym)>), String> {
+    let (fixed, rest) = parse_params(formals)?;
+    let mut binds = Vec::new();
+    let mut temps = Vec::new();
+    for v in &fixed {
+        let t = gensym(&sym_str(*v));
+        binds.push((*v, t));
+        temps.push(Value::Symbol(t));
+    }
+    let out_formals = match rest {
+        Some(r) => {
+            let t = gensym(&sym_str(r));
+            binds.push((r, t));
+            list_with_tail(temps, Value::Symbol(t))
+        }
+        None => list_from_vec(temps),
+    };
+    Ok((out_formals, binds))
+}
+
+/// `(let-values ((formals init) ...) body ...)` and its `let*-values`
+/// variant, both desugared to nested `call-with-values`. `let-values`
+/// evaluates all inits in the outer scope (gensym temporaries); `let*-values`
+/// binds each clause's real variables before evaluating the next init.
+fn desugar_let_values(args: &[Value], sequential: bool) -> Result<Value, String> {
+    let name = if sequential {
+        "let*-values"
+    } else {
+        "let-values"
+    };
+    if args.is_empty() {
+        return Err(format!("{}: malformed", name));
+    }
+    let bindings = proper_list(&args[0]).ok_or_else(|| format!("{}: bad bindings", name))?;
+    let body = args[1..].to_vec();
+    if body.is_empty() {
+        return Err(format!("{}: missing body", name));
+    }
+    let mut parsed: Vec<(Value, Value)> = Vec::new();
+    for b in &bindings {
+        let p = proper_list(b).ok_or_else(|| format!("{}: bad binding", name))?;
+        if p.len() != 2 {
+            return Err(format!("{}: bad binding", name));
+        }
+        parsed.push((p[0].clone(), p[1].clone()));
+    }
+
+    let body_form = vl(vec![vs("begin")]).append_body(body);
+    let mut binds: Vec<(Sym, Sym)> = Vec::new();
+    let mut lam_formals_list: Vec<Value> = Vec::new();
+    for (formals, _) in &parsed {
+        if sequential {
+            lam_formals_list.push(formals.clone());
+        } else {
+            let (tf, bs) = fresh_formals(formals)?;
+            binds.extend(bs);
+            lam_formals_list.push(tf);
+        }
+    }
+
+    let mut inner = if sequential || binds.is_empty() {
+        body_form
+    } else {
+        let let_bindings: Vec<Value> = binds
+            .iter()
+            .map(|(v, t)| vl(vec![Value::Symbol(*v), Value::Symbol(*t)]))
+            .collect();
+        vl(vec![vs("let"), list_from_vec(let_bindings), body_form])
+    };
+    for ((_, init), lam_formals) in parsed.into_iter().zip(lam_formals_list).rev() {
+        inner = vl(vec![
+            vs("call-with-values"),
+            make_lambda_value(Value::Nil, vec![init]),
+            make_lambda_value(lam_formals, vec![inner]),
+        ]);
+    }
+    Ok(inner)
+}
+
+/// `(define-values formals expr)`:
+///
+/// ```scheme
+/// (begin
+///   (define v ...)
+///   (call-with-values (lambda () expr)
+///     (lambda (t ...) (set! v t) ...)))
+/// ```
+///
+/// Spliced into the enclosing body by `prepare_body`, so the inner `define`s
+/// go through the normal internal-definition path (letrec* in R6RS).
+fn desugar_define_values(args: &[Value]) -> Result<Value, String> {
+    if args.len() != 2 {
+        return Err("define-values: malformed".into());
+    }
+    let formals = args[0].clone();
+    let expr = args[1].clone();
+    let (fixed, rest) = parse_params(&formals)?;
+    let mut names: Vec<Sym> = fixed.clone();
+    if let Some(r) = rest {
+        names.push(r);
+    }
+    let mut forms: Vec<Value> = Vec::new();
+    for n in &names {
+        forms.push(vl(vec![vs("define"), Value::Symbol(*n)]));
+    }
+    let (temps, binds) = fresh_formals(&formals)?;
+    let mut sets: Vec<Value> = binds
+        .into_iter()
+        .map(|(v, t)| vl(vec![vs("set!"), Value::Symbol(v), Value::Symbol(t)]))
+        .collect();
+    if sets.is_empty() {
+        // `(define-values () expr)` accepts zero values and defines nothing.
+        sets.push(Value::Unspecified);
+    }
+    forms.push(vl(vec![
+        vs("call-with-values"),
+        make_lambda_value(Value::Nil, vec![expr]),
+        make_lambda_value(temps, sets),
+    ]));
+    Ok(vl(vec![vs("begin")]).append_body(forms))
+}
+
+/// `(case-lambda (formals body ...) ...)`: a dispatch lambda that tries each
+/// clause in order and applies the first one whose arity matches.
+fn desugar_case_lambda(args: &[Value]) -> Result<Value, String> {
+    if args.is_empty() {
+        return Err("case-lambda: needs at least one clause".into());
+    }
+    let rest_sym = gensym("args");
+    let len_sym = gensym("n");
+    let mut clauses: Vec<(Value, Value)> = Vec::new();
+    for clause in args {
+        let (items, tail) =
+            list_to_vec(clause).ok_or_else(|| "case-lambda: bad clause".to_string())?;
+        if !tail.is_nil() || items.is_empty() {
+            return Err("case-lambda: bad clause".into());
+        }
+        let formals = items[0].clone();
+        let body = items[1..].to_vec();
+        if body.is_empty() {
+            return Err("case-lambda: clause needs a body".into());
+        }
+        let (fixed, rest) = parse_params(&formals)?;
+        let n = fixed.len();
+        let cond = if rest.is_some() && fixed.is_empty() {
+            // A bare identifier clause matches any number of arguments.
+            Value::Bool(true)
+        } else if rest.is_some() {
+            vl(vec![
+                vs(">="),
+                Value::Symbol(len_sym),
+                Value::Int(BigInt::from(n)),
+            ])
+        } else {
+            vl(vec![
+                vs("="),
+                Value::Symbol(len_sym),
+                Value::Int(BigInt::from(n)),
+            ])
+        };
+        let apply = vl(vec![
+            vs("apply"),
+            make_lambda_value(formals, body),
+            Value::Symbol(rest_sym),
+        ]);
+        clauses.push((cond, apply));
+    }
+    let mut result = vl(vec![
+        vs("error"),
+        Value::Str(Rc::new(RefCell::new(
+            "case-lambda: no matching clause".to_string(),
+        ))),
+    ]);
+    for (cond, apply) in clauses.into_iter().rev() {
+        result = vl(vec![vs("if"), cond, apply, result]);
+    }
+    let let_form = vl(vec![
+        vs("let"),
+        vl(vec![vl(vec![
+            Value::Symbol(len_sym),
+            vl(vec![vs("length"), Value::Symbol(rest_sym)]),
+        ])]),
+        result,
+    ]);
+    Ok(make_lambda_value(Value::Symbol(rest_sym), vec![let_form]))
 }
 
 fn desugar_let(args: &[Value]) -> Result<Value, String> {

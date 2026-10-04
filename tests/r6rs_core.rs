@@ -14,6 +14,18 @@ fn ev(d: Dialect, src: &str) -> String {
     }
 }
 
+fn ev_err(d: Dialect, src: &str) -> String {
+    let env = standard_env_with(d);
+    match eval_str(src, &env) {
+        Err(e) => e,
+        Ok(v) => panic!(
+            "expected an error for {:?}, got {}",
+            src,
+            write_to_string(&v)
+        ),
+    }
+}
+
 fn r6rs(src: &str) -> String {
     ev(Dialect::R6rs, src)
 }
@@ -63,4 +75,72 @@ fn repl_reads_in_the_dialect_of_its_environment() {
         check_input_with(r"#\x41", Dialect::R5rs),
         InputStatus::Error(_)
     ));
+}
+
+#[test]
+fn when_and_unless() {
+    assert_eq!(r6rs("(when #t 1 2)"), "2");
+    assert_eq!(r6rs("(when #f 1)"), "#<unspecified>");
+    assert_eq!(r6rs("(unless #f 1 2)"), "2");
+    assert_eq!(r6rs("(unless #t 1)"), "#<unspecified>");
+    assert!(ev_err(Dialect::R6rs, "(when #t)").contains("needs a test and a body"));
+}
+
+#[test]
+fn assert_returns_unspecified_or_errors() {
+    assert_eq!(r6rs("(assert #t)"), "#<unspecified>");
+    assert!(ev_err(Dialect::R6rs, "(assert #f)").contains("assertion failed"));
+}
+
+#[test]
+fn case_lambda_dispatches_on_arity() {
+    let src = "(case-lambda (() 'zero) ((x) x) ((x y) (+ x y)) ((x . r) (list x r)))";
+    assert_eq!(r6rs(&format!("({})", src)), "zero");
+    assert_eq!(r6rs(&format!("({} 5)", src)), "5");
+    assert_eq!(r6rs(&format!("({} 5 7)", src)), "12");
+    assert_eq!(r6rs(&format!("({} 1 2 3)", src)), "(1 (2 3))");
+    assert!(
+        ev_err(Dialect::R6rs, "((case-lambda (() 1) ((x) 2)) 1 2)").contains("no matching clause")
+    );
+}
+
+#[test]
+fn let_values_and_let_star_values() {
+    assert_eq!(
+        r6rs("(let-values (((a b) (values 1 2)) ((c) (values 3))) (list a b c))"),
+        "(1 2 3)"
+    );
+    // A single identifier formal receives the list of values.
+    assert_eq!(r6rs("(let-values ((x (values 1 2))) x)"), "(1 2)");
+    // Dotted formals collect the rest.
+    assert_eq!(
+        r6rs("(let-values (((a b . rest) (values 1 2 3 4))) (list a b rest))"),
+        "(1 2 (3 4))"
+    );
+    // let-values inits are evaluated in the outer scope: the second init
+    // sees the outer `a`, not the `a` bound by the first clause.
+    assert_eq!(
+        r6rs("(let ((a 100)) (let-values (((a) (values 1)) ((b) (values a))) b))"),
+        "100"
+    );
+    // let*-values threads each clause's bindings into later inits.
+    assert_eq!(
+        r6rs("(let*-values (((a b) (values 1 2)) ((c) (values (+ a b)))) c)"),
+        "3"
+    );
+}
+
+#[test]
+fn define_values_at_top_level_and_in_bodies() {
+    assert_eq!(r6rs("(define-values (a b) (values 1 2)) (+ a b)"), "3");
+    assert_eq!(r6rs("(define-values x (values 1 2)) x"), "(1 2)");
+    assert_eq!(
+        r6rs("((lambda () (define-values (a b) (values 1 2)) (+ a b)))"),
+        "3"
+    );
+    // Internal define-values participates in letrec* ordering.
+    assert_eq!(
+        r6rs("((lambda () (define-values (a) (values 1)) (define b (+ a 1)) b))"),
+        "2"
+    );
 }
