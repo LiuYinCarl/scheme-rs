@@ -45,6 +45,7 @@
 11.11 Characters/char 2
 11.11 Characters/char 3
 11.11 Characters/char 4
+11.11 Characters/char exn 1
 11.12 Strings/str 1
 11.12 Strings/str 2
 11.12 Strings/str 3
@@ -85,7 +86,10 @@
 11.18 Binding constructs for syntactic keywords/stx 7
 11.19 Macro transformers/mac 1
 11.19 Macro transformers/mac 2
+11.19 Macro transformers/mac 3
 11.19 Macro transformers/mac 4
+11.19 Macro transformers/mac 5
+11.19 Macro transformers/mac 6
 11.2.1 Variable definitions/def 1
 11.2.1 Variable definitions/def 2
 11.2.2 Syntax definitions/stx 1
@@ -247,6 +251,7 @@
 11.7.4.1 Numerical type predicates/num type 7
 11.7.4.1 Numerical type predicates/num type 8
 11.7.4.1 Numerical type predicates/num type 9
+11.7.4.3 Arithmetic operations/
 11.7.4.3 Arithmetic operations/opr 1
 11.7.4.3 Arithmetic operations/opr 10
 11.7.4.3 Arithmetic operations/opr 100
@@ -397,6 +402,7 @@
 11.8 Booleans/bool 9
 11.9 Pairs and lists/for-each 1
 11.9 Pairs and lists/for-each 2
+11.9 Pairs and lists/for-each exn 2
 11.9 Pairs and lists/list 1
 11.9 Pairs and lists/list 10
 11.9 Pairs and lists/list 11
@@ -421,6 +427,7 @@
 11.9 Pairs and lists/map 3
 11.9 Pairs and lists/map 4
 11.9 Pairs and lists/map 5
+11.9 Pairs and lists/map exn 1
 11.9 Pairs and lists/pair 1
 11.9 Pairs and lists/pair 10
 11.9 Pairs and lists/pair 11
@@ -439,7 +446,17 @@
 11.9 Pairs and lists/pair exn 1 
 4.2.4 Identifiers/id 1
 4.2.4 Identifiers/id 10
+4.2.4 Identifiers/id 11
+4.2.4 Identifiers/id 12
+4.2.4 Identifiers/id 13
+4.2.4 Identifiers/id 14
+4.2.4 Identifiers/id 15
+4.2.4 Identifiers/id 16
+4.2.4 Identifiers/id 17
+4.2.4 Identifiers/id 18
+4.2.4 Identifiers/id 19
 4.2.4 Identifiers/id 2
+4.2.4 Identifiers/id 20
 4.2.4 Identifiers/id 3
 4.2.4 Identifiers/id 4
 4.2.4 Identifiers/id 5
@@ -510,6 +527,7 @@
 4.3.5 Abbreviations/abbrev 7
 4.3.5 Abbreviations/abbrev 8
 6.6 Evaluation examples/*
+6.6 Evaluation examples/D800
 6.6 Evaluation examples/atan
 9.1 Primitive expression types/bool
 9.1 Primitive expression types/byte

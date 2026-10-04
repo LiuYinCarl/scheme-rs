@@ -42,6 +42,21 @@ thread_local! {
     static LOADING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Extra library search directories (test/embedding hook).
     static EXTRA_DIRS: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
+    /// Names bound by the standard environment (including the built-in
+    /// prelude). R6RS forbids redefining imported bindings; the check lives
+    /// here so `eval` can consult it without knowing about libraries.
+    static STD_BINDINGS: RefCell<std::collections::HashSet<Sym>> =
+        RefCell::new(std::collections::HashSet::new());
+}
+
+pub fn is_standard_binding(s: Sym) -> bool {
+    STD_BINDINGS.with(|b| b.borrow().contains(&s))
+}
+
+/// Forget the previous environment's standard bindings (called before a new
+/// environment's prelude is evaluated, which redefines those names itself).
+pub fn clear_standard_bindings() {
+    STD_BINDINGS.with(|b| b.borrow_mut().clear());
 }
 
 /// Add a directory searched (first) when resolving a library from disk.
@@ -93,6 +108,18 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
     for (k, t) in env.macros.borrow().iter() {
         exports.insert(*k, Binding::Macro(t.clone()));
     }
+    STD_BINDINGS.with(|b| {
+        let mut b = b.borrow_mut();
+        b.clear();
+        for k in exports.keys() {
+            b.insert(*k);
+        }
+        // Built-in special forms are part of the implicit `(rnrs)` import
+        // too, so they cannot be redefined in R6RS mode.
+        for k in crate::env::KEYWORDS {
+            b.insert(intern(k));
+        }
+    });
     let lib = Rc::new(Library {
         name: "rnrs".to_string(),
         env: env.clone(),

@@ -296,7 +296,7 @@ fn complex_div2(a: &Value, b: &Value) -> Result<Value, String> {
         let (b1, b2) = pair_inexact(b);
         let den = b1 * b1 + b2 * b2;
         if den == 0.0 {
-            return Err("/: division by zero".into());
+            return Err(crate::error::tag("assertion", "/: division by zero"));
         }
         Ok(make_complex(
             Value::Real((a1 * b1 + a2 * b2) / den),
@@ -311,7 +311,7 @@ fn complex_div2(a: &Value, b: &Value) -> Result<Value, String> {
         let b2 = exact_rat(&b2).ok_or_else(|| "/: not a number".to_string())?;
         let den = &b1 * &b1 + &b2 * &b2;
         if den.is_zero() {
-            return Err("/: division by zero".into());
+            return Err(crate::error::tag("assertion", "/: division by zero"));
         }
         Ok(make_complex(
             norm((&a1 * &b1 + &a2 * &b2) / &den),
@@ -443,7 +443,7 @@ pub fn div(args: &[Value]) -> Result<Value, String> {
     let divide = |s: BigRational, a: &Value| -> Result<BigRational, String> {
         let d = want_exact("/", a)?;
         if d.is_zero() {
-            return Err("/: division by zero".into());
+            return Err(crate::error::tag("assertion", "/: division by zero"));
         }
         Ok(s / d)
     };
@@ -540,7 +540,7 @@ pub fn quotient(args: &[Value]) -> Result<Value, String> {
     let (a, ia) = want_integer("quotient", &args[0])?;
     let (b, ib) = want_integer("quotient", &args[1])?;
     if b.is_zero() {
-        return Err("quotient: division by zero".into());
+        return Err(crate::error::tag("assertion", "quotient: division by zero"));
     }
     Ok(int_result(a / b, ia || ib))
 }
@@ -549,7 +549,10 @@ pub fn remainder(args: &[Value]) -> Result<Value, String> {
     let (a, ia) = want_integer("remainder", &args[0])?;
     let (b, ib) = want_integer("remainder", &args[1])?;
     if b.is_zero() {
-        return Err("remainder: division by zero".into());
+        return Err(crate::error::tag(
+            "assertion",
+            "remainder: division by zero",
+        ));
     }
     Ok(int_result(a % b, ia || ib))
 }
@@ -558,7 +561,7 @@ pub fn modulo(args: &[Value]) -> Result<Value, String> {
     let (a, ia) = want_integer("modulo", &args[0])?;
     let (b, ib) = want_integer("modulo", &args[1])?;
     if b.is_zero() {
-        return Err("modulo: division by zero".into());
+        return Err(crate::error::tag("assertion", "modulo: division by zero"));
     }
     let r = &a % &b;
     // result has the sign of the divisor
@@ -797,7 +800,7 @@ pub fn expt(args: &[Value]) -> Result<Value, String> {
             if neg {
                 // (expt 0 -1)：0 的负指数幂等价于除以零
                 if r.is_zero() {
-                    return Err("expt: division by zero".into());
+                    return Err(crate::error::tag("assertion", "expt: division by zero"));
                 }
                 return Ok(norm(BigRational::one() / r));
             }

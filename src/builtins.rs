@@ -328,6 +328,7 @@ pub const PRIMITIVES: &[&str] = &[
     "not",
     "boolean?",
     "unspecified?",
+    "make-variable-transformer",
     // extensions（非 R5RS，见 docs/extensions.md）
     "runtime",
     "current-milliseconds",
@@ -383,10 +384,14 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in crate::conditions::NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
+    for name in crate::syntax_case::NAMES {
+        env.define(intern(name), Value::Primitive(name));
+    }
     // Install the environment as the global one *before* evaluating the
     // embedded Scheme prelude: error routing reaches for it.
     GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     crate::records::reset();
+    crate::library::clear_standard_bindings();
     crate::prelude::install(&env);
     crate::library::install_standard_libraries(&env);
     env
@@ -999,7 +1004,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                         cur = d;
                     }
                     Value::Nil => return ret(Value::Bool(false)),
-                    _ => return Err(format!("{}: improper list", name)),
+                    _ => return Err(assert_err(format!("{}: improper list", name))),
                 }
             }
         }
@@ -1031,7 +1036,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                         cur = d;
                     }
                     Value::Nil => return ret(Value::Bool(false)),
-                    _ => return Err(format!("{}: improper list", name)),
+                    _ => return Err(assert_err(format!("{}: improper list", name))),
                 }
             }
         }
@@ -1107,7 +1112,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let n = want_usize_as(name, "bad code point", &args[0])?;
             match u32::try_from(n).ok().and_then(char::from_u32) {
                 Some(c) => ret(Value::Char(c)),
-                None => Err("integer->char: bad code point".into()),
+                None => Err(assert_err("integer->char: bad code point")),
             }
         }
         "char-upcase" => {
@@ -1775,6 +1780,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 1)?;
             ret(boolv(matches!(args[0], Value::Unspecified)))
         }
+        "make-variable-transformer" => {
+            arity(name, &args, 1)?;
+            ret(Value::VariableTransformer(Rc::new(args[0].clone())))
+        }
 
         // ---- extensions（非 R5RS，见 docs/extensions.md）
         "runtime" => {
@@ -1944,6 +1953,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         other if crate::conditions::is_primitive(other) => {
             ret(crate::conditions::dispatch(other, &args)?)
+        }
+        other if crate::syntax_case::is_primitive(other) => {
+            ret(crate::syntax_case::dispatch(other, &args)?)
         }
         other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),

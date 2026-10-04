@@ -2,10 +2,13 @@
 
 (define (%%merge-sort less? lst)
   (define (merge a b)
-    (cond ((null? a) b)
-          ((null? b) a)
-          ((less? (car b) (car a)) (cons (car b) (merge a (cdr b))))
-          (else (cons (car a) (merge (cdr a) b)))))
+    (if (null? a)
+        b
+        (if (null? b)
+            a
+            (if (less? (car b) (car a))
+                (cons (car b) (merge a (cdr b)))
+                (cons (car a) (merge (cdr a) b))))))
   (define (split lst)
     (let loop ((slow lst) (fast (cdr lst)) (left '()))
       (if (or (null? fast) (null? (cdr fast)))

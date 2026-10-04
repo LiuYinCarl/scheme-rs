@@ -284,13 +284,36 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 
 验收：`r6rs-lib.scm` 第 8 章通过。
 
-### P9 `syntax-case`
+### P9 `syntax-case`（进行中）
 
 - 语法对象/wrap，`syntax`/`quasisyntax`/`unsyntax`、
   `identifier-syntax`、`syntax-violation`；
 - 现有 `syntax-rules` 保持兼容（可建立在同一语法对象之上）。
 
 验收：`r6rs-more.scm` 的卫生/`syntax-case` 段通过。
+
+已完成（`src/syntax_case.rs` + `src/eval.rs`/`src/syntax_rules.rs`）：
+
+- 语法对象 `Value::Syntax`（datum + 词法环境 + 模式匹配树）；
+- `define-syntax` 支持**过程型 transformer**：展开时把宏用法包成语法对象交给
+  过程，用 `MacroExpand` 帧接收返回的语法对象并继续求值；`syntax-case`
+  用 `SyntaxCase`/`SyntaxFender` 帧求值输入、匹配（含字面量、`_`、ellipsis、
+  **3 元 fender 子句**、点对 pattern）并在绑定模式变量的子环境中求值输出；
+- `syntax` 模板展开（模式变量替换 + 其余标识符按当前环境重命名，保持卫生；
+  ellipsis 按匹配树迭代）、`with-syntax`、`syntax->datum`、`datum->syntax`、
+  `identifier?`、`free-identifier=?`、`bound-identifier=?`、
+  `generate-temporaries`；
+- **标识符宏**：在表达式位置（裸符号）也会展开；`identifier-syntax`（一元与
+  `set!` 二元形式）、`make-variable-transformer` 与 `set!` 的变量 transformer
+  分派；
+- R6RS 模式下禁止重定义导入绑定（`define`/`define-syntax`），这既更符合
+  报告，也避免用户重定义 `let`/`cond`/`case` 污染标准过程。
+
+已知限制：
+
+- 模式变量**逃出**其 `syntax-case` 作用域时（报告要求语法违规）我们按普通
+  模板标识符处理，不报错（`r6rs-more` 的 `patvar out of context` 用例）；
+- `syntax-rules` 的 SRFI-149 式扩展（同层多个 ellipsis）未支持。
 
 ### P10 收尾
 
@@ -333,5 +356,5 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 未开始 | |
-| P9 `syntax-case` | 未开始 | |
+| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/identifier-syntax 完成；余边缘语义 |
 | P10 收尾 | 未开始 | |

@@ -110,8 +110,13 @@
 11.4 Exact bitwise arithmetic/bit 8
 11.4 Exact bitwise arithmetic/bit 9
 12.4 Parsing input and producing output/
+12.4 Parsing input and producing output/sc 1
+12.4 Parsing input and producing output/sc 2
+12.4 Parsing input and producing output/sc 3
+12.4 Parsing input and producing output/sc 4
 12.4 Parsing input and producing output/sc exn 1
 12.4 Parsing input and producing output/sc exn 2
+12.6 Syntax-object and datum conversions/sc cnv 1
 13.2 Procedures/ht 1
 2.2 General operations/bv 1
 2.3 Operations on bytes and octets/bv 2

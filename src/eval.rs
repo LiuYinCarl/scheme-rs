@@ -288,6 +288,31 @@ pub enum ContKind {
     },
     /// quasiquote 模板构造：列表结果转回向量（须仍是 proper list）。
     QuasiVec,
+    /// R6RS procedure transformer: resume with the expanded syntax object.
+    MacroExpand {
+        env: Rc<Env>,
+    },
+    /// `(syntax-case expr (literal ...) (pattern output) ...)`: the input
+    /// expression has been evaluated; match it against the clauses.
+    SyntaxCase {
+        literals: Vec<Sym>,
+        clauses: Vec<(Value, Option<Value>, Value)>,
+        env: Rc<Env>,
+    },
+    /// `(define-syntax name <expression>)` with a procedure transformer.
+    DefineSyntaxProc {
+        name: Sym,
+        env: Rc<Env>,
+    },
+    /// A `syntax-case` clause fender was evaluated; `value` is its result.
+    SyntaxFender {
+        input: Value,
+        use_env: Rc<Env>,
+        literals: Vec<Sym>,
+        clauses: Vec<(Value, Option<Value>, Value)>,
+        out: Value,
+        env: Rc<Env>,
+    },
 }
 
 pub enum State {
@@ -454,6 +479,10 @@ fn frame_label(kind: &ContKind) -> String {
         ContKind::QuasiCdr { .. } => "quasiquote: pair rest".into(),
         ContKind::QuasiWrap { .. } => "quasiquote: nested".into(),
         ContKind::QuasiVec => "quasiquote: vector".into(),
+        ContKind::MacroExpand { .. } => "macro expansion".into(),
+        ContKind::SyntaxCase { .. } => "syntax-case".into(),
+        ContKind::DefineSyntaxProc { .. } => "define-syntax".into(),
+        ContKind::SyntaxFender { .. } => "syntax-case fender".into(),
     }
 }
 
@@ -481,19 +510,28 @@ fn print_trace(cont: &Cont) {
 
 fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, String> {
     match &expr {
-        Value::Symbol(s) => match lookup_var(&env, *s) {
-            Some(loc) => Ok(State::Return(loc.borrow().clone())),
-            None => Err(crate::error::tag("syntax", crate::value::unbound_msg(*s))),
+        Value::Symbol(s) => match resolve(&env, *s) {
+            Meaning::Var(loc) => Ok(State::Return(loc.borrow().clone())),
+            // R6RS identifier macros (`identifier-syntax`) are procedure
+            // transformers and expand in expression position too. A plain
+            // `syntax-rules` macro name used as an expression stays an error
+            // (R6RS calls it a syntax violation; R5RS has no identifier
+            // macros at all).
+            Meaning::Macro(t) if t.procedure.is_some() => expand_macro(m, t, &expr, env),
+            // A `syntax-rules` macro name is not a variable, so using it as an
+            // expression is an unbound-variable (syntax) error, as before.
+            Meaning::Macro(_) => Err(crate::error::tag("syntax", crate::value::unbound_msg(*s))),
+            Meaning::Keyword(_) => Err(crate::error::tag(
+                "syntax",
+                format!("keyword used as an expression: {}", sym_str(*s)),
+            )),
+            Meaning::Unbound => Err(crate::error::tag("syntax", crate::value::unbound_msg(*s))),
         },
         Value::Pair(p) => {
             let head = p.borrow().0.clone();
             if let Value::Symbol(s) = &head {
                 match resolve(&env, *s) {
-                    Meaning::Macro(t) => {
-                        let out = syntax_rules::expand(&t, &expr, &env)
-                            .map_err(|e| crate::error::tag("syntax", e))?;
-                        Ok(State::Eval(out, env))
-                    }
+                    Meaning::Macro(t) => expand_macro(m, t, &expr, env),
                     Meaning::Keyword(k) => special(m, k, &expr, env),
                     Meaning::Var(_) => combination(m, &expr, env),
                     Meaning::Unbound => {
@@ -505,6 +543,30 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, String
             }
         }
         _ => Ok(State::Return(expr.clone())),
+    }
+}
+
+/// Expand one macro use. Syntax-rules transformers expand statically;
+/// procedure transformers (R6RS syntax-case) are applied to the use as a
+/// syntax object, with a frame that evaluates the returned expansion.
+fn expand_macro(
+    m: &mut Machine,
+    t: Rc<syntax_rules::Transformer>,
+    form: &Value,
+    env: Rc<Env>,
+) -> Result<State, String> {
+    if let Some(proc) = &t.procedure {
+        let stx = Value::Syntax(Rc::new(crate::value::SyntaxObj {
+            datum: form.clone(),
+            env: env.clone(),
+            multi: None,
+        }));
+        m.push(ContKind::MacroExpand { env: env.clone() });
+        Ok(State::Apply(proc.clone(), vec![stx]))
+    } else {
+        let out =
+            syntax_rules::expand(&t, form, &env).map_err(|e| crate::error::tag("syntax", e))?;
+        Ok(State::Eval(out, env))
     }
 }
 
@@ -809,7 +871,104 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
             let items = proper_list(&v).ok_or_else(|| "bad vector quasiquote".to_string())?;
             Ok(State::Return(Value::Vector(Rc::new(RefCell::new(items)))))
         }
+        ContKind::MacroExpand { env } => {
+            // A procedure transformer returned its expansion (a syntax
+            // object); evaluate the datum it carries.
+            let datum = crate::syntax_case::datum_of(&v);
+            Ok(State::Eval(datum, env))
+        }
+        ContKind::SyntaxCase {
+            literals,
+            clauses,
+            env,
+        } => {
+            let (input, use_env) = match &v {
+                Value::Syntax(s) => (s.datum.clone(), s.env.clone()),
+                other => (other.clone(), env.clone()),
+            };
+            try_syntax_clauses(m, &v, &input, &use_env, &literals, &clauses, &env)
+        }
+        ContKind::DefineSyntaxProc { name, env } => {
+            match &v {
+                Value::VariableTransformer(inner) => env.define_macro(
+                    name,
+                    syntax_rules::procedure_transformer((**inner).clone(), &env, true),
+                ),
+                _ => env.define_macro(name, syntax_rules::procedure_transformer(v, &env, false)),
+            }
+            Ok(State::Return(Value::Unspecified))
+        }
+        ContKind::SyntaxFender {
+            input,
+            use_env,
+            literals,
+            clauses,
+            out,
+            env,
+        } => {
+            if v.is_truthy() {
+                Ok(State::Eval(out, env))
+            } else {
+                let display = input.clone();
+                try_syntax_clauses(m, &display, &input, &use_env, &literals, &clauses, &env)
+            }
+        }
     }
+}
+
+/// Try `syntax-case` clauses in order, binding pattern variables and
+/// evaluating a fender when the clause has the 3-element form.
+#[allow(clippy::too_many_arguments)]
+fn try_syntax_clauses(
+    m: &mut Machine,
+    display: &Value,
+    input: &Value,
+    use_env: &Rc<Env>,
+    literals: &[Sym],
+    clauses: &[(Value, Option<Value>, Value)],
+    env: &Rc<Env>,
+) -> Result<State, String> {
+    for (i, (pat, fender, out)) in clauses.iter().enumerate() {
+        if let Some(bindings) = syntax_rules::match_pattern(pat, input, literals, env, use_env) {
+            let e2 = Env::new(Some(env.clone()));
+            for (name, tree) in bindings {
+                let datum = match tree.as_ref() {
+                    syntax_rules::MatchTree::One(v) => v.clone(),
+                    syntax_rules::MatchTree::Many(_) => Value::Nil,
+                };
+                e2.define(
+                    name,
+                    Value::Syntax(Rc::new(crate::value::SyntaxObj {
+                        datum,
+                        env: use_env.clone(),
+                        multi: Some(tree.clone()),
+                    })),
+                );
+            }
+            return match fender {
+                Some(f) => {
+                    let rest = clauses[i + 1..].to_vec();
+                    m.push(ContKind::SyntaxFender {
+                        input: input.clone(),
+                        use_env: use_env.clone(),
+                        literals: literals.to_vec(),
+                        clauses: rest,
+                        out: out.clone(),
+                        env: e2.clone(),
+                    });
+                    Ok(State::Eval(f.clone(), e2))
+                }
+                None => Ok(State::Eval(out.clone(), e2)),
+            };
+        }
+    }
+    Err(crate::error::tag(
+        "syntax",
+        format!(
+            "syntax-case: no matching clause for {}",
+            write_to_string(display)
+        ),
+    ))
 }
 
 fn advance_map(
@@ -830,7 +989,10 @@ fn advance_map(
             Value::Nil => saw_end = true,
             Value::Pair(p) => {
                 if saw_end {
-                    return Err(format!("{}: lists must have the same length", name));
+                    return Err(crate::error::tag(
+                        "assertion",
+                        format!("{}: lists must have the same length", name),
+                    ));
                 }
                 let (a, d) = {
                     let b = p.borrow();
@@ -844,7 +1006,10 @@ fn advance_map(
     }
     if saw_end {
         if !cars.is_empty() {
-            return Err(format!("{}: lists must have the same length", name));
+            return Err(crate::error::tag(
+                "assertion",
+                format!("{}: lists must have the same length", name),
+            ));
         }
         return Ok(State::Return(if is_map {
             list_from_vec(collected)
@@ -1042,6 +1207,11 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
             if let Value::Symbol(s) = head {
                 match resolve(env, s) {
                     Meaning::Macro(t) => {
+                        if t.procedure.is_some() {
+                            // Procedure transformers need the machine; leave
+                            // the form for runtime evaluation.
+                            break;
+                        }
                         forms[i] = syntax_rules::expand(&t, &f, env)
                             .map_err(|e| crate::error::tag("syntax", e))?;
                         action_taken = true;
@@ -1241,6 +1411,140 @@ fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), String> {
     Ok(())
 }
 
+/// `(syntax-rules ...)` (possibly reached through a renamed identifier).
+fn is_syntax_rules_spec(v: &Value) -> bool {
+    matches!(v, Value::Pair(p)
+        if matches!(&p.borrow().0, Value::Symbol(s) if sym_str(crate::value::root_symbol(*s)) == "syntax-rules"))
+}
+
+/// R6RS forbids redefining a binding imported from a library. The standard
+/// environment is an implicit `(import (rnrs))`, so its names are protected
+/// in R6RS mode (R5RS keeps the historical "redefinition mutates the binding"
+/// behavior).
+fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<(), String> {
+    if env.dialect().is_r6rs() && crate::library::is_standard_binding(name) {
+        return Err(crate::error::tag(
+            "syntax",
+            format!(
+                "{}: cannot redefine imported binding: {}",
+                what,
+                sym_str(name)
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// `(with-syntax ((pattern expr) ...) body ...)` is nested `syntax-case`.
+fn desugar_with_syntax(args: &[Value]) -> Result<Value, String> {
+    if args.is_empty() {
+        return Err("with-syntax: malformed".into());
+    }
+    let bindings = proper_list(&args[0]).ok_or_else(|| "with-syntax: bad bindings".to_string())?;
+    let body = args[1..].to_vec();
+    let mut form = vl(vec![vs("let"), Value::Nil]).append_body(body);
+    for b in bindings.iter().rev() {
+        let p = proper_list(b).ok_or_else(|| "with-syntax: bad binding".to_string())?;
+        if p.len() != 2 {
+            return Err("with-syntax: bad binding".into());
+        }
+        form = vl(vec![
+            vs("syntax-case"),
+            p[1].clone(),
+            Value::Nil,
+            vl(vec![p[0].clone(), form]),
+        ]);
+    }
+    Ok(form)
+}
+
+/// R6RS `identifier-syntax` (11.19): expands to a procedure transformer (the
+/// two-operand form wraps it in `make-variable-transformer` so `set!` is
+/// handled).
+fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
+    let x = gensym("stx");
+    let id = gensym("id");
+    let rest = gensym("rest");
+    match args.len() {
+        1 => {
+            let e = args[0].clone();
+            let reference = vl(vec![
+                Value::Symbol(id),
+                vl(vec![
+                    vs("identifier?"),
+                    vl(vec![vs("syntax"), Value::Symbol(id)]),
+                ]),
+                vl(vec![vs("syntax"), e.clone()]),
+            ]);
+            let operator = vl(vec![
+                vl(vec![vs("_"), Value::Symbol(rest), vs("...")]),
+                vl(vec![
+                    vs("syntax"),
+                    vl(vec![e, Value::Symbol(rest), vs("...")]),
+                ]),
+            ]);
+            let sc = vl(vec![
+                vs("syntax-case"),
+                Value::Symbol(x),
+                Value::Nil,
+                reference,
+                operator,
+            ]);
+            Ok(vl(vec![vs("lambda"), vl(vec![Value::Symbol(x)]), sc]))
+        }
+        2 => {
+            let spec1 = proper_list(&args[0])
+                .ok_or_else(|| "identifier-syntax: bad reference spec".to_string())?;
+            if spec1.len() != 2 {
+                return Err("identifier-syntax: bad reference spec".into());
+            }
+            let user_id = spec1[0].clone();
+            let exp1 = spec1[1].clone();
+            let spec2 = proper_list(&args[1])
+                .ok_or_else(|| "identifier-syntax: bad set! spec".to_string())?;
+            if spec2.len() != 2 {
+                return Err("identifier-syntax: bad set! spec".into());
+            }
+            let set_pat = proper_list(&spec2[0])
+                .ok_or_else(|| "identifier-syntax: bad set! pattern".to_string())?;
+            if set_pat.len() != 3 {
+                return Err("identifier-syntax: bad set! pattern".into());
+            }
+            let exp2 = spec2[1].clone();
+            let set_clause = vl(vec![
+                vl(vec![vs("set!"), set_pat[1].clone(), set_pat[2].clone()]),
+                vl(vec![vs("syntax"), exp2]),
+            ]);
+            let operator = vl(vec![
+                vl(vec![user_id, Value::Symbol(rest), vs("...")]),
+                vl(vec![
+                    vs("syntax"),
+                    vl(vec![exp1.clone(), Value::Symbol(rest), vs("...")]),
+                ]),
+            ]);
+            let reference = vl(vec![
+                Value::Symbol(id),
+                vl(vec![
+                    vs("identifier?"),
+                    vl(vec![vs("syntax"), Value::Symbol(id)]),
+                ]),
+                vl(vec![vs("syntax"), exp1]),
+            ]);
+            let sc = vl(vec![
+                vs("syntax-case"),
+                Value::Symbol(x),
+                vl(vec![vs("set!")]),
+                set_clause,
+                operator,
+                reference,
+            ]);
+            let lam = vl(vec![vs("lambda"), vl(vec![Value::Symbol(x)]), sc]);
+            Ok(vl(vec![vs("make-variable-transformer"), lam]))
+        }
+        _ => Err("identifier-syntax: malformed".into()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Special forms
 
@@ -1296,6 +1600,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
         }
         "define" => {
             let (name, rhs) = parse_define(&args)?;
+            forbid_redefining_standard(&env, name, "define")?;
             m.push(ContKind::Define {
                 name,
                 env: env.clone(),
@@ -1310,6 +1615,20 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 Value::Symbol(s) => *s,
                 _ => return Err("set!: not an identifier".into()),
             };
+            // A variable transformer handles the whole `(set! id val)` form.
+            if let Meaning::Macro(t) = resolve(&env, name) {
+                if t.variable {
+                    if let Some(proc) = &t.procedure {
+                        let stx = Value::Syntax(Rc::new(crate::value::SyntaxObj {
+                            datum: expr.clone(),
+                            env: env.clone(),
+                            multi: None,
+                        }));
+                        m.push(ContKind::MacroExpand { env: env.clone() });
+                        return Ok(State::Apply(proc.clone(), vec![stx]));
+                    }
+                }
+            }
             m.push(ContKind::Set {
                 name,
                 env: env.clone(),
@@ -1443,7 +1762,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             Ok(State::Eval(d, env))
         }
         "guard" => {
-            let d = desugar_guard(&args)?;
+            let d = desugar_guard(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "do" => {
@@ -1470,8 +1789,82 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             kick_quasi(m, &args[0], 1, &env)
         }
         "define-syntax" => {
-            do_define_syntax(&args, &env)?;
-            Ok(State::Return(Value::Unspecified))
+            if args.len() != 2 {
+                return Err("define-syntax: malformed".into());
+            }
+            let name = match &args[0] {
+                Value::Symbol(s) => *s,
+                _ => return Err("define-syntax: name must be identifier".into()),
+            };
+            forbid_redefining_standard(&env, name, "define-syntax")?;
+            if is_syntax_rules_spec(&args[1]) {
+                do_define_syntax(&args, &env)?;
+                Ok(State::Return(Value::Unspecified))
+            } else {
+                // R6RS: a procedure transformer; evaluate the expression and
+                // install the resulting procedure.
+                m.push(ContKind::DefineSyntaxProc {
+                    name,
+                    env: env.clone(),
+                });
+                Ok(State::Eval(args[1].clone(), env))
+            }
+        }
+        "syntax" => {
+            if args.len() != 1 {
+                return Err("syntax: malformed".into());
+            }
+            let expanded = crate::syntax_case::expand_template(&args[0], &env)?;
+            Ok(State::Return(match expanded {
+                // A bare pattern variable already *is* a syntax object with
+                // its use-site context; keep it rather than re-wrapping.
+                Value::Syntax(_) => expanded,
+                other => Value::Syntax(Rc::new(crate::value::SyntaxObj {
+                    datum: other,
+                    env,
+                    multi: None,
+                })),
+            }))
+        }
+        "syntax-case" => {
+            if args.len() < 2 {
+                return Err("syntax-case: malformed".into());
+            }
+            let literals =
+                proper_list(&args[1]).ok_or_else(|| "syntax-case: bad literal list".to_string())?;
+            let literals: Vec<Sym> = literals
+                .iter()
+                .map(|l| match l {
+                    Value::Symbol(s) => Ok(*s),
+                    _ => Err("syntax-case: literal must be an identifier".to_string()),
+                })
+                .collect::<Result<_, _>>()?;
+            let mut clauses = Vec::new();
+            for c in &args[2..] {
+                let p = proper_list(c).ok_or_else(|| "syntax-case: bad clause".to_string())?;
+                match p.len() {
+                    2 => clauses.push((p[0].clone(), None, p[1].clone())),
+                    3 => clauses.push((p[0].clone(), Some(p[1].clone()), p[2].clone())),
+                    _ => return Err(
+                        "syntax-case: clause must be (pattern output) or (pattern fender output)"
+                            .into(),
+                    ),
+                }
+            }
+            m.push(ContKind::SyntaxCase {
+                literals,
+                clauses,
+                env: env.clone(),
+            });
+            Ok(State::Eval(args[0].clone(), env))
+        }
+        "with-syntax" => {
+            let d = desugar_with_syntax(&args)?;
+            Ok(State::Eval(d, env))
+        }
+        "identifier-syntax" => {
+            let d = desugar_identifier_syntax(&args)?;
+            Ok(State::Eval(d, env))
         }
         "let-syntax" => let_syntax(m, &args, env, false),
         "letrec-syntax" => let_syntax(m, &args, env, true),
@@ -1860,7 +2253,7 @@ fn desugar_define_enumeration(args: &[Value]) -> Result<Value, String> {
 /// the guard's continuation with a thunk that evaluates the clauses; if no
 /// clause matches, `(handler-k condition)` makes the handler return, which the
 /// non-continuable `raise` turns into a re-raise with the outer handlers.
-fn desugar_guard(args: &[Value]) -> Result<Value, String> {
+fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.is_empty() {
         return Err("guard: malformed".into());
     }
@@ -1894,7 +2287,9 @@ fn desugar_guard(args: &[Value]) -> Result<Value, String> {
             vl(vec![Value::Symbol(hk), Value::Symbol(c)]),
         ]));
     }
-    let cond_form = list_from_vec(cond_items);
+    // Desugar the clauses to `if`s here: the guard's clause dispatch must not
+    // go through the (user-rebindable) `cond` binding.
+    let cond_form = desugar_cond(&cond_items[1..], env)?;
     let clauses_thunk = vl(vec![
         vs("lambda"),
         Value::Nil,
@@ -2479,9 +2874,11 @@ pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, String> {
                 if let Value::Symbol(s) = head {
                     match resolve(env, s) {
                         Meaning::Macro(t) => {
-                            f = syntax_rules::expand(&t, &f, env)
-                                .map_err(|e| crate::error::tag("syntax", e))?;
-                            done = false;
+                            if t.procedure.is_none() {
+                                f = syntax_rules::expand(&t, &f, env)
+                                    .map_err(|e| crate::error::tag("syntax", e))?;
+                                done = false;
+                            }
                         }
                         Meaning::Keyword(k) if sym_str(k) == "begin" => {
                             let cdr = p.borrow().1.clone();

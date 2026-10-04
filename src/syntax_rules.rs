@@ -9,7 +9,7 @@
 //!    free-identifier=? 比较（看绑定而不是名字），`_` 匹配一切，
 //!    其余 datum 模式按 equal? 比较（R5RS 4.3.2）。
 //! 2. ellipsis：模式里 `x ...` 表示 x 可重复，匹配结果是每层 ellipsis
-//!    套一层的 Match::Many 树；零次重复也必须把模式变量绑定为空序列
+//!    套一层的 MatchTree::Many 树；零次重复也必须把模式变量绑定为空序列
 //!    （否则模板里的 `x ...` 会找不到变量）。模板里 `x ...`（可多个
 //!    ellipsis 叠加以对应嵌套深度）按同一索引迭代展开。
 //! 3. 模板展开（expand_tmpl）：模式变量原样替换；其余标识符是"宏引入
@@ -39,19 +39,28 @@ pub struct Transformer {
     pub literals: Vec<Sym>,
     pub rules: Vec<(Value, Value)>,
     pub def_env: Rc<Env>,
+    /// R6RS procedure transformer (`(define-syntax name (lambda (stx) ...))`):
+    /// when set, `rules` is empty and expansion applies this procedure to the
+    /// macro use as a syntax object.
+    pub procedure: Option<Value>,
+    /// A variable transformer (created by `make-variable-transformer`) is
+    /// additionally applied to `(set! id val)` forms.
+    pub variable: bool,
     /// `_` 的 intern 缓存：匹配热路径上不再每次哈希字符串。
     underscore: Sym,
 }
 
 #[derive(Clone)]
-enum Match {
+pub enum MatchTree {
     One(Value),
     /// 每层 ellipsis 套一层；子节点用 Rc 共享，expand_ell 按索引投影时
     /// 只复制指针，避免每轮迭代深拷贝整棵 Match 树。
-    Many(Vec<Rc<Match>>),
+    Many(Vec<Rc<MatchTree>>),
 }
 
-type Bindings = HashMap<Sym, Rc<Match>>;
+type Bindings = HashMap<Sym, Rc<MatchTree>>;
+/// Public alias for pattern-variable bindings (used by `syntax-case`).
+pub type MatchBindings = HashMap<Sym, Rc<MatchTree>>;
 
 /// 模式匹配的只读上下文：使用处环境 + 生效的 ellipsis 标识符。
 struct MatchCtx<'a> {
@@ -107,6 +116,8 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
         literals,
         rules,
         def_env: def_env.clone(),
+        procedure: None,
+        variable: false,
         underscore,
     });
     // 定义期校验每条 pattern，非法 pattern 在此明确报错
@@ -171,7 +182,7 @@ impl Transformer {
                     }
                     return false;
                 }
-                b.insert(*s, Rc::new(Match::One(form.clone())));
+                b.insert(*s, Rc::new(MatchTree::One(form.clone())));
                 true
             }
             Value::Nil => matches!(form, Value::Nil),
@@ -246,7 +257,7 @@ impl Transformer {
                 }
             }
             for k in keys {
-                let collected: Vec<Rc<Match>> = reps
+                let collected: Vec<Rc<MatchTree>> = reps
                     .iter()
                     .map(|bi| {
                         // 同一子模式每次重复绑定同一组模式变量（匹配过程对
@@ -257,7 +268,7 @@ impl Transformer {
                             .expect("match_seq: every repetition binds the same pattern variables")
                     })
                     .collect();
-                b.insert(k, Rc::new(Match::Many(collected)));
+                b.insert(k, Rc::new(MatchTree::Many(collected)));
             }
             for (j, ap) in after.iter().enumerate() {
                 if !self.match_pat(ap, &forms[pos + n_rep + j], b, ctx) {
@@ -266,7 +277,13 @@ impl Transformer {
             }
             self.match_pat(rest_pat, rest_form, b, ctx)
         } else {
-            if forms.len() != pats.len() {
+            // A proper pattern requires exactly as many forms; a dotted
+            // pattern binds the remaining forms (plus the improper tail) to
+            // the rest pattern.
+            if forms.len() < pats.len() {
+                return false;
+            }
+            if rest_pat.is_nil() && forms.len() != pats.len() {
                 return false;
             }
             for (p, f) in pats.iter().zip(forms.iter()) {
@@ -274,7 +291,11 @@ impl Transformer {
                     return false;
                 }
             }
-            self.match_pat(rest_pat, rest_form, b, ctx)
+            let mut tail = rest_form.clone();
+            for f in forms[pats.len()..].iter().rev() {
+                tail = cons(f.clone(), tail);
+            }
+            self.match_pat(rest_pat, &tail, b, ctx)
         }
     }
 
@@ -415,8 +436,8 @@ impl<'a> Expander<'a> {
             Value::Symbol(s) => {
                 if let Some(m) = b.get(s) {
                     return match m.as_ref() {
-                        Match::One(v) => Ok(v.clone()),
-                        Match::Many(_) => Err(format!(
+                        MatchTree::One(v) => Ok(v.clone()),
+                        MatchTree::Many(_) => Err(format!(
                             "syntax-rules: missing ellipsis for {}",
                             sym_str(*s)
                         )),
@@ -536,7 +557,7 @@ impl<'a> Expander<'a> {
             ));
         }
         let n = match b.get(&vars[0]).map(|m| m.as_ref()) {
-            Some(Match::Many(v)) => v.len(),
+            Some(MatchTree::Many(v)) => v.len(),
             _ => 0,
         };
         // 参与本层迭代的只有该模板项实际使用的 ellipsis 变量；要求它们
@@ -544,7 +565,7 @@ impl<'a> Expander<'a> {
         // 其它的绑定（比如长度不同的另一组模式变量）原样透传，不参与
         // 本层下降——否则会对无关绑定按索引取值而误报长度不匹配。
         for var in &vars {
-            if let Some(Match::Many(v)) = b.get(var).map(|m| m.as_ref()) {
+            if let Some(MatchTree::Many(v)) = b.get(var).map(|m| m.as_ref()) {
                 if v.len() != n {
                     return Err("syntax-rules: ellipsis length mismatch".to_string());
                 }
@@ -558,7 +579,7 @@ impl<'a> Expander<'a> {
             for (key, m) in b {
                 let nm = if seen.contains(key) {
                     match m.as_ref() {
-                        Match::Many(v) => v
+                        MatchTree::Many(v) => v
                             .get(i)
                             .cloned()
                             .ok_or_else(|| "syntax-rules: ellipsis length mismatch".to_string())?,
@@ -579,11 +600,11 @@ impl<'a> Expander<'a> {
     }
 }
 
-/// Collect symbols in `v` that are bound to Match::Many in `b`.
+/// Collect symbols in `v` that are bound to MatchTree::Many in `b`.
 fn collect_ell_vars(v: &Value, b: &Bindings, vars: &mut Vec<Sym>, seen: &mut HashSet<Sym>) {
     match v {
         Value::Symbol(s) => {
-            if matches!(b.get(s).map(|m| m.as_ref()), Some(Match::Many(_))) && seen.insert(*s) {
+            if matches!(b.get(s).map(|m| m.as_ref()), Some(MatchTree::Many(_))) && seen.insert(*s) {
                 vars.push(*s);
             }
         }
@@ -621,4 +642,50 @@ pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Va
         "syntax-rules: no matching clause for {}",
         write_to_string(form)
     ))
+}
+
+/// Build a procedure transformer (R6RS `(define-syntax name <expression>)`
+/// where the expression evaluates to a procedure). Expansion applies the
+/// procedure to the macro use wrapped as a syntax object.
+pub fn procedure_transformer(proc: Value, def_env: &Rc<Env>, variable: bool) -> Rc<Transformer> {
+    Rc::new(Transformer {
+        ellipsis: intern("..."),
+        literals: Vec::new(),
+        rules: Vec::new(),
+        def_env: def_env.clone(),
+        procedure: Some(proc),
+        variable,
+        underscore: intern("_"),
+    })
+}
+
+/// Match a `syntax-case` pattern against a whole datum (the pattern's first
+/// element is *not* treated as a keyword position, unlike `syntax-rules`
+/// rules). Returns the pattern-variable bindings on success.
+pub fn match_pattern(
+    pat: &Value,
+    form: &Value,
+    literals: &[Sym],
+    def_env: &Rc<Env>,
+    use_env: &Rc<Env>,
+) -> Option<MatchBindings> {
+    let t = Transformer {
+        ellipsis: intern("..."),
+        literals: literals.to_vec(),
+        rules: Vec::new(),
+        def_env: def_env.clone(),
+        procedure: None,
+        variable: false,
+        underscore: intern("_"),
+    };
+    let ctx = MatchCtx {
+        use_env,
+        ell: Some(t.ellipsis),
+    };
+    let mut b = Bindings::new();
+    if t.match_pat(pat, form, &mut b, &ctx) {
+        Some(b)
+    } else {
+        None
+    }
 }

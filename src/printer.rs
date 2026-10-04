@@ -195,6 +195,12 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
             }
             out.push('>');
         }
+        Value::Syntax(s) => {
+            out.push_str("#<syntax ");
+            fmt_value(&s.datum, write, out, seen);
+            out.push('>');
+        }
+        Value::VariableTransformer(_) => out.push_str("#<procedure>"),
     }
 }
 

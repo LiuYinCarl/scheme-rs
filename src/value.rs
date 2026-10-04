@@ -110,6 +110,19 @@ pub fn display_name(s: Sym) -> String {
     sym_str(cur)
 }
 
+/// Follow the rename chain to the original identifier (used by
+/// `syntax->datum` to present user-visible names).
+pub fn root_symbol(s: Sym) -> Sym {
+    let mut cur = s;
+    for _ in 0..crate::env::MAX_RENAME_CHAIN {
+        match get_rename(cur) {
+            Some((orig, _)) => cur = orig,
+            None => break,
+        }
+    }
+    cur
+}
+
 /// Error text for an unbound variable, unwrapping hygienic renames.
 pub fn unbound_msg(s: Sym) -> String {
     let shown = display_name(s);
@@ -132,6 +145,17 @@ pub struct Pair(pub Value, pub Value);
 pub struct Complex {
     pub re: Value,
     pub im: Value,
+}
+
+/// A syntax object (R6RS `(rnrs syntax-case)`): a datum together with the
+/// lexical context it was read/created in. `datum` holds the *renamed* form
+/// (see `syntax_rules`), so evaluating it keeps hygienic references; `multi`
+/// carries the pattern-match tree when the object is a `syntax-case` pattern
+/// variable, which is what `syntax` templates iterate over for `...`.
+pub struct SyntaxObj {
+    pub datum: Value,
+    pub env: Rc<Env>,
+    pub multi: Option<Rc<crate::syntax_rules::MatchTree>>,
 }
 
 impl Drop for Pair {
@@ -229,6 +253,10 @@ pub enum Value {
     /// A compound condition: a list of simple conditions (records). A simple
     /// condition is just the record itself.
     Condition(Rc<RefCell<Vec<Value>>>),
+    Syntax(Rc<SyntaxObj>),
+    /// `(make-variable-transformer proc)`: a procedure transformer that is
+    /// also invoked for `(set! id val)` forms.
+    VariableTransformer(Rc<Value>),
 }
 
 impl Value {
@@ -334,6 +362,8 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (ConstructorDescriptor(x), ConstructorDescriptor(y)) => Rc::ptr_eq(x, y),
         (Hashtable(x), Hashtable(y)) => Rc::ptr_eq(x, y),
         (Condition(x), Condition(y)) => Rc::ptr_eq(x, y),
+        (Syntax(x), Syntax(y)) => Rc::ptr_eq(x, y),
+        (VariableTransformer(x), VariableTransformer(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }

@@ -1,0 +1,142 @@
+//! R6RS `(rnrs syntax-case)`: procedure transformers, syntax objects,
+//! hygiene, `with-syntax` and `identifier-syntax`.
+
+use scheme_rs::builtins::standard_env_with;
+use scheme_rs::dialect::Dialect;
+use scheme_rs::eval::eval_str;
+use scheme_rs::printer::write_to_string;
+
+fn ev(src: &str) -> String {
+    let env = standard_env_with(Dialect::R6rs);
+    match eval_str(src, &env) {
+        Ok(v) => write_to_string(&v),
+        Err(e) => panic!("eval failed for {:?}: {}", src, scheme_rs::error::strip(&e)),
+    }
+}
+
+#[test]
+fn procedure_transformer_with_ellipsis() {
+    let src = "
+      (define-syntax my-when
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ t e ...) (syntax (if t (begin e ...) (if #f #f)))))))
+      (list (my-when #t 1 2 3) (my-when #f 1))";
+    assert_eq!(ev(src), "(3 #<unspecified>)");
+}
+
+#[test]
+fn template_introduced_binding_is_hygienic() {
+    let src = "
+      (define-syntax swap!
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ a b) (syntax (let ((tmp a)) (set! a b) (set! b tmp)))))))
+      (define x 1) (define y 2) (define tmp 99)
+      (swap! x y)
+      (list x y tmp)";
+    assert_eq!(ev(src), "(2 1 99)");
+}
+
+#[test]
+fn free_identifier_comparison_sees_lexical_context() {
+    let src = "
+      (define-syntax is-car?
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ x) (if (free-identifier=? (syntax x) (syntax car))
+                       (syntax 'global) (syntax 'local))))))
+      (list (is-car? car) (let ((car 1)) (is-car? car)))";
+    assert_eq!(ev(src), "(global local)");
+}
+
+#[test]
+fn with_syntax_and_generate_temporaries() {
+    let src = "
+      (define-syntax my-or
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ a b)
+             (with-syntax (((t) (generate-temporaries (list (syntax a)))))
+               (syntax (let ((t a)) (if t t b))))))))
+      (define t 7)
+      (list (my-or 1 2) (my-or #f t))";
+    assert_eq!(ev(src), "(1 7)");
+}
+
+#[test]
+fn datum_conversions() {
+    let src = "
+      (define-syntax check-datum
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ x) (if (equal? (syntax->datum (syntax x)) '(a b c))
+                       (syntax 'ok)
+                       (syntax 'no))))))
+      (check-datum (a b c))";
+    assert_eq!(ev(src), "ok");
+    // datum->syntax re-attaches the given context: inside the `let` the
+    // local `+` binding is visible to the reconstructed datum.
+    let src = "
+      (define-syntax as-global
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ ctxt) (datum->syntax (syntax ctxt) '(+ 1 2))))))
+      (let ((+ *)) (as-global +))";
+    assert_eq!(ev(src), "2");
+    let src = "
+      (define-syntax as-global
+        (lambda (stx)
+          (syntax-case stx ()
+            ((_ ctxt) (datum->syntax (syntax ctxt) '(+ 1 2))))))
+      (as-global car)";
+    assert_eq!(ev(src), "3");
+}
+
+#[test]
+fn identifier_syntax_reference_and_set() {
+    let src = "
+      (define p (cons 4 5))
+      (define-syntax p.car (identifier-syntax (car p)))
+      (list p.car)";
+    assert_eq!(ev(src), "(4)");
+    // Assigning a plain identifier-syntax is a syntax violation.
+    assert_eq!(
+        ev("(define p (cons 4 5))
+            (define-syntax p.car (identifier-syntax (car p)))
+            (guard (c ((syntax-violation? c) 'syntax)) (set! p.car 15))"),
+        "syntax"
+    );
+}
+
+#[test]
+fn variable_transformer_handles_set() {
+    let src = "
+      (define p (cons 4 5))
+      (define-syntax p.car
+        (make-variable-transformer
+          (lambda (x)
+            (syntax-case x (set!)
+              ((set! _ e) (syntax (set-car! p e)))
+              ((_ . rest) (syntax ((car p) . rest)))
+              (_ (syntax (car p)))))))
+      (set! p.car 15)
+      (list p.car p)";
+    assert_eq!(ev(src), "(15 (15 . 5))");
+}
+
+#[test]
+fn exported_syntax_case_macro() {
+    let src = "
+      (library (m)
+        (export my-define)
+        (import (rnrs))
+        (define-syntax my-define
+          (lambda (stx)
+            (syntax-case stx ()
+              ((_ x . y) (syntax (define x . y)))))))
+      (import (m))
+      (my-define z 42)
+      z";
+    assert_eq!(ev(src), "42");
+}

@@ -219,7 +219,7 @@ fn report(name: &str, outcome: &Outcome) {
     if let Some(e) = &outcome.read_error {
         eprintln!("[r6rs] {}: read error: {}", name, e);
     }
-    for e in outcome.errors.iter().take(8) {
+    for e in outcome.errors.iter().take(40) {
         eprintln!("[r6rs] {}: {}", name, scheme_rs::error::strip(e));
     }
     for f in outcome.fail_details.iter().take(20) {
