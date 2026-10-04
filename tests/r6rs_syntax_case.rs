@@ -26,6 +26,41 @@ fn procedure_transformer_with_ellipsis() {
 }
 
 #[test]
+fn bound_ellipsis_identifier_loses_its_special_meaning() {
+    // A locally bound `...` is an ordinary identifier: no ellipsis matching.
+    assert_eq!(
+        ev("(let ((... 19))
+              (define-syntax bar
+                (syntax-rules () ((bar x y ...) (list y x ...))))
+              (bar 1 2 3))"),
+        "(2 1 3)"
+    );
+    assert_eq!(
+        ev("(let ((... 19))
+              (define-syntax bar
+                (syntax-rules () ((bar x y) (list y x ...))))
+              (bar 1 2))"),
+        "(2 1 19)"
+    );
+    // Naming a *bound* identifier as the explicit ellipsis is a syntax error.
+    let env = standard_env_with(Dialect::R6rs);
+    let err = match eval_str(
+        "(let ((... 19))
+           (define-syntax bar (syntax-rules ... () ((bar x y) (list y x ...))))
+           (bar 1 2))",
+        &env,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("expected a syntax violation"),
+    };
+    assert!(
+        scheme_rs::error::strip(&err).contains("ellipsis identifier"),
+        "unexpected error: {}",
+        err
+    );
+}
+
+#[test]
 fn template_introduced_binding_is_hygienic() {
     let src = "
       (define-syntax swap!

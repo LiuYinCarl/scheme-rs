@@ -2,6 +2,7 @@
 Check issue 10/
 Check issue 16/
 Check issue 18/
+Check issue 22/
 Check issue 29/
 Check issue 32/
 Check issue 33.1/

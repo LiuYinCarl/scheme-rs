@@ -224,6 +224,11 @@ fn report(name: &str, outcome: &Outcome) {
     if let Some(e) = &outcome.read_error {
         eprintln!("[r6rs] {}: read error: {}", name, e);
     }
+    if std::env::var("R6RS_VERBOSE").as_deref() == Ok("1") {
+        for p in &outcome.passes {
+            eprintln!("[r6rs] {}: PASS {}", name, p);
+        }
+    }
     for e in outcome.errors.iter().take(40) {
         eprintln!("[r6rs] {}: {}", name, scheme_rs::error::strip(e));
     }

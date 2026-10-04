@@ -351,7 +351,10 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 
 - 模式变量**逃出**其 `syntax-case` 作用域时（报告要求语法违规）我们按普通
   模板标识符处理，不报错（`r6rs-more` 的 `patvar out of context` 用例）；
-- `syntax-rules` 的 SRFI-149 式扩展（同层多个 ellipsis）未支持。
+- `syntax-rules` 支持 `(syntax-rules <ellipsis> ...)` 自定义省略号，且显式
+  指定的省略号标识符若在使用处被绑定则报语法违规（`...` 被局部绑定时只是
+  失去省略号含义）；SRFI-149 的"省略号跟在含内层省略号的子模板后"扩展
+  （`(a b ...) ...`）仍未支持。
 
 ### P10 收尾
 

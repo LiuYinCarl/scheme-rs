@@ -288,6 +288,7 @@ pub const PRIMITIVES: &[&str] = &[
     "call-with-values",
     "dynamic-wind",
     "eval",
+    "environment",
     "scheme-report-environment",
     "null-environment",
     "interaction-environment",
@@ -1524,6 +1525,21 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "scheme-report-environment" | "null-environment" => {
             // R5RS 要求带版本号参数；返回完整交互环境是文档已承认的偏差
             arity(name, &args, 1)?;
+            ret(Value::Env(global_env()))
+        }
+        "environment" => {
+            // (rnrs eval) `environment`: the arguments are import specifiers.
+            // Like the library system in general, all standard libraries
+            // re-export the whole standard environment, so the returned
+            // environment is the global one.
+            if args
+                .iter()
+                .any(|a| !matches!(a, Value::Pair(_) | Value::Nil))
+            {
+                return Err(assert_err(
+                    "environment: expected a list of import specifiers".to_string(),
+                ));
+            }
             ret(Value::Env(global_env()))
         }
         "interaction-environment" => {

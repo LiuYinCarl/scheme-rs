@@ -107,3 +107,14 @@ fn library_loaded_from_disk() {
     library::add_search_dir(std::path::PathBuf::from(&dir));
     assert_eq!(ev("(import (foo bar)) (double 21)"), "42");
 }
+
+#[test]
+fn rnrs_eval_environment_procedure() {
+    // (rnrs eval) `environment` returns an environment specifier; like the
+    // rest of the library system it re-exports the whole standard environment.
+    assert_eq!(ev("(eval '(+ 1 2) (environment '(rnrs base)))"), "3");
+    assert_eq!(
+        ev("(procedure? (eval 'bitwise-and (environment '(rnrs arithmetic bitwise))))"),
+        "#t"
+    );
+}

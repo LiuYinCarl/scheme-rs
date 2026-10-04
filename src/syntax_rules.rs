@@ -80,6 +80,19 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
     if let Value::Symbol(s) = &items[1] {
         ellipsis = *s;
         idx = 2;
+        // SRFI-149/larceny: an explicitly specified ellipsis identifier must
+        // not be bound in the definition environment (report §11.19 only
+        // defines the default `...`, which merely loses its meaning when
+        // shadowed).
+        if !matches!(resolve(def_env, ellipsis), Meaning::Unbound) {
+            return Err(crate::error::tag(
+                "syntax",
+                format!(
+                    "syntax-rules: ellipsis identifier `{}` is bound",
+                    crate::value::sym_str(ellipsis)
+                ),
+            ));
+        }
     }
     if items.len() < idx + 1 {
         return Err("syntax-rules: missing literals".into());
