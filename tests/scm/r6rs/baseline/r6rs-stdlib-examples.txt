@@ -107,9 +107,50 @@
 5 Control structures/ctrl 1
 5 Control structures/ctrl 10
 5 Control structures/ctrl 11
+5 Control structures/ctrl 2
+5 Control structures/ctrl 3
 5 Control structures/ctrl 4
 5 Control structures/ctrl 5
 5 Control structures/ctrl 6
 5 Control structures/ctrl 7
 5 Control structures/ctrl 8
 5 Control structures/ctrl 9
+6.2 Syntactic layer/rec stx 1
+6.2 Syntactic layer/rec stx 10
+6.2 Syntactic layer/rec stx 11
+6.2 Syntactic layer/rec stx 12
+6.2 Syntactic layer/rec stx 13
+6.2 Syntactic layer/rec stx 14
+6.2 Syntactic layer/rec stx 15
+6.2 Syntactic layer/rec stx 16
+6.2 Syntactic layer/rec stx 17
+6.2 Syntactic layer/rec stx 18
+6.2 Syntactic layer/rec stx 19
+6.2 Syntactic layer/rec stx 2
+6.2 Syntactic layer/rec stx 20
+6.2 Syntactic layer/rec stx 21
+6.2 Syntactic layer/rec stx 22
+6.2 Syntactic layer/rec stx 23
+6.2 Syntactic layer/rec stx 3
+6.2 Syntactic layer/rec stx 4
+6.2 Syntactic layer/rec stx 5
+6.2 Syntactic layer/rec stx 6
+6.2 Syntactic layer/rec stx 7
+6.2 Syntactic layer/rec stx 8
+6.2 Syntactic layer/rec stx 9
+6.3 Procedural layer/rec prc 1
+6.3 Procedural layer/rec prc 10
+6.3 Procedural layer/rec prc 11
+6.3 Procedural layer/rec prc 12
+6.3 Procedural layer/rec prc 13
+6.3 Procedural layer/rec prc 14
+6.3 Procedural layer/rec prc 15
+6.3 Procedural layer/rec prc 16
+6.3 Procedural layer/rec prc 2
+6.3 Procedural layer/rec prc 3
+6.3 Procedural layer/rec prc 4
+6.3 Procedural layer/rec prc 5
+6.3 Procedural layer/rec prc 6
+6.3 Procedural layer/rec prc 7
+6.3 Procedural layer/rec prc 8
+6.3 Procedural layer/rec prc 9

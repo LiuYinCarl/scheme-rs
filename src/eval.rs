@@ -1072,6 +1072,19 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
+                            "define-record-type" => {
+                                // Like define-values: expand and splice so the
+                                // generated definitions become real internal
+                                // definitions.
+                                let (items, rest) = list_to_vec(&cdr)
+                                    .ok_or_else(|| "define-record-type: circular".to_string())?;
+                                if !rest.is_nil() {
+                                    return Err("define-record-type: malformed".into());
+                                }
+                                let d = crate::records::expand_define_record_type(&items, env)?;
+                                forms.splice(i..=i, std::iter::once(d));
+                                action_taken = true;
+                            }
                             "let-syntax" | "letrec-syntax" => {
                                 let (items, _) = list_to_vec(&cdr)
                                     .ok_or_else(|| "let-syntax: circular".to_string())?;
@@ -1366,6 +1379,10 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
         "library" => {
             crate::library::eval_library_form(&args, env.dialect())?;
             Ok(State::Return(Value::Unspecified))
+        }
+        "define-record-type" => {
+            let d = crate::records::expand_define_record_type(&args, &env)?;
+            Ok(State::Eval(d, env))
         }
         "do" => {
             let d = desugar_do(&args)?;

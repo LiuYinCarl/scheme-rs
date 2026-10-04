@@ -133,6 +133,7 @@ pub const KEYWORDS: &[&str] = &[
     "assert",
     "import",
     "library",
+    "define-record-type",
     "do",
     "delay",
     "quasiquote",

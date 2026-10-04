@@ -311,6 +311,7 @@ pub const PRIMITIVES: &[&str] = &[
     // misc
     "not",
     "boolean?",
+    "unspecified?",
     // extensions（非 R5RS，见 docs/extensions.md）
     "runtime",
     "current-milliseconds",
@@ -357,6 +358,11 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in crate::rnrs_arith::NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
+    for name in crate::records::NAMES {
+        env.define(intern(name), Value::Primitive(name));
+    }
+    crate::records::reset();
+    crate::prelude::install(&env);
     crate::library::install_standard_libraries(&env);
     GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     env
@@ -1616,6 +1622,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 1)?;
             ret(boolv(matches!(args[0], Value::Bool(_))))
         }
+        "unspecified?" => {
+            arity(name, &args, 1)?;
+            ret(boolv(matches!(args[0], Value::Unspecified)))
+        }
 
         // ---- extensions（非 R5RS，见 docs/extensions.md）
         "runtime" => {
@@ -1776,6 +1786,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
 
         other if crate::rnrs_arith::is_primitive(other) => {
             ret(crate::rnrs_arith::dispatch(other, &args)?)
+        }
+        other if crate::records::is_primitive(other) => {
+            ret(crate::records::dispatch(other, &args)?)
         }
         other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),

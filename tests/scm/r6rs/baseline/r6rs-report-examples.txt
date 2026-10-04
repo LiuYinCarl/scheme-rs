@@ -108,12 +108,14 @@
 11.4.3 Conditionals/if 1
 11.4.3 Conditionals/if 2
 11.4.3 Conditionals/if 3
+11.4.3 Conditionals/if 4
 11.4.4 Assignments/set!
 11.4.5 Derived conditionals/and 1
 11.4.5 Derived conditionals/and 2
 11.4.5 Derived conditionals/and 3
 11.4.5 Derived conditionals/and 4
 11.4.5 Derived conditionals/case 1
+11.4.5 Derived conditionals/case 2
 11.4.5 Derived conditionals/case 3
 11.4.5 Derived conditionals/cond 1
 11.4.5 Derived conditionals/cond 2
@@ -383,6 +385,8 @@
 11.8 Booleans/bool 7
 11.8 Booleans/bool 8
 11.8 Booleans/bool 9
+11.9 Pairs and lists/for-each 1
+11.9 Pairs and lists/for-each 2
 11.9 Pairs and lists/list 1
 11.9 Pairs and lists/list 10
 11.9 Pairs and lists/list 11

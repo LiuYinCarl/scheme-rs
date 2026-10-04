@@ -168,6 +168,24 @@ fn fmt_value(v: &Value, write: bool, out: &mut String, seen: &mut HashSet<usize>
             out.push('>');
         }
         Value::Env(_) => out.push_str("#<environment>"),
+        Value::RecordType(rtd) => out.push_str(&format!("#<record-type {}>", sym_str(rtd.name))),
+        Value::Record(r) => {
+            // Ypsilon-style: `#<record name field ...>`; R6RS leaves the
+            // external representation of records unspecified.
+            let ptr = Rc::as_ptr(r) as usize;
+            if !seen.insert(ptr) {
+                out.push_str("#<cycle>");
+                return;
+            }
+            out.push_str(&format!("#<record {}", sym_str(r.rtd.borrow().name)));
+            for f in r.fields.borrow().iter() {
+                out.push(' ');
+                fmt_value(f, write, out, seen);
+            }
+            out.push('>');
+            seen.remove(&ptr);
+        }
+        Value::ConstructorDescriptor(_) => out.push_str("#<record-constructor-descriptor>"),
     }
 }
 

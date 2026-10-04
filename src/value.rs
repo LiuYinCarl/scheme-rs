@@ -222,6 +222,9 @@ pub enum Value {
     Promise(Rc<RefCell<Promise>>),
     Values(Rc<Vec<Value>>),
     Env(Rc<Env>),
+    RecordType(Rc<crate::records::RecordType>),
+    Record(Rc<crate::records::Record>),
+    ConstructorDescriptor(Rc<crate::records::ConstructorDescriptor>),
 }
 
 impl Value {
@@ -322,6 +325,9 @@ pub fn scm_eq(a: &Value, b: &Value) -> bool {
         (Unspecified, Unspecified) => true,
         (Promise(x), Promise(y)) => Rc::ptr_eq(x, y),
         (Env(x), Env(y)) => Rc::ptr_eq(x, y),
+        (RecordType(x), RecordType(y)) => Rc::ptr_eq(x, y),
+        (Record(x), Record(y)) => Rc::ptr_eq(x, y),
+        (ConstructorDescriptor(x), ConstructorDescriptor(y)) => Rc::ptr_eq(x, y),
         _ => false,
     }
 }

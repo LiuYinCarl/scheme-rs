@@ -181,7 +181,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 - `(rnrs eval)` 暂用现有的 `eval`/`environment`，未提供真正的一等环境
   以 import set 构造。
 
-### P5 记录、哈希表、枚举
+### P5 记录、哈希表、枚举（进行中）
 
 - `define-record-type` 全套（描述符、构造器描述符、继承、`sealed`/
   `opaque`/`nongenerative`）；
@@ -189,6 +189,25 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 - `(rnrs enums)`。
 
 验收：`r6rs-lib.scm` 第 5/6/7 章通过。
+
+已完成记录三库（`src/records.rs` + `src/prelude/records.scm`）：
+
+- `(rnrs records procedural)`：`make-record-type-descriptor`、
+  `make-record-constructor-descriptor`、`record-constructor`、
+  `record-predicate`、`record-accessor`、`record-mutator`；
+- `(rnrs records syntactic)`：`define-record-type` 的全部子句
+  （`fields` 显式/隐式命名、`parent`、`parent-rtd`、`protocol`、
+  `sealed`、`opaque`、`nongenerative`），协议按报告语义调用；
+- `(rnrs records inspection)`：`record?`、`record-rtd`、类型名/父/uid/
+  generative?/sealed?/opaque?/field-names/field-mutable?。
+
+实现要点：RTD 存自身字段，实例把所有父类字段展平存放；协议用 Scheme
+胶水（`src/prelude/records.scm`）实现，所以协议是普通的一等过程；子类型
+构造通过"先按父构造器造记录、再 `%%record-extend!` 追加自身字段"完成。
+另外补了语料需要的 `unspecified?`，并让 `write` 记录时打印字段值
+（Ypsilon 风格，R6RS 未规定记录的外部表示）。
+
+未完成：`(rnrs hashtables)`、`(rnrs enums)`。
 
 ### P6 条件与异常
 
@@ -259,7 +278,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
 | P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
 | P4 库系统 | 进行中 | 机制/import set/磁盘加载完成；余子库导出拆分与严格导入 |
-| P5 记录/哈希表/枚举 | 未开始 | |
+| P5 记录/哈希表/枚举 | 进行中 | 记录三库完成；余哈希表、枚举 |
 | P6 条件与异常 | 未开始 | |
 | P7 Unicode | 未开始 | |
 | P8 I/O | 未开始 | |
