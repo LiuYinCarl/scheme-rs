@@ -339,6 +339,7 @@ pub const PRIMITIVES: &[&str] = &[
     "get-output-bytevector",
     "open-file-input-port",
     "open-file-output-port",
+    "open-file-input/output-port",
     "transcoded-port",
     "port-transcoder",
     "make-transcoder",
@@ -2353,14 +2354,14 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 p.get_output_bytevector()?,
             ))))
         }
-        "open-file-input-port" | "open-file-output-port" => {
+        "open-file-input-port" | "open-file-output-port" | "open-file-input/output-port" => {
             arity_range(name, &args, 1, 4)?;
             let s = want_str(name, &args[0])?;
             let path = s.borrow().clone();
-            let p = if name == "open-file-input-port" {
-                Port::open_input_file(&path)?
-            } else {
-                Port::open_output_file(&path)?
+            let p = match name {
+                "open-file-input-port" => Port::open_input_file(&path)?,
+                "open-file-output-port" => Port::open_output_file(&path)?,
+                _ => Port::open_file_input_output(&path)?,
             };
             if let Some(t) = args.last() {
                 if args.len() == 4 {

@@ -329,8 +329,9 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
   `(error-handling-mode ...)`；`open-file-input-port`/`open-file-output-port`。
 
 未完成：真正的字节↔字符转码层（目前端口本体是 UTF-8 文本，transcoder 只记录
-不参与编码）、`port-position`/`set-port-position!`、`(rnrs io simple)` 之外的
-自定义端口（`make-custom-*`）、`&i/o-*` 细分条件类型。
+不参与编码）、自定义端口（`make-custom-*`）、`&i/o-*` 细分条件类型。
+（`port-position`/`set-port-position!`、`open-file-input/output-port`、
+bulk 读取器与 transcoder 访问器已补齐。）
 
 ### P9 `syntax-case`（进行中）
 

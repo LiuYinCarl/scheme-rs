@@ -21,6 +21,12 @@ pub enum PortInner {
         peeked: Option<Option<char>>,
     },
     FileOut(BufWriter<File>),
+    /// R6RS `open-file-input/output-port`: one file handle used for both
+    /// directions.
+    FileInOut {
+        file: File,
+        peeked: Option<Option<char>>,
+    },
     StringIn {
         chars: Vec<char>,
         pos: usize,
@@ -93,6 +99,24 @@ impl Port {
             transcoder: RefCell::new(None),
         }))
     }
+    pub fn open_file_input_output(path: &str) -> Result<Rc<Port>, String> {
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(|e| format!("open-file-input/output-port: {}: {}", path, e))?;
+        Ok(Rc::new(Port {
+            inner: RefCell::new(PortInner::FileInOut {
+                file: f,
+                peeked: None,
+            }),
+            input: true,
+            output: true,
+            transcoder: RefCell::new(None),
+        }))
+    }
     pub fn open_input_string(s: &str) -> Rc<Port> {
         Rc::new(Port {
             inner: RefCell::new(PortInner::StringIn {
@@ -158,6 +182,12 @@ impl Port {
                 }
                 read_one_char(reader)
             }
+            PortInner::FileInOut { file, peeked } => {
+                if let Some(p) = peeked.take() {
+                    return p;
+                }
+                read_one_char_unbuffered(file)
+            }
             PortInner::StringIn { chars, pos } => {
                 let c = chars.get(*pos).copied();
                 if c.is_some() {
@@ -186,6 +216,12 @@ impl Port {
             PortInner::FileIn { reader, peeked } => {
                 if peeked.is_none() {
                     *peeked = Some(read_one_char(reader));
+                }
+                peeked.unwrap()
+            }
+            PortInner::FileInOut { file, peeked } => {
+                if peeked.is_none() {
+                    *peeked = Some(read_one_char_unbuffered(file));
                 }
                 peeked.unwrap()
             }
@@ -255,6 +291,17 @@ impl Port {
                     Ok(_) => Some(buf[0]),
                 }
             }
+            PortInner::FileInOut { file, peeked } => {
+                if let Some(p) = peeked.take() {
+                    return p.map(|c| c as u8);
+                }
+                use std::io::Read;
+                let mut buf = [0u8; 1];
+                match file.read(&mut buf) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(buf[0]),
+                }
+            }
             _ => None,
         }
     }
@@ -283,6 +330,7 @@ impl Port {
                 out.lock().write_all(&[b]).map_err(|e| e.to_string())
             }
             PortInner::FileOut(w) => w.write_all(&[b]).map_err(|e| e.to_string()),
+            PortInner::FileInOut { file, .. } => file.write_all(&[b]).map_err(|e| e.to_string()),
             _ => Err("put-u8: not an output port".into()),
         }
     }
@@ -325,6 +373,9 @@ impl Port {
                 h.flush().map_err(|e| e.to_string())
             }
             PortInner::FileOut(w) => w.write_all(s.as_bytes()).map_err(|e| e.to_string()),
+            PortInner::FileInOut { file, .. } => {
+                file.write_all(s.as_bytes()).map_err(|e| e.to_string())
+            }
             PortInner::StringOut(buf) => {
                 buf.push_str(s);
                 Ok(())
@@ -351,6 +402,7 @@ impl Port {
                 h.flush().map_err(|e| e.to_string())
             }
             PortInner::FileOut(w) => w.flush().map_err(|e| e.to_string()),
+            PortInner::FileInOut { file, .. } => file.flush().map_err(|e| e.to_string()),
             _ => Ok(()),
         }
     }
@@ -363,6 +415,7 @@ impl Port {
                 | PortInner::BytevectorIn { .. }
                 | PortInner::StringOut(_)
                 | PortInner::BytevectorOut(_)
+                | PortInner::FileInOut { .. }
         )
     }
 
@@ -370,7 +423,9 @@ impl Port {
     pub fn has_set_port_position(&self) -> bool {
         matches!(
             &*self.inner.borrow(),
-            PortInner::StringIn { .. } | PortInner::BytevectorIn { .. }
+            PortInner::StringIn { .. }
+                | PortInner::BytevectorIn { .. }
+                | PortInner::FileInOut { .. }
         )
     }
 
@@ -379,6 +434,11 @@ impl Port {
             PortInner::StringIn { pos, .. } | PortInner::BytevectorIn { pos, .. } => Ok(*pos),
             PortInner::StringOut(s) => Ok(s.chars().count()),
             PortInner::BytevectorOut(b) => Ok(b.len()),
+            PortInner::FileInOut { file, .. } => {
+                use std::io::Seek;
+                let mut f = file;
+                Ok(f.stream_position().map_err(|e| e.to_string())? as usize)
+            }
             _ => Err("port-position: not supported for this port".into()),
         }
     }
@@ -398,6 +458,13 @@ impl Port {
                     return Err("set-port-position!: out of range".into());
                 }
                 *pos = p;
+                Ok(())
+            }
+            PortInner::FileInOut { file, peeked } => {
+                use std::io::Seek;
+                file.seek(std::io::SeekFrom::Start(p as u64))
+                    .map_err(|e| e.to_string())?;
+                *peeked = None;
                 Ok(())
             }
             _ => Err("set-port-position!: not supported for this port".into()),
@@ -470,6 +537,42 @@ fn decode_utf8_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
         .ok()
         .and_then(|s| s.chars().next())
         .map(|c| (c, len))
+}
+
+/// UTF-8 aware single-character read from an unbuffered `File` (used by
+/// read/write file ports, where the same handle must serve both directions).
+fn read_one_char_unbuffered(f: &mut File) -> Option<char> {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    match f.read(&mut first) {
+        Ok(0) | Err(_) => return None,
+        Ok(_) => {}
+    }
+    let b = first[0];
+    if b < 0x80 {
+        return Some(b as char);
+    }
+    let len = if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        return Some('\u{FFFD}');
+    };
+    let mut buf = vec![b];
+    for _ in 1..len {
+        let mut nb = [0u8; 1];
+        match f.read(&mut nb) {
+            Ok(0) | Err(_) => return Some('\u{FFFD}'),
+            Ok(_) => buf.push(nb[0]),
+        }
+    }
+    match std::str::from_utf8(&buf) {
+        Ok(s) => s.chars().next(),
+        Err(_) => Some('\u{FFFD}'),
+    }
 }
 
 fn read_one_char(r: &mut BufReader<File>) -> Option<char> {

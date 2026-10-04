@@ -185,3 +185,18 @@ fn port_positions_on_string_and_bytevector_ports() {
         "#t"
     );
 }
+
+#[test]
+fn file_input_output_port_round_trips() {
+    std::fs::create_dir_all("target/tmp").unwrap();
+    let path = format!("target/tmp/r6rs-inout-{}.txt", std::process::id());
+    let src = format!(
+        "(define p (open-file-input/output-port \"{}\" (file-options) (buffer-mode block) (native-transcoder)))
+         (put-string p \"hello\")
+         (flush-output-port p)
+         (set-port-position! p 0)
+         (let ((s (get-line p))) (close-port p) s)",
+        path
+    );
+    assert_eq!(ev(&src), "\"hello\"");
+}

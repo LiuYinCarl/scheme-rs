@@ -109,9 +109,10 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
   `put-datum`、`call-with-*-output-port`、transcoder 访问器、buffer-mode、
   `string<->bytevector`，以及 string/bytevector 端口上的
   `port-position`/`set-port-position!`（`port-has-port-position?` 等）；
-- 仍缺 `open-file-input/output-port` 与自定义端口（`make-custom-*`）。
-  `transcoder` 只记录、不参与真正的字节↔字符转码；`&i/o-*` 细分条件类型未
-  逐一区分。
+  `open-file-input/output-port` 也已实现（同一文件句柄读写，支持定位）；
+- 仍缺自定义端口（`make-custom-binary/textual-input/output-port`）。
+  `transcoder` 只记录、不参与真正的字节↔字符转码（`string<->bytevector`
+  按 codec 做了 UTF-8/Latin-1 编解码）；`&i/o-*` 细分条件类型未逐一区分。
 
 ### 其它
 
