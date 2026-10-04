@@ -25,6 +25,13 @@ pub enum PortInner {
         pos: usize,
     },
     StringOut(String),
+    /// R6RS `(rnrs io ports)`: a binary input port over a bytevector.
+    BytevectorIn {
+        bytes: Vec<u8>,
+        pos: usize,
+    },
+    /// R6RS `open-bytevector-output-port`.
+    BytevectorOut(Vec<u8>),
     Closed,
 }
 
@@ -32,6 +39,9 @@ pub struct Port {
     pub inner: RefCell<PortInner>,
     pub input: bool,
     pub output: bool,
+    /// Transcoder attached by `transcoded-port`/`open-file-*-port`; stored as
+    /// an opaque value so `port-transcoder` can return it.
+    pub transcoder: RefCell<Option<crate::value::Value>>,
 }
 
 impl Port {
@@ -42,6 +52,7 @@ impl Port {
             }),
             input: true,
             output: false,
+            transcoder: RefCell::new(None),
         })
     }
     pub fn stdout() -> Rc<Port> {
@@ -49,6 +60,7 @@ impl Port {
             inner: RefCell::new(PortInner::Stdout),
             input: false,
             output: true,
+            transcoder: RefCell::new(None),
         })
     }
     pub fn open_input_file(path: &str) -> Result<Rc<Port>, String> {
@@ -60,6 +72,7 @@ impl Port {
             }),
             input: true,
             output: false,
+            transcoder: RefCell::new(None),
         }))
     }
     pub fn open_output_file(path: &str) -> Result<Rc<Port>, String> {
@@ -68,6 +81,7 @@ impl Port {
             inner: RefCell::new(PortInner::FileOut(BufWriter::new(f))),
             input: false,
             output: true,
+            transcoder: RefCell::new(None),
         }))
     }
     pub fn open_input_string(s: &str) -> Rc<Port> {
@@ -78,6 +92,7 @@ impl Port {
             }),
             input: true,
             output: false,
+            transcoder: RefCell::new(None),
         })
     }
     pub fn open_output_string() -> Rc<Port> {
@@ -85,7 +100,34 @@ impl Port {
             inner: RefCell::new(PortInner::StringOut(String::new())),
             input: false,
             output: true,
+            transcoder: RefCell::new(None),
         })
+    }
+
+    pub fn open_bytevector_input(bytes: Vec<u8>) -> Rc<Port> {
+        Rc::new(Port {
+            inner: RefCell::new(PortInner::BytevectorIn { bytes, pos: 0 }),
+            input: true,
+            output: false,
+            transcoder: RefCell::new(None),
+        })
+    }
+
+    pub fn open_bytevector_output() -> Rc<Port> {
+        Rc::new(Port {
+            inner: RefCell::new(PortInner::BytevectorOut(Vec::new())),
+            input: false,
+            output: true,
+            transcoder: RefCell::new(None),
+        })
+    }
+
+    /// A binary port deals in octets rather than characters.
+    pub fn is_binary(&self) -> bool {
+        matches!(
+            &*self.inner.borrow(),
+            PortInner::BytevectorIn { .. } | PortInner::BytevectorOut(_)
+        )
     }
 
     pub fn is_closed(&self) -> bool {
@@ -114,6 +156,11 @@ impl Port {
                 }
                 c
             }
+            PortInner::BytevectorIn { bytes, pos } => {
+                let (c, width) = decode_utf8_at(bytes, *pos)?;
+                *pos += width;
+                Some(c)
+            }
             _ => None,
         }
     }
@@ -134,7 +181,118 @@ impl Port {
                 peeked.unwrap()
             }
             PortInner::StringIn { chars, pos } => chars.get(*pos).copied(),
+            PortInner::BytevectorIn { bytes, pos } => decode_utf8_at(bytes, *pos).map(|(c, _)| c),
             _ => None,
+        }
+    }
+
+    /// Like `read_char`, but reports invalid UTF-8 in a binary port (R6RS
+    /// raises `&i/o-decoding`).
+    pub fn read_char_checked(&self) -> Result<Option<char>, String> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::BytevectorIn { bytes, pos } => {
+                if *pos >= bytes.len() {
+                    return Ok(None);
+                }
+                let (c, width) =
+                    decode_utf8_at(bytes, *pos).ok_or_else(|| "invalid UTF-8".to_string())?;
+                *pos += width;
+                Ok(Some(c))
+            }
+            _ => {
+                drop(inner);
+                Ok(self.read_char())
+            }
+        }
+    }
+
+    pub fn peek_char_checked(&self) -> Result<Option<char>, String> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::BytevectorIn { bytes, pos } => {
+                if *pos >= bytes.len() {
+                    return Ok(None);
+                }
+                let (c, _) =
+                    decode_utf8_at(bytes, *pos).ok_or_else(|| "invalid UTF-8".to_string())?;
+                Ok(Some(c))
+            }
+            _ => {
+                drop(inner);
+                Ok(self.peek_char())
+            }
+        }
+    }
+
+    pub fn read_u8(&self) -> Option<u8> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::BytevectorIn { bytes, pos } => {
+                let b = bytes.get(*pos).copied();
+                if b.is_some() {
+                    *pos += 1;
+                }
+                b
+            }
+            PortInner::FileIn { reader, peeked } => {
+                if let Some(p) = peeked.take() {
+                    return p.map(|c| c as u8);
+                }
+                use std::io::Read;
+                let mut buf = [0u8; 1];
+                match reader.read(&mut buf) {
+                    Ok(0) | Err(_) => None,
+                    Ok(_) => Some(buf[0]),
+                }
+            }
+            _ => None,
+        }
+    }
+
+    pub fn peek_u8(&self) -> Option<u8> {
+        let inner = self.inner.borrow();
+        match &*inner {
+            PortInner::BytevectorIn { bytes, pos } => bytes.get(*pos).copied(),
+            _ => None,
+        }
+    }
+
+    pub fn write_u8(&self, b: u8) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::BytevectorOut(buf) => {
+                buf.push(b);
+                Ok(())
+            }
+            PortInner::Stdout => {
+                let out = std::io::stdout();
+                out.lock().write_all(&[b]).map_err(|e| e.to_string())
+            }
+            PortInner::FileOut(w) => w.write_all(&[b]).map_err(|e| e.to_string()),
+            _ => Err("put-u8: not an output port".into()),
+        }
+    }
+
+    pub fn write_bytes(&self, bs: &[u8]) -> Result<(), String> {
+        let mut inner = self.inner.borrow_mut();
+        match &mut *inner {
+            PortInner::BytevectorOut(buf) => {
+                buf.extend_from_slice(bs);
+                Ok(())
+            }
+            _ => {
+                drop(inner);
+                self.write_str(&String::from_utf8_lossy(bs))
+            }
+        }
+    }
+
+    pub fn get_output_bytevector(&self) -> Result<Vec<u8>, String> {
+        let inner = self.inner.borrow();
+        match &*inner {
+            PortInner::BytevectorOut(buf) => Ok(buf.clone()),
+            _ => Err("get-output-bytevector: not a bytevector output port".into()),
         }
     }
 
@@ -150,6 +308,10 @@ impl Port {
             PortInner::FileOut(w) => w.write_all(s.as_bytes()).map_err(|e| e.to_string()),
             PortInner::StringOut(buf) => {
                 buf.push_str(s);
+                Ok(())
+            }
+            PortInner::BytevectorOut(buf) => {
+                buf.extend_from_slice(s.as_bytes());
                 Ok(())
             }
             _ => Err("write: not an output port".into()),
@@ -212,6 +374,29 @@ fn fill_stdin_line(buf: &mut VecDeque<char>) -> bool {
         }
     }
     true
+}
+
+/// Decode one UTF-8 scalar value at `pos`; `None` for an invalid or truncated
+/// sequence (R6RS raises `&i/o-decoding` in that case).
+fn decode_utf8_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
+    let b0 = *bytes.get(pos)?;
+    if b0 < 0x80 {
+        return Some((b0 as char, 1));
+    }
+    let len = if b0 >= 0xF0 {
+        4
+    } else if b0 >= 0xE0 {
+        3
+    } else if b0 >= 0xC0 {
+        2
+    } else {
+        return None;
+    };
+    let slice = bytes.get(pos..pos + len)?;
+    std::str::from_utf8(slice)
+        .ok()
+        .and_then(|s| s.chars().next())
+        .map(|c| (c, len))
 }
 
 fn read_one_char(r: &mut BufReader<File>) -> Option<char> {

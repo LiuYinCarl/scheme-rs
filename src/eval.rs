@@ -873,8 +873,8 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
         }
         ContKind::MacroExpand { env } => {
             // A procedure transformer returned its expansion (a syntax
-            // object); evaluate the datum it carries.
-            let datum = crate::syntax_case::datum_of(&v);
+            // object); evaluate its datum *keeping* hygienic renames.
+            let datum = crate::syntax_case::strip_syntax(&v);
             Ok(State::Eval(datum, env))
         }
         ContKind::SyntaxCase {
@@ -1576,7 +1576,9 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             if args.len() != 1 {
                 return Err("quote: needs one argument".into());
             }
-            Ok(State::Return(args[0].clone()))
+            // Quoted data must not expose hygienic renames: a template's
+            // `(quote x)` yields the plain symbol `x`.
+            Ok(State::Return(crate::syntax_case::datum_of(&args[0])))
         }
         "lambda" => {
             if args.is_empty() {
@@ -1878,6 +1880,25 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 }
                 other => Err(format!(
                     "endianness: expected big or little, got {}",
+                    write_to_string(other)
+                )),
+            }
+        }
+        // R6RS (rnrs io ports) auxiliary syntax: each yields the symbol naming
+        // the requested option.
+        "file-options" | "buffer-mode" | "eol-style" | "error-handling-mode" => {
+            if args.is_empty() {
+                // `(file-options)` with no options is valid.
+                return Ok(State::Return(Value::Nil));
+            }
+            if args.len() != 1 {
+                return Err(format!("{}: malformed", name));
+            }
+            match &args[0] {
+                Value::Symbol(s) => Ok(State::Return(Value::Symbol(*s))),
+                other => Err(format!(
+                    "{}: expected a symbol, got {}",
+                    name,
                     write_to_string(other)
                 )),
             }

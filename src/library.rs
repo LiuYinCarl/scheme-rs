@@ -240,18 +240,40 @@ pub fn eval_library_form(args: &[Value], dialect: Dialect) -> Result<(), String>
                         write_to_string(spec)
                     )
                 })?;
-                if parts.len() != 3 {
+                if parts.is_empty() {
                     return Err(format!("library {}: bad rename export", name));
                 }
                 let rename = matches!(&parts[0], Value::Symbol(s) if sym_str(*s) == "rename");
                 if !rename {
                     return Err(format!("library {}: bad export spec", name));
                 }
-                let (internal, external) = match (&parts[1], &parts[2]) {
-                    (Value::Symbol(a), Value::Symbol(b)) => (*a, *b),
-                    _ => return Err(format!("library {}: bad rename export", name)),
+                // R6RS: `(rename <internal> <external>)`; the report examples
+                // also use the multi-pair form `(rename (a b) (c d) ...)`.
+                let pairs: Vec<(Sym, Sym)> = if parts.len() == 3
+                    && matches!((&parts[1], &parts[2]), (Value::Symbol(_), Value::Symbol(_)))
+                {
+                    match (&parts[1], &parts[2]) {
+                        (Value::Symbol(a), Value::Symbol(b)) => vec![(*a, *b)],
+                        _ => unreachable!(),
+                    }
+                } else {
+                    let mut out = Vec::new();
+                    for p in &parts[1..] {
+                        let pair = proper_list(p)
+                            .ok_or_else(|| format!("library {}: bad rename export", name))?;
+                        if pair.len() != 2 {
+                            return Err(format!("library {}: bad rename export", name));
+                        }
+                        match (&pair[0], &pair[1]) {
+                            (Value::Symbol(a), Value::Symbol(b)) => out.push((*a, *b)),
+                            _ => return Err(format!("library {}: bad rename export", name)),
+                        }
+                    }
+                    out
                 };
-                exports.insert(external, binding_of(&lib_env, internal)?);
+                for (internal, external) in pairs {
+                    exports.insert(external, binding_of(&lib_env, internal)?);
+                }
             }
             _ => return Err(format!("library {}: bad export spec", name)),
         }

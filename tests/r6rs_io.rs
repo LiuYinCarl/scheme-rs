@@ -1,0 +1,114 @@
+//! R6RS `(rnrs io ports)` additions: bytevector ports, character/octet
+//! accessors, transcoders and `call-with-port`.
+
+use scheme_rs::builtins::standard_env_with;
+use scheme_rs::dialect::Dialect;
+use scheme_rs::eval::eval_str;
+use scheme_rs::printer::write_to_string;
+
+fn ev(src: &str) -> String {
+    let env = standard_env_with(Dialect::R6rs);
+    match eval_str(src, &env) {
+        Ok(v) => write_to_string(&v),
+        Err(e) => panic!("eval failed for {:?}: {}", src, scheme_rs::error::strip(&e)),
+    }
+}
+
+#[test]
+fn bytevector_input_port_octets() {
+    let src = "
+      (define p (open-bytevector-input-port #vu8(1 2 3)))
+      (list (get-u8 p) (lookahead-u8 p) (get-u8 p) (get-u8 p) (get-u8 p)
+            (eof-object? (get-u8 p)))";
+    assert_eq!(ev(src), "(1 2 2 3 #<eof> #t)");
+}
+
+#[test]
+fn bytevector_port_decodes_characters() {
+    // 0xCE 0xBB is UTF-8 for λ.
+    let src = "
+      (define p (open-bytevector-input-port #vu8(#xCE #xBB)))
+      (list (lookahead-char p) (get-char p) (eof-object? (get-char p)))";
+    assert_eq!(ev(src), "(#\\λ #\\λ #t)");
+}
+
+#[test]
+fn invalid_utf8_raises_i_o_condition() {
+    let src = "
+      (guard (c ((i/o-error? c) 'i/o)) 
+        (lookahead-char (open-bytevector-input-port #vu8(#xFC #x80 #x80))))";
+    assert_eq!(ev(src), "i/o");
+}
+
+#[test]
+fn bytevector_output_port() {
+    let src = "
+      (call-with-values
+        (lambda () (open-bytevector-output-port))
+        (lambda (p extract)
+          (put-u8 p 1)
+          (put-bytevector p #vu8(2 3))
+          (put-string p \"ab\")
+          (extract)))";
+    assert_eq!(ev(src), "#vu8(1 2 3 97 98)");
+}
+
+#[test]
+fn string_port_readers() {
+    let src = "
+      (define p (open-string-input-port \"hero\"))
+      (list (get-string-n p 2) (get-char p) (port-eof? p) (get-char p)
+            (port-eof? p))";
+    assert_eq!(ev(src), "(\"he\" #\\r #f #\\o #t)");
+}
+
+#[test]
+fn transcoders_and_port_transcoder() {
+    assert_eq!(ev("(transcoder? (native-transcoder))"), "#t");
+    assert_eq!(ev("(transcoder? (make-transcoder (utf-8-codec)))"), "#t");
+    assert_eq!(ev("(transcoder? 5)"), "#f");
+    let src = "
+      (define p (transcoded-port (open-string-input-port \"x\")
+                                 (native-transcoder)))
+      (transcoder? (port-transcoder p))";
+    assert_eq!(ev(src), "#t");
+}
+
+#[test]
+fn port_kind_predicates_and_options() {
+    assert_eq!(
+        ev("(binary-port? (open-bytevector-input-port #vu8()))"),
+        "#t"
+    );
+    assert_eq!(ev("(textual-port? (open-string-input-port \"\"))"), "#t");
+    assert_eq!(ev("(file-options no-create)"), "no-create");
+    assert_eq!(ev("(buffer-mode block)"), "block");
+    assert_eq!(ev("(eol-style lf)"), "lf");
+}
+
+#[test]
+fn call_with_port_closes_the_port() {
+    let src = "
+      (define p (open-string-input-port \"abc\"))
+      (call-with-port p (lambda (q) (get-char q)))";
+    assert_eq!(ev(src), "#\\a");
+    let src = "
+      (define p (open-string-input-port \"abc\"))
+      (call-with-port p (lambda (q) q))
+      (get-char p)";
+    // The port was closed; reading returns the eof object rather than crashing.
+    assert_eq!(ev(src), "#<eof>");
+}
+
+#[test]
+fn file_input_port_with_transcoder() {
+    std::fs::create_dir_all("target/tmp").unwrap();
+    let path = format!("target/tmp/r6rs-io-{}.scm", std::process::id());
+    std::fs::write(&path, "(1 2) foo").unwrap();
+    let src = format!(
+        "(define p (open-file-input-port \"{}\" (file-options) (buffer-mode block) (native-transcoder)))
+         (list (get-datum p) (get-datum p))",
+        path
+    );
+    assert_eq!(ev(&src), "((1 2) foo)");
+}

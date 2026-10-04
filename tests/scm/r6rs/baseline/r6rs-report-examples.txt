@@ -466,9 +466,11 @@
 4.2.4 Identifiers/id 9
 4.2.6 Characters/ 
 4.2.6 Characters/(
+4.2.6 Characters/( & (x)
 4.2.6 Characters/A
 4.2.6 Characters/a
 4.2.6 Characters/alarm
+4.2.6 Characters/alarm & x
 4.2.6 Characters/backsapce
 4.2.6 Characters/delete
 4.2.6 Characters/esc
@@ -496,6 +498,8 @@
 4.2.6 Characters/space
 4.2.6 Characters/tab
 4.2.6 Characters/vtab
+4.2.6 Characters/x & (ff)
+4.2.6 Characters/x & ff
 4.2.7 Strings/esc
 4.2.7 Strings/lex exn 1
 4.2.7 Strings/lex exn 2
@@ -529,6 +533,7 @@
 6.6 Evaluation examples/*
 6.6 Evaluation examples/D800
 6.6 Evaluation examples/atan
+7.3 Examples/lib 1
 9.1 Primitive expression types/bool
 9.1 Primitive expression types/byte
 9.1 Primitive expression types/expr 1

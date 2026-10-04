@@ -8,6 +8,7 @@ Check issue 33.1/
 Check issue 33.2/
 Check issue 33.3/
 apply/
+bad utf8/
 be-like-begin-alt/
 issue #169 / 2/
 literal pattern match/

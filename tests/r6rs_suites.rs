@@ -104,6 +104,11 @@ fn run_program(env: &Rc<Env>, src: &str) -> Outcome {
         ),
     });
     for (i, form) in forms.iter().enumerate() {
+        if std::env::var("R6RS_TRACE").as_deref() == Ok("1") {
+            let s = scheme_rs::printer::write_to_string(form);
+            let brief: String = s.chars().take(160).collect();
+            eprintln!("[r6rs] form {}: {}", i, brief);
+        }
         if let Err(e) = eval_program(vec![form.clone()], env) {
             outcome.errors.push(format!("top-level form {}: {}", i, e));
         }

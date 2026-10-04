@@ -36,7 +36,8 @@ type Proj = Vec<(Sym, Vec<usize>)>;
 /// match tree, and every other identifier is renamed with `env`.
 pub fn expand_template(tmpl: &Value, env: &Rc<Env>) -> Result<Value, String> {
     let proj: Proj = Vec::new();
-    expand(tmpl, env, &proj)
+    let mut renames = std::collections::HashMap::new();
+    expand(tmpl, env, &proj, &mut renames)
 }
 
 fn pattern_var(env: &Rc<Env>, s: Sym) -> Option<Rc<SyntaxObj>> {
@@ -49,13 +50,28 @@ fn pattern_var(env: &Rc<Env>, s: Sym) -> Option<Rc<SyntaxObj>> {
     }
 }
 
-fn expand(v: &Value, env: &Rc<Env>, proj: &Proj) -> Result<Value, String> {
+fn expand(
+    v: &Value,
+    env: &Rc<Env>,
+    proj: &Proj,
+    renames: &mut std::collections::HashMap<Sym, Sym>,
+) -> Result<Value, String> {
     match v {
         Value::Symbol(s) => {
             if let Some(obj) = pattern_var(env, *s) {
                 return project(&obj, *s, proj);
             }
-            Ok(Value::Symbol(rename_sym(*s, env)))
+            // One fresh identifier per template identifier per expansion, so
+            // an introduced binding and its references agree.
+            let fresh = match renames.get(s) {
+                Some(f) => *f,
+                None => {
+                    let f = rename_sym(*s, env);
+                    renames.insert(*s, f);
+                    f
+                }
+            };
+            Ok(Value::Symbol(fresh))
         }
         Value::Pair(_) => {
             let (items, tail) =
@@ -80,15 +96,15 @@ fn expand(v: &Value, env: &Rc<Env>, proj: &Proj) -> Result<Value, String> {
                                 sub.push((*var, vec![j]));
                             }
                         }
-                        out.push(expand(&items[i], env, &sub)?);
+                        out.push(expand(&items[i], env, &sub, renames)?);
                     }
                     i += 2;
                 } else {
-                    out.push(expand(&items[i], env, proj)?);
+                    out.push(expand(&items[i], env, proj, renames)?);
                     i += 1;
                 }
             }
-            let mut out_v = expand(&tail, env, proj)?;
+            let mut out_v = expand(&tail, env, proj, renames)?;
             for x in out.into_iter().rev() {
                 out_v = cons(x, out_v);
             }
@@ -97,7 +113,7 @@ fn expand(v: &Value, env: &Rc<Env>, proj: &Proj) -> Result<Value, String> {
         Value::Vector(items) => {
             let items = items.borrow().clone();
             let as_list = crate::value::list_from_vec(items);
-            let expanded = expand(&as_list, env, proj)?;
+            let expanded = expand(&as_list, env, proj, renames)?;
             let vec_items =
                 proper_list(&expanded).ok_or_else(|| "syntax: bad vector template".to_string())?;
             Ok(Value::Vector(Rc::new(std::cell::RefCell::new(vec_items))))
@@ -214,9 +230,12 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "syntax->datum" => Ok(datum_of(&args[0])),
         "datum->syntax" => {
             let ctxt = as_syntax("datum->syntax", &args[0])?;
-            let renamed = rename_datum(&args[1], &ctxt.env, true)?;
+            // R6RS: the datum's identifiers take the context of `ctxt`. We
+            // deliberately do *not* rename them: this is the escape hatch that
+            // lets a macro introduce an identifier visible at the use site
+            // (e.g. the `break` of the report's `loop` example).
             Ok(Value::Syntax(Rc::new(SyntaxObj {
-                datum: renamed,
+                datum: args[1].clone(),
                 env: ctxt.env.clone(),
                 multi: None,
             })))
@@ -285,6 +304,32 @@ pub fn datum_of(v: &Value) -> Value {
     }
 }
 
+/// Like `datum_of`, but *keeps* the rename anchors: used to turn a macro
+/// expansion result into a form for evaluation, where hygienically renamed
+/// identifiers must still resolve at their definition site.
+pub fn strip_syntax(v: &Value) -> Value {
+    match v {
+        Value::Syntax(s) => strip_syntax(&s.datum),
+        Value::Pair(_) => {
+            if let Some((items, tail)) = list_to_vec(v) {
+                let items: Vec<Value> = items.iter().map(strip_syntax).collect();
+                let mut out = strip_syntax(&tail);
+                for x in items.into_iter().rev() {
+                    out = cons(x, out);
+                }
+                out
+            } else {
+                v.clone()
+            }
+        }
+        Value::Vector(items) => {
+            let items: Vec<Value> = items.borrow().iter().map(strip_syntax).collect();
+            Value::Vector(Rc::new(std::cell::RefCell::new(items)))
+        }
+        other => other.clone(),
+    }
+}
+
 fn as_syntax(name: &str, v: &Value) -> Result<Rc<SyntaxObj>, String> {
     match v {
         Value::Syntax(s) => Ok(s.clone()),
@@ -304,41 +349,5 @@ fn identifier_parts(name: &str, v: &Value) -> Result<(Sym, Rc<Env>), String> {
         },
         Value::Symbol(sym) => Ok((*sym, crate::builtins::global_env())),
         _ => Err(format!("{}: not an identifier", name)),
-    }
-}
-
-/// Rename every identifier in `datum` with `env` (used by `datum->syntax`).
-fn rename_datum(v: &Value, env: &Rc<Env>, top: bool) -> Result<Value, String> {
-    match v {
-        Value::Symbol(s) => Ok(Value::Symbol(rename_sym(*s, env))),
-        Value::Pair(_) => {
-            let (items, tail) =
-                list_to_vec(v).ok_or_else(|| "datum->syntax: circular".to_string())?;
-            if top {
-                if let Some(Value::Symbol(head)) = items.first() {
-                    if sym_str(*head) == "quote" {
-                        return Ok(v.clone());
-                    }
-                }
-            }
-            let items: Vec<Value> = items
-                .iter()
-                .map(|x| rename_datum(x, env, false))
-                .collect::<Result<_, _>>()?;
-            let mut out = rename_datum(&tail, env, false)?;
-            for x in items.into_iter().rev() {
-                out = cons(x, out);
-            }
-            Ok(out)
-        }
-        Value::Vector(items) => {
-            let items: Vec<Value> = items
-                .borrow()
-                .iter()
-                .map(|x| rename_datum(x, env, false))
-                .collect::<Result<_, _>>()?;
-            Ok(Value::Vector(Rc::new(std::cell::RefCell::new(items))))
-        }
-        other => Ok(other.clone()),
     }
 }
