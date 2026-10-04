@@ -71,6 +71,7 @@ asciinema + agg；见 `scripts/demos/*.demo`）。如何重新录制或新增演
 ```
 cargo build
 cargo run -- path/to/file.scm   # 运行文件
+cargo run -- --r6rs file.sls    # R6RS 模式（.sls/.r6rs 自动启用；也可用 #!r6rs）
 cargo run                        # REPL（语法高亮默认开启，--no-highlight 关闭）
 cargo test                       # 单元 + 集成测试（必须全绿）
 ```
@@ -85,6 +86,8 @@ cargo test                       # 单元 + 集成测试（必须全绿）
 - [docs/syntax-rules.md](docs/syntax-rules.md) — 宏系统与重命名式卫生
 - [docs/numeric-tower.md](docs/numeric-tower.md) — 数字塔与精确性规则
 - [docs/r5rs-compliance.md](docs/r5rs-compliance.md) — R5RS 符合性清单与有意偏差
+- [docs/r6rs-compliance.md](docs/r6rs-compliance.md) — R6RS 模式：支持范围、语料通过率与有意偏差
+- [docs/r6rs-plan.md](docs/r6rs-plan.md) — 驱动 R6RS 支持的测试先行计划（阶段、基线、进度）
 - [docs/extensions.md](docs/extensions.md) — R5RS 之外的扩展（random/runtime/trace/pretty-print 等）与纯 Scheme 标准库模块（list/string/option/result/vector/stream/map/set/format/buffer）
 - [docs/demos.md](docs/demos.md) — README 演示 gif 的录制方法
 - [docs/testing.md](docs/testing.md) — 测试体系、覆盖率与全部结果

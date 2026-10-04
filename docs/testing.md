@@ -181,11 +181,14 @@ form 逐条求值，一条失败不拖垮整份文件。
 `r6rs_harness_selftest` 保证 harness 本身可用。
 
 当前状态（2026-10-05）：R6RS reader 模式（大小写敏感、注释、字符/字符串
-转义、`#'` 等）、bytevector 与完整数字塔（复数、fixnum/flonum/bitwise）已落地。
-三份语料全部可完整读出：`r6rs-more` 18/23、`r6rs-stdlib-examples` 293/294、
-`r6rs-report-examples` 542/558 断言通过。报告里逐条打印失败原因
-（含 expected/got），基线记录的就是这些"必须继续通过"的用例。后续阶段见
-[r6rs-plan.md](r6rs-plan.md)。
+转义、`#'` 等）、bytevector 与完整数字塔（复数、fixnum/flonum/bitwise）、
+库系统、记录/哈希表/枚举、条件与 `guard`、Unicode、bytevector 端口与
+`syntax-case`/`quasisyntax` 都已落地。三份语料全部可完整读出：
+`r6rs-report-examples` 571/571、`r6rs-stdlib-examples` 295/295 断言通过且
+0 失败，`r6rs-more` 22/24（余 2 条为已记录的 SRFI-149/patvar 边缘语义）。
+报告里逐条打印失败原因（含 expected/got），基线记录的就是这些"必须继续
+通过"的用例；覆盖范围与已知偏差见 [r6rs-compliance.md](r6rs-compliance.md)，
+后续阶段见 [r6rs-plan.md](r6rs-plan.md)。
 
 ## 覆盖率
 

@@ -1,0 +1,106 @@
+# R6RS 符合性清单
+
+本文列出 scheme-rs 对 R6RS 的覆盖情况、有意偏差与已知取舍。验证依据是
+`tests/scm/r6rs/upstream/` 的三个语料（Ypsilon，BSD-3-Clause，见该项目
+`README.md`）：报告正文示例、标准库示例、实现级回归。总计划与阶段记录见
+[r6rs-plan.md](r6rs-plan.md)。
+
+当前通过率（`cargo test --test r6rs_suites -- --nocapture`）：
+
+| 语料 | 断言 | 失败 | 未跑到的 form |
+|---|---|---|---|
+| `r6rs.scm`（报告正文） | 571/571 | 0 | 3 |
+| `r6rs-lib.scm`（标准库） | 295/295 | 0 | 9 |
+| `r6rs-more.scm`（实现级回归） | 22/24 | 2 | 20 |
+
+## 语言模式
+
+R6RS 是 `Dialect::R6rs`，与默认的 R5RS 模式共存、互不影响：
+
+- 启用方式：源文件首行 `#!r6rs`、CLI `--r6rs`、`.sls`/`.r6rs` 后缀；
+- reader 按 `#!r6rs` 切换大小写敏感与 R6RS 词法；
+- body 内 `define` 用 `letrec*` 语义；`letrec` 未初始化引用按 `&assertion`；
+- `import` 解析为真正的库导入；R5RS 的 `require` 保持原样。
+
+R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/test.sh`）。
+
+## 完整支持的部分
+
+- **词法**：大小写敏感、`#|...|#`（嵌套）、`#;`、`[ ]`、`|...|`、R6RS
+  字符名与 `#\x...`、字符串 `\x..;` 与行延续、`#'`/`` #` ``/`#,`/`#,@`、
+  `#vu8(...)`、`s|f|d|l` 指数与 `<mantissa width>`、`+inf.0`/`+nan.0`、
+  复数字面量（`3+4i`、`+i`、`1.1@2.2`）。
+- **核心表达式**：`letrec*`、`when`、`unless`、`case-lambda`、
+  `let-values`/`let*-values`、`define-values`、`assert`、`do`、`guard`；
+  报告 §10 的展开过程限制（定义与已用绑定冲突时报语法违规）。
+- **quasiquotation**：多操作数 `(unquote e ...)`/`(unquote-splicing e ...)`
+  与嵌套 `,,@`。
+- **数字塔**：完整复数（直角/极坐标、精确零虚部规范化）、
+  `div`/`mod`/`div0`/`mod0`/`div-and-mod`/`exact-integer-sqrt`、
+  `(rnrs arithmetic fixnums)`/`flonums`/`bitwise`、`boolean=?`/`symbol=?`、
+  `rationalize` 的无穷退化区间。
+- **库系统**：`library`/`export`/`(rename ...)`/`import` 与
+  `only`/`except`/`prefix`/`rename`/`for` import set、按名字解析、磁盘
+  `.sls` 加载（含循环依赖检测）、导入绑定共享 location、宏导出保持卫生、
+  `(rnrs eval)` 的 `eval`/`environment`。
+- **记录/哈希表/枚举**：三套记录库（句法/过程/检查层）、`(rnrs hashtables)`
+  （含自定义 hash/等价）、`(rnrs enums)` 与 `define-enumeration`。
+- **条件与异常**：复合 `condition`、`define-condition-type`、标准条件类型、
+  `raise`/`raise-continuable`/`with-exception-handler`/`guard`。
+- **Unicode**：完整大小写映射（含最终 sigma）、`char-general-category`、
+  规范化（NFC/NFD/NFKC/NFKD）。
+- **I/O**：bytevector 端口、字符/字节访问器、transcoder 值与
+  `file-options`/`buffer-mode`/`eol-style`/`error-handling-mode`。
+- **`syntax-case`**：过程型 transformer、语法对象、`syntax`/
+  `quasisyntax`/`unsyntax`、`with-syntax`、`syntax->datum`/`datum->syntax`、
+  `identifier?`/`free-identifier=?`/`bound-identifier=?`/
+  `generate-temporaries`、`identifier-syntax`/`make-variable-transformer`。
+- **`(rnrs r5rs)`**：R6RS 报告里 R5RS 兼容库所需的绑定都在标准环境里。
+- **`(rnrs programs)`/`(rnrs files)`/`(rnrs sorting)`**：
+  `command-line`/`exit`、`file-exists?`/`delete-file`/`open-file-*`、
+  `list-sort`/`vector-sort`/`vector-sort!`。
+
+## 有意的偏差与限制
+
+### 库与导入
+
+- 每个 `(rnrs X)` 子库都 re-export 整个标准环境，尚未按报告拆分导出清单；
+- 顶层程序禁止重定义导入的绑定（报告要求），但**库体**允许遮蔽（Ypsilon
+  语料里自造 `define-values`/`define-record-type` 的库依赖这一点）；
+- 库版本引用只参与名字匹配，不做版本校验；`for` 的 phase level 被接受
+  但忽略（所有子库都在同一环境）；
+- 顶层环境隐式 `(import (rnrs))`，"未导入即未绑定"的严格校验未实施。
+
+### `syntax-case` / `syntax-rules`
+
+- 模式变量**逃出**其 `syntax-case` 作用域时不报错（报告要求语法违规），
+  当前按普通模板标识符处理（`r6rs-more` 的 `patvar out of context`）；
+- SRFI-149 的"省略号跟在含内层省略号的子模板后"扩展
+  （`(a b ...) ...`）未支持（`srfi-149 extensions`）；其它 SRFI-149
+  行为（自定义省略号、被绑定的省略号标识符使 `...` 失去含义、显式指定的
+  省略号标识符被绑定时报错）已实现；
+- `datum->syntax` 不做重命名（有意保留的卫生逃逸），因此把私有标识符
+  注入使用处作用域的库内省用例（`library inspection`）不完整；
+- body 内的过程型 transformer 在展开期求值（近似报告语义），其捕获的
+  自由标识符用启发式分析参与 §10 判定。
+
+### 数字与常量
+
+- `(expt 0 -5)` 报除零错误（报告该情形 unspecified，Ypsilon 返回
+  `+nan.0+nan.0i`）；
+- `(magnitude 1.1@2.2)`/`(angle 1.1@2.2)` 因内部用直角坐标存储不保证
+  与输入完全相等。
+- R6RS 下常量（`quote` 得到的向量）不可变，`vector-set!` 按 `&assertion`
+  报错；R5RS 模式保持可变。
+
+### I/O
+
+- 端口本体是 UTF-8 文本，transcoder 只记录、不参与真正的字节↔字符转码；
+- 缺 `port-position`/`set-port-position!` 与自定义端口
+  （`make-custom-*`），`&i/o-*` 细分条件类型未逐一区分。
+
+### 其它
+
+- 求值中途出错时，Scheme 写的 `dynamic-wind` after thunk 不执行（与 R5RS
+  模式的既有取舍一致）；
+- hashtable 是线性扫描（正确性优先，未做专门性能优化）。

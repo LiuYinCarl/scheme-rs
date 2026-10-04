@@ -71,6 +71,7 @@ Details: [docs/testing.md](docs/testing.md) (test system and full results),
 ```
 cargo build
 cargo run -- path/to/file.scm   # run a file
+cargo run -- --r6rs file.sls    # run in R6RS mode (.sls/.r6rs auto-detect; #!r6rs too)
 cargo run                        # REPL (syntax highlighting on by default, --no-highlight to disable)
 cargo test                       # unit + integration tests (must be green)
 ```
@@ -86,6 +87,10 @@ Design documents (in Chinese, aimed at readers learning interpreter design):
 - [docs/syntax-rules.md](docs/syntax-rules.md) — the macro system and renaming-based hygiene
 - [docs/numeric-tower.md](docs/numeric-tower.md) — the numeric tower and exactness rules
 - [docs/r5rs-compliance.md](docs/r5rs-compliance.md) — R5RS compliance checklist and intentional deviations
+- [docs/r6rs-compliance.md](docs/r6rs-compliance.md) — R6RS mode: what is
+  supported, corpus pass rates, and the intentional deviations
+- [docs/r6rs-plan.md](docs/r6rs-plan.md) — the test-first plan that drove the
+  R6RS work (phases, baselines, progress)
 - [docs/extensions.md](docs/extensions.md) — extensions beyond R5RS (random/runtime/trace/pretty-print etc.) and the pure-Scheme stdlib modules (list/string/option/result/vector/stream/map/set/format/buffer)
 - [docs/demos.md](docs/demos.md) — how the README demo gifs are recorded
 - [docs/testing.md](docs/testing.md) — test system, coverage, and full results
@@ -186,6 +191,11 @@ discard the current input, `(exit)` or Ctrl-D to quit.
 - I/O: full R5RS port set plus extensions `open-input-string
   open-output-string get-output-string call-with-output-string flush-output
   error` (used by the chibi test harness), and `load`.
+- R6RS mode (`--r6rs`, `#!r6rs`, `.sls`/`.r6rs`): R6RS reader, `library`/
+  `import`, records, hashtables, enums, conditions/`guard`, the full numeric
+  tower (complex, fixnums/flonums/bitwise), Unicode case/category/normalization,
+  bytevector ports, and `syntax-case`/`quasisyntax`. See
+  [docs/r6rs-compliance.md](docs/r6rs-compliance.md).
 
 ## Intentional deviations / omissions
 
