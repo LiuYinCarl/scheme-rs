@@ -2,6 +2,7 @@ pub mod builtins;
 pub mod dialect;
 pub mod env;
 pub mod eval;
+pub mod library;
 pub mod number;
 pub mod port;
 pub mod printer;

@@ -1,0 +1,109 @@
+//! R6RS library system: `library`, `import`/`export` and import sets.
+
+use scheme_rs::builtins::standard_env_with;
+use scheme_rs::dialect::Dialect;
+use scheme_rs::eval::eval_str;
+use scheme_rs::library;
+use scheme_rs::printer::write_to_string;
+
+fn ev(src: &str) -> String {
+    let env = standard_env_with(Dialect::R6rs);
+    match eval_str(src, &env) {
+        Ok(v) => write_to_string(&v),
+        Err(e) => panic!("eval failed for {:?}: {}", src, e),
+    }
+}
+
+fn ev_err(src: &str) -> String {
+    let env = standard_env_with(Dialect::R6rs);
+    match eval_str(src, &env) {
+        Err(e) => e,
+        Ok(v) => panic!(
+            "expected an error for {:?}, got {}",
+            src,
+            write_to_string(&v)
+        ),
+    }
+}
+
+#[test]
+fn import_rnrs_provides_the_standard_bindings() {
+    assert_eq!(ev("(import (rnrs)) (car '(1 2))"), "1");
+    assert_eq!(ev("(import (rnrs base)) (+ 1 2)"), "3");
+    // Note: R6RS mode's top-level environment is pre-populated with the
+    // `(rnrs)` bindings (an implicit `(import (rnrs))`), so `car` also works
+    // without an explicit import. See docs/r6rs-plan.md for this deviation.
+    assert_eq!(ev("(car '(1 2))"), "1");
+}
+
+#[test]
+fn user_library_exports_variables_and_renames() {
+    let src = "
+        (library (my lib)
+          (export f (rename g gg))
+          (import (rnrs))
+          (define (f x) (+ x 1))
+          (define (g x) (* x 2)))
+        (import (my lib))
+        (list (f 1) (gg 3))";
+    assert_eq!(ev(src), "(2 6)");
+}
+
+#[test]
+fn import_sets_only_except_prefix_rename() {
+    let libs = "
+        (library (a) (export x y) (import (rnrs))
+          (define x 1) (define y 2))";
+    assert_eq!(ev(&format!("{} (import (only (a) x)) x", libs)), "1");
+    assert!(ev_err(&format!("{} (import (only (a) x)) y", libs)).contains("unbound variable"));
+    assert_eq!(ev(&format!("{} (import (except (a) x)) y", libs)), "2");
+    assert_eq!(ev(&format!("{} (import (prefix (a) p:)) p:x", libs)), "1");
+    assert_eq!(ev(&format!("{} (import (rename (a) (x z))) z", libs)), "1");
+}
+
+#[test]
+fn exported_macros_stay_hygienic() {
+    let src = "
+        (library (m)
+          (export twice)
+          (import (rnrs))
+          (define-syntax twice
+            (syntax-rules ()
+              ((_ e) (begin e e)))))
+        (import (m))
+        (let ((n 0)) (twice (set! n (+ n 1))) n)";
+    assert_eq!(ev(src), "2");
+}
+
+#[test]
+fn imported_binding_observes_library_mutation() {
+    // R6RS makes the imported binding immutable, but the library's own
+    // `set!` must be visible to importers; the location is shared.
+    let src = "
+        (library (counter)
+          (export get bump!)
+          (import (rnrs))
+          (define n 0)
+          (define (get) n)
+          (define (bump!) (set! n (+ n 1))))
+        (import (counter))
+        (bump!)
+        (bump!)
+        (get)";
+    assert_eq!(ev(src), "2");
+}
+
+#[test]
+fn library_loaded_from_disk() {
+    let dir = format!("{}/target/tmp/r6rs-libs", env!("CARGO_MANIFEST_DIR"));
+    let libdir = format!("{}/foo", dir);
+    std::fs::create_dir_all(&libdir).unwrap();
+    std::fs::write(
+        format!("{}/bar.sls", libdir),
+        "(library (foo bar) (export double) (import (rnrs))
+           (define (double x) (* x 2)))",
+    )
+    .unwrap();
+    library::add_search_dir(std::path::PathBuf::from(&dir));
+    assert_eq!(ev("(import (foo bar)) (double 21)"), "42");
+}

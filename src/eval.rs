@@ -1357,6 +1357,16 @@ fn special(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State
             let d = desugar_case_lambda(&args)?;
             Ok(State::Eval(d, env))
         }
+        "import" => {
+            for spec in &args {
+                crate::library::import_into(&env, spec)?;
+            }
+            Ok(State::Return(Value::Unspecified))
+        }
+        "library" => {
+            crate::library::eval_library_form(&args, env.dialect())?;
+            Ok(State::Return(Value::Unspecified))
+        }
         "do" => {
             let d = desugar_do(&args)?;
             Ok(State::Eval(d, env))

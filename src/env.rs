@@ -92,6 +92,13 @@ impl Env {
         self.vars.borrow_mut().remove(&s);
         self.macros.borrow_mut().insert(s, t);
     }
+
+    /// Bind `s` as an alias of an existing location (library imports). The
+    /// shared location keeps library-internal mutation visible to importers.
+    pub fn define_alias(&self, s: Sym, loc: Rc<RefCell<Value>>) {
+        self.macros.borrow_mut().remove(&s);
+        self.vars.borrow_mut().insert(s, loc);
+    }
 }
 
 pub enum Meaning {
@@ -124,6 +131,8 @@ pub const KEYWORDS: &[&str] = &[
     "unless",
     "case-lambda",
     "assert",
+    "import",
+    "library",
     "do",
     "delay",
     "quasiquote",

@@ -20,8 +20,9 @@
 
 只做了两处适配，都在 harness 侧、不改动上游文件：
 
-1. 上游首行的 `(import (core) (test-lite))` 由 `prelude.scm` 里的
-   no-op `import` 宏吞掉，直到真正的库系统落地。
+1. 上游首行的 `(import (core) (test-lite))` 现在走真正的库系统：
+   `(core)` 由 harness 注册为标准环境的别名，`prelude.scm` 本身就是一个
+   `(library (test-lite) ...)`。
 2. `prelude.scm` 复刻了上游 `(test-lite)` 中本语料用到的 API
    （`test-begin/end`、`test-equal`、`test-eval!`、各 violation 断言），
    并把结果按 `#PASS`/`#FAIL` 行写到当前输出端口。

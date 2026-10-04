@@ -154,7 +154,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
   与输入完全相等（要精确需按极坐标存储复数值）。
 - `(expt 0 -5)` 报除零错误（R5RS 语义），而报告该情形是 unspecified。
 
-### P4 库系统
+### P4 库系统（进行中）
 
 - `library` 形式、`export`、`import`（`only`/`except`/`prefix`/`rename`）、
   import set 与版本；
@@ -163,6 +163,23 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 - 删除 P0 的 no-op `import` stub。
 
 验收：上游文件的 `import` 行不再需要 stub；`r6rs.scm` 全部章节可跑。
+
+已完成（`src/library.rs`）：`library` 形式、`export`/`(rename ...)` 导出、
+`import` 与四种 import set（`only`/`except`/`prefix`/`rename`）、按名字
+解析库、从磁盘加载 `foo/bar.sls`（含循环依赖检测）、导入绑定共享 location
+（库内部 `set!` 对导入方可见）、宏可导出且保持卫生。harness 的
+`(test-lite)` 已改成真正的库，`(core)` 作为标准环境别名注册，no-op
+`import` stub 已删除；语料现在真的在跑 `(import (core) (test-lite))`。
+
+已知偏差（待 P4 收尾）：
+
+- 所有 `(rnrs X)` 子库目前都 re-export 整个标准环境，尚未按报告拆分每个
+  库的导出清单（`(rnrs base)` 与 `(rnrs unicode)` 现在导出相同集合）。
+- R6RS 模式顶层环境预置了 `(rnrs)` 绑定，相当于隐式 `(import (rnrs))`；
+  "未导入即未绑定"的严格校验尚未实施。
+- 库版本引用（`(rnrs base (6))`）只参与名字匹配，不做版本校验。
+- `(rnrs eval)` 暂用现有的 `eval`/`environment`，未提供真正的一等环境
+  以 import set 构造。
 
 ### P5 记录、哈希表、枚举
 
@@ -241,7 +258,7 @@ R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不�
 | P1 词法与读取器 | 已完成 | reader 词法/bytevector/letrec*/body/REPL；复数字面量归 P3 |
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
 | P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
-| P4 库系统 | 未开始 | |
+| P4 库系统 | 进行中 | 机制/import set/磁盘加载完成；余子库导出拆分与严格导入 |
 | P5 记录/哈希表/枚举 | 未开始 | |
 | P6 条件与异常 | 未开始 | |
 | P7 Unicode | 未开始 | |

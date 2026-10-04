@@ -357,6 +357,7 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in crate::rnrs_arith::NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
+    crate::library::install_standard_libraries(&env);
     GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
     env
 }

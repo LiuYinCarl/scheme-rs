@@ -17,6 +17,27 @@
 ;;; runs; until conditions are implemented those tests report an eval error
 ;;; rather than a false pass.
 
+(library (test-lite)
+  (export format
+          test-begin
+          test-end
+          test-report
+          test-comment
+          test-section-begin
+          test-eval!
+          test-equal
+          test-equal-evaluated
+          test-eq
+          test-eqv
+          test-values
+          test-assert
+          test-violation
+          test-lexical-exception
+          test-syntax-violation
+          test-assertion-violation
+          test-i/o-error)
+  (import (core))
+
 (define %%r6rs-section "-")
 (define %%r6rs-pass-count 0)
 (define %%r6rs-fail-count 0)
@@ -163,11 +184,6 @@
 (define (test-section-begin name)
   (test-begin name))
 
-;; Imports are accepted and ignored until the real library system lands.
-(define-syntax import
-  (syntax-rules ()
-    ((_ import-set ...) (if #f #f))))
-
 (define-syntax test-eval!
   (syntax-rules ()
     ((_ expr) (%%r6rs-eval 'expr))))
@@ -234,3 +250,5 @@
   (syntax-rules ()
     ((_ name expr) (%%r6rs-check-condition name 'expr (lambda (c) (i/o-error? c))))
     ((_ expr) (%%r6rs-check-condition "" 'expr (lambda (c) (i/o-error? c))))))
+
+  ) ; library (test-lite)

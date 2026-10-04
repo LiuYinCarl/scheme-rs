@@ -65,6 +65,9 @@ struct Outcome {
 /// A fresh interpreter environment with the harness prelude loaded.
 fn prelude_env() -> Rc<Env> {
     let env = standard_env_with(Dialect::R6rs);
+    // The vendored suites start with `(import (core) (test-lite))`; `(core)`
+    // is Ypsilon's core library, which we alias to the standard environment.
+    scheme_rs::library::register_alias("core", "rnrs").expect("register (core) library");
     let prelude = std::fs::read_to_string(manifest_path("tests/scm/r6rs/prelude.scm"))
         .expect("read tests/scm/r6rs/prelude.scm");
     eval_str(&prelude, &env).unwrap_or_else(|e| panic!("r6rs prelude failed to load: {}", e));

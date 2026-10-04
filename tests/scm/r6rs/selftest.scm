@@ -2,6 +2,8 @@
 ;; (pre-R6RS) interpreter can already run. If this fails, the harness itself
 ;; is broken and the upstream-suite numbers mean nothing.
 
+(import (core) (test-lite))
+
 (test-begin "harness self-test")
 (test-equal "arith" (+ 1 2) => 3)
 (test-equal "list" '(1 2 3) => (1 2 3))
