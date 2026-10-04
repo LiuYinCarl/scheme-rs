@@ -1,0 +1,214 @@
+# R6RS 支持计划（测试先行）
+
+本文件是 scheme-rs 增加 R6RS 支持的总计划。原则：**进度以语料通过率
+为准，不以"看起来实现了"为准**；测试先行，实现逐步推高通过率，且
+R5RS 现有行为全程保持全绿。
+
+## 目标与判定标准
+
+目标是"能正确运行大部分 R6RS 程序"，判定标准是
+`tests/scm/r6rs/upstream/` 三个语料的通过率：
+
+| 语料 | 内容 | 断言数（约） |
+|---|---|---|
+| `r6rs.scm` | R6RS 报告正文全部示例，按章节分组 | 579 |
+| `r6rs-lib.scm` | R6RS 标准库报告全部示例，按库分组 | 388 |
+| `r6rs-more.scm` | `syntax-case`/`library`/卫生边界的实现级回归 | 104 |
+
+来源、许可、适配方式见 [../tests/scm/r6rs/README.md](../tests/scm/r6rs/README.md)。
+标准文档（PDF + 可 grep 的 LaTeX/HTML 源码）用
+`bash scripts/fetch-r6rs-refs.sh` 下载到 `references/r6rs/`（gitignore）。
+
+不是目标的东西：
+
+- 不追求成为 R6RS 的"参考实现"：库的完整度按语料覆盖为准，边缘情形
+  按报告措辞实现，不做报告没要求的扩展；
+- 不为性能做专门优化；R6RS 只要求语义正确，现有的显式续延机不变；
+- 不破坏 R5RS：R6RS 是第二种语言模式，R5RS 的默认行为、三套套件与
+  15 个真实程序必须一直全绿。
+
+## 现状差距
+
+已具备、可直接复用的部分（这是起点好的原因）：
+
+- 显式续延机：正确尾调用、multi-shot `call/cc`、`dynamic-wind`
+  的 common-tail 算法（`src/eval.rs`）；
+- 卫生 `syntax-rules`、重命名解析（`src/syntax_rules.rs`、`src/env.rs`）；
+- 数字塔的精确整数/有理数、`exact?`/`inexact?` 传染规则
+  （`src/number.rs`）；
+- 测试基础设施：进程内求值、字符串端口捕获、白名单/基线机制
+  （`tests/r5rs_suites.rs`、本计划的 harness）。
+
+缺口按影响排序：
+
+| 缺口 | 位置 | 规模 |
+|---|---|---|
+| 库系统（`library`/`import`/`export`/import set） | `src/env.rs`、`src/builtins.rs` 的 `require` | 大 |
+| `syntax-case` 与语法对象 | `src/syntax_rules.rs`、`src/value.rs` | 大 |
+| 条件与异常（`raise`/`guard`/`condition` 体系） | `src/eval.rs` 的错误模型 | 大 |
+| R6RS I/O（transcoder、bytevector 端口、自定义端口） | `src/port.rs` | 大 |
+| 数字塔补全（复数、`div/mod`、`fx`/`fl`/bitwise） | `src/number.rs`、`src/builtins.rs` | 中 |
+| 记录、哈希表、枚举 | 新 `Value` 变体 | 中 |
+| 词法/读取器（大小写、`#vu8`、`#\x..`、`#\|..\|#`、`#;`） | `src/reader.rs` | 中 |
+| 核心派生形式（`letrec*`、`case-lambda`、`let-values`…） | `src/eval.rs` | 小 |
+| Unicode 字符串/字符 | `src/builtins.rs` + 依赖 | 中 |
+
+## 语言模式与兼容性策略
+
+R6RS 与 R5RS 有几处**不可共存**的差异，必须显式分模式，不能偷偷改默认：
+
+1. **大小写**：R6RS 标识符大小写敏感；现行 reader 按 R5RS 折叠小写
+   （`docs/r5rs-compliance.md` 已记录该取舍）。两者只能一模式一个。
+2. **body 内的 define**：R6RS 是 `letrec*`（从左到右逐个赋值），R5RS
+   是 letrec 语义（全部求值完再统一赋值）。现行 `BodyInit` 是后者，
+   R5RS pitfall 1.x 依赖它，不能改默认。
+3. **绑定面**：R6RS 顶层程序只有一个 `(import ...)`，绑定来自库；
+   现在是一个全局环境 + `require` 磁盘加载。
+
+方案：引入 `Dialect { R5rs, R6rs }`。
+
+- 选择方式：源文件首行 `#!r6rs`；CLI `--r6rs`；`.sls` 后缀；
+  REPL 提供切换命令（细节在 P1 定）。
+- reader 接收选项（大小写、扩展词法），不再读线程全局开关；
+- `read`/`get-datum` 等运行时读取沿用**当前程序**的模式；
+- body 语义按 dialect 选择 `BodyInit` 的 sequential 标志；
+- `import` 在 R6RS 模式下解析为真正的库导入，R5RS 模式的 `require`
+  保持现状。
+
+## 阶段划分
+
+每阶段结束必须 `bash scripts/test.sh` 全绿，并更新 `baseline/`。验收
+一律写成语料里的章节名，避免"感觉差不多了"。
+
+### P0 基础设施（本次）
+
+- 标准文档落盘 + 可复现下载脚本（带 sha256 校验）；
+- 语料 vendor（逐字，附许可与来源）；
+- `prelude.scm` harness + 基线棘轮 + selftest；
+- 本计划书。
+
+验收：`r6rs_harness_selftest` 全过；三个语料报告 `0/N`（reader 未就绪
+属预期），R5RS 全套不受影响。
+
+### P1 词法与读取器
+
+- `Dialect`/`ReadOptions` 贯通 reader、`read`、REPL、CLI；
+- R6RS 大小写敏感；
+- `#| ... |#`（可嵌套）、`#;`、`#vu8(...)`、`#\xHH`、`#\xNNNN;`、
+  `\xNN;` 字符串转义、`|...|` 标识符、`+inf.0`/`-inf.0`/`+nan.0`、
+  `#!r6rs`/`#!eof`；
+- body 语义切换 + `letrec*`。
+
+验收：`r6rs.scm` 能完整读出；第 1/2 章与 `lex exn` 段通过。
+
+### P2 核心表达式与派生形式
+
+- `letrec*`、`when`、`unless`、`case-lambda`、`let-values`、
+  `let*-values`、`define-values`、`assert`、`(rnrs control)` 的 `do`；
+- 多值在 body/顶层 define 中的语义。
+
+验收：`r6rs.scm` 的 11.4/11.5/11.16–11.18 段通过。
+
+### P3 数字塔
+
+- 复数（`make-rectangular` 等）与实数的完整谓词/运算；
+- `div`/`mod`/`div0`/`mod0`/`div-and-mod`/`exact-integer-sqrt`；
+- `(rnrs arithmetic fixnums)`、`flonums`、`bitwise`；
+- `+inf.0`/`+nan.0` 打印与比较。
+
+验收：`r6rs-lib.scm` 第 3/4 章通过。
+
+### P4 库系统
+
+- `library` 形式、`export`、`import`（`only`/`except`/`prefix`/`rename`）、
+  import set 与版本；
+- `(rnrs ...)` 库清单，先本地实现后按需 Scheme 化；
+- 一等环境 + `(rnrs eval)` 的 `eval`；
+- 删除 P0 的 no-op `import` stub。
+
+验收：上游文件的 `import` 行不再需要 stub；`r6rs.scm` 全部章节可跑。
+
+### P5 记录、哈希表、枚举
+
+- `define-record-type` 全套（描述符、构造器描述符、继承、`sealed`/
+  `opaque`/`nongenerative`）；
+- `(rnrs hashtables)`（含自定义 hash/等价）；
+- `(rnrs enums)`。
+
+验收：`r6rs-lib.scm` 第 5/6/7 章通过。
+
+### P6 条件与异常
+
+- `condition`/`condition-type`/`define-condition-type` 与标准条件类；
+- `raise`、`raise-continuable`、`with-exception-handler`、`guard`；
+- 错误模型从 `Result<_, String>` 改为可处理的条件对象；
+- 抛出时 `dynamic-wind` 的 after 必须执行，`guard` 能续行。
+
+验收：全部 `test-*-violation` 断言通过，且 harness 收紧到校验条件类型。
+
+### P7 Unicode 字符串与字符
+
+- `string-upcase`/`downcase`/`foldcase`/`titlecase`（含
+  `Straße → STRASSE`）、`char-general-category`、`char-title-case?`、
+  `string-normalize-{nfd,nfc,nfkd,nfkc}`（引入 Unicode 数据依赖）。
+
+验收：`r6rs-lib.scm` 第 1/2 章通过。
+
+### P8 I/O
+
+- transcode/编解码、bytevector 端口、`file-options`/`buffer-mode`；
+- `(rnrs io ports)` 与 `(rnrs io simple)` 全量。
+
+验收：`r6rs-lib.scm` 第 8 章通过。
+
+### P9 `syntax-case`
+
+- 语法对象/wrap，`syntax`/`quasisyntax`/`unsyntax`、
+  `identifier-syntax`、`syntax-violation`；
+- 现有 `syntax-rules` 保持兼容（可建立在同一语法对象之上）。
+
+验收：`r6rs-more.scm` 的卫生/`syntax-case` 段通过。
+
+### P10 收尾
+
+- `(rnrs r5rs)` 兼容库、`(rnrs programs)` 的 `command-line`/`exit`、
+  `(rnrs files)`、`(rnrs sorting)`；
+- 三个语料全部通过并锁进基线；
+- 文档：`docs/r6rs-compliance.md`、`docs/r6rs-plan.md` 进度与取舍同步，
+  README 更新语言模式说明。
+
+## 测试与 CI 策略
+
+- 普通 `cargo test` 即跑 R6RS 语料；`baseline/` 是"不许退化"的棘轮，
+  新增通过用 `R6RS_BLESS=1 cargo test --test r6rs_suites` 收进基线；
+- 每次 vendor 更新必须改 `# fnv1a64`，改语料与改基线在同一次提交里
+  可审阅；
+- 语料按顶层 form 逐条求值，一条失败不拖垮整份文件；读取失败会明确
+  报告"corpus not readable yet"，绝不把 0 通过伪装成通过；
+- violation 断言在 P6 之前只允许失败，harness 不把"没有异常"判为通过。
+
+## 风险
+
+| 风险 | 说明 | 缓解 |
+|---|---|---|
+| 库系统与现有全局环境冲突 | `GLOBAL_ENV` 是 ambient authority，`eval`/`load` 都依赖它 | P4 一并改为显式环境传递 |
+| `syntax-case` 重构宏系统 | 现有卫生是重命名式，无语法对象 | P9 放最后；先保证 `syntax-rules` 回归 |
+| 条件系统改动错误模型 | `run` 现在直接返回字符串错误 | P6 集中改，之前不动错误路径 |
+| 大小写模式切换波及现有代码 | reader/`read`/`string->symbol` 行为 | P1 一次性贯通并加回归 |
+| 语料来自实现（含实现级回归） | `r6rs-more.scm` 有 Ypsilon 特有行为 | 该语料单独基线，允许最后完成 |
+
+## 进度跟踪
+
+| 阶段 | 状态 | 备注 |
+|---|---|---|
+| P0 基础设施 | 进行中 | 文档/语料/harness/计划书落地 |
+| P1 词法与读取器 | 未开始 | |
+| P2 核心派生形式 | 未开始 | |
+| P3 数字塔 | 未开始 | |
+| P4 库系统 | 未开始 | |
+| P5 记录/哈希表/枚举 | 未开始 | |
+| P6 条件与异常 | 未开始 | |
+| P7 Unicode | 未开始 | |
+| P8 I/O | 未开始 | |
+| P9 `syntax-case` | 未开始 | |
+| P10 收尾 | 未开始 | |

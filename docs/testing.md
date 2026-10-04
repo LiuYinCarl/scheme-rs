@@ -167,6 +167,21 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
 合计 172 个测试（55 scheme_units + 20 r5rs_suites + 82 边界套件 +
 15 crate 内单元），CI 在 Ubuntu 与 macOS 双平台运行。
 
+## R6RS 一致性（测试先行）
+
+`tests/r6rs_suites.rs` 跑 `tests/scm/r6rs/upstream/` 下三份 R6RS 语料
+（Ypsilon 的报告示例套件，共约 1071 条断言，来源与许可见
+[../tests/scm/r6rs/README.md](../tests/scm/r6rs/README.md)）。语料通过
+`tests/scm/r6rs/prelude.scm` 复刻的 `(test-lite)` API 报告结果，按顶层
+form 逐条求值，一条失败不拖垮整份文件。
+
+进度用 `baseline/<suite>.txt` 棘轮：记录语料字节摘要与"必须继续通过"
+的用例集合，测试断言基线用例全部通过；新通过用
+`R6RS_BLESS=1 cargo test --test r6rs_suites` 收进基线。
+`r6rs_harness_selftest` 保证 harness 本身可用。当前三份语料的 reader
+尚未就绪，报告为 `0/N` 并打印首个读取错误——这是计划中的起点，详见
+[r6rs-plan.md](r6rs-plan.md)。
+
 ## 覆盖率
 
 - 本地实测（cargo-llvm-cov）：**行覆盖率 82.55%**（10250 行）。
@@ -185,4 +200,3 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
 见 [benchmarks.md](benchmarks.md)（各用例测量内容、最新参考值、
 测量环境与复现方法）。CI 的 bench job 只做记录（上传 artifact），
 不设回归门禁。
-

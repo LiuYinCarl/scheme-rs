@@ -1,1 +1,5 @@
 /target
+
+# Large third-party reference material (R6RS specs). Re-fetch with
+# scripts/fetch-r6rs-refs.sh; see docs/r6rs-plan.md.
+/references/
