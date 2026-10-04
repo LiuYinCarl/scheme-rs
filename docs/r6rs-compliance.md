@@ -59,6 +59,8 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 - **`(rnrs programs)`/`(rnrs files)`/`(rnrs sorting)`**：
   `command-line`/`exit`、`file-exists?`/`delete-file`/`open-file-*`、
   `list-sort`/`vector-sort`/`vector-sort!`。
+- **`(rnrs base)` 补全**：`boolean=?`/`symbol=?`、`vector-map`/
+  `vector-for-each`/`string-for-each`。
 
 ## 有意的偏差与限制
 

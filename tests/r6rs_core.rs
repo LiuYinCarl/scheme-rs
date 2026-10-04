@@ -192,6 +192,25 @@ fn rnrs_programs_command_line() {
 }
 
 #[test]
+fn rnrs_base_vector_and_string_iteration() {
+    assert_eq!(r6rs("(vector-map + '#(1 2 3) '#(10 20 30))"), "#(11 22 33)");
+    assert_eq!(
+        r6rs("(let ((n 0)) (vector-for-each (lambda (x) (set! n (+ n x))) '#(1 2 3)) n)"),
+        "6"
+    );
+    assert_eq!(
+        r6rs(
+            "(let ((acc '()))
+                (string-for-each (lambda (c) (set! acc (cons c acc))) \"abc\")
+                (string=? (list->string acc) \"cba\"))"
+        ),
+        "#t"
+    );
+    // Unequal lengths are an assertion violation, like multi-list `map`.
+    assert!(!ev_err(Dialect::R6rs, "(vector-map + '#(1 2) '#(3))").is_empty());
+}
+
+#[test]
 fn case_clause_requires_a_datum_list() {
     // R6RS: a non-`else` clause starts with a list of datums. A bare
     // identifier is a syntax violation, not a runtime `memv` error.

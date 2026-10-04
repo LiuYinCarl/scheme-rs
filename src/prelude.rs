@@ -14,6 +14,7 @@ pub const ENUMS: &str = include_str!("prelude/enums.scm");
 pub const CONDITIONS: &str = include_str!("prelude/conditions.scm");
 pub const LISTS: &str = include_str!("prelude/lists.scm");
 pub const SORTING: &str = include_str!("prelude/sorting.scm");
+pub const VECTORS: &str = include_str!("prelude/vectors.scm");
 
 /// Evaluate the embedded glue in a freshly built environment.
 pub fn install(env: &Rc<Env>) {
@@ -24,6 +25,7 @@ pub fn install(env: &Rc<Env>) {
         ("conditions", CONDITIONS),
         ("lists", LISTS),
         ("sorting", SORTING),
+        ("vectors", VECTORS),
     ] {
         crate::eval::eval_str(src, env)
             .unwrap_or_else(|e| panic!("builtin prelude ({}): {}", what, e));
