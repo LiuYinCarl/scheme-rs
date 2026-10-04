@@ -180,6 +180,18 @@ fn r6rs_vector_constants_are_immutable() {
 }
 
 #[test]
+fn rnrs_programs_command_line() {
+    // (command-line) is a non-empty list of strings (program name first).
+    assert_eq!(
+        r6rs(
+            "(and (list? (command-line)) (>= (length (command-line)) 1)
+                   (for-all string? (command-line)))"
+        ),
+        "#t"
+    );
+}
+
+#[test]
 fn case_clause_requires_a_datum_list() {
     // R6RS: a non-`else` clause starts with a list of datums. A bare
     // identifier is a syntax violation, not a runtime `memv` error.

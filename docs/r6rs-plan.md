@@ -385,6 +385,11 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 - 文档：`docs/r6rs-compliance.md`、`docs/r6rs-plan.md` 进度与取舍同步，
   README 更新语言模式说明。
 
+已完成：`(rnrs files)`（`file-exists?`/`delete-file`/`open-file-*`）、
+`(rnrs sorting)`（`list-sort`/`vector-sort`/`vector-sort!`）、
+`(rnrs programs)`（`command-line`、`exit`）都已就位。剩余是若干
+`syntax-case`/SRFI-149 边缘语义与"子库导出拆分"（见上）。
+
 ## 测试与 CI 策略
 
 - 普通 `cargo test` 即跑 R6RS 语料；`baseline/` 是"不许退化"的棘轮，
@@ -413,10 +418,10 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 | P1 词法与读取器 | 已完成 | reader 词法/bytevector/letrec*/body/REPL；复数字面量归 P3 |
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
 | P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
-| P4 库系统 | 进行中 | 机制/import set/磁盘加载完成；余子库导出拆分与严格导入 |
+| P4 库系统 | 进行中 | 机制/import set/磁盘加载/`for`/`environment` 完成；余子库导出拆分与严格导入 |
 | P5 记录/哈希表/枚举 | 已完成 | 记录三库、哈希表、枚举全部落地 |
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 进行中 | bytevector 端口/字符字节访问/transcoder 值完成；余自定义端口与真正转码 |
-| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/identifier-syntax 完成；余边缘语义 |
-| P10 收尾 | 未开始 | |
+| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax 完成；余 SRFI-149 与 patvar 逃逸检查 |
+| P10 收尾 | 进行中 | programs/files/sorting 就位；余 `docs/r6rs-compliance.md` 与 README |

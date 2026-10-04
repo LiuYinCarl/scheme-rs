@@ -371,6 +371,9 @@ pub const PRIMITIVES: &[&str] = &[
     "current-directory",
     "file-exists?",
     "delete-file",
+    // (rnrs programs)
+    "command-line",
+    "exit",
     "pretty-print",
     "trace",
     "untrace",
@@ -2266,6 +2269,21 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let path = want_str(name, &args[0])?.borrow().clone();
             std::fs::remove_file(&path).map_err(|e| format!("delete-file: {}: {}", path, e))?;
             ret(Value::Unspecified)
+        }
+        "command-line" => {
+            arity(name, &args, 0)?;
+            let items: Vec<Value> = std::env::args().map(make_string).collect();
+            ret(list_from_vec(items))
+        }
+        "exit" => {
+            arity_range(name, &args, 0, 1)?;
+            let code = match args.first() {
+                None => 0,
+                Some(Value::Bool(false)) => 1,
+                Some(Value::Int(i)) => i.to_string().parse::<i32>().unwrap_or(0),
+                Some(_) => 0,
+            };
+            std::process::exit(code);
         }
         "pretty-print" => {
             arity_range(name, &args, 1, 2)?;
