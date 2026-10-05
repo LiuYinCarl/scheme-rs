@@ -16,6 +16,9 @@
 此外 `tests/r6rs_larceny.rs` 端到端跑 Larceny 的真实 R6RS 程序
 （`test/R6RS/`，见 `tests/scm/r6rs/upstream-larceny/`）：6/6 通过，
 包括 Larceny 的 R6RS 回归程序（ticket 515/536/539）与记录/异常示例。
+`tests/r6rs_msgpack.rs` 加载第三方库 r6rs-msgpack（`(msgpack)`，BSD-2：
+`syntax-case`/`eval`/`environment`/bytevector 位运算）并核对它的
+pack/unpack 精确编码。
 
 ## 语言模式
 

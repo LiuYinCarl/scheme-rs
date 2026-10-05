@@ -100,3 +100,15 @@ fn exceptions_program_ends_with_an_uncaught_raise() {
     assert!(out.contains("should be a number"));
     assert!(out.contains("I am error:"));
 }
+
+#[test]
+fn minimal_top_level_programs() {
+    for file in ["nothing.sch", "nothingBig.sch"] {
+        let (res, out) = run_program(file, "");
+        res.unwrap_or_else(|e| panic!("{} failed: {}", file, scheme_rs::error::strip(&e)));
+        assert!(out.is_empty(), "{} produced output", file);
+    }
+    // `(command-line)` is environment-dependent, so only check it runs.
+    let (res, _) = run_program("cmdline.sch", "");
+    res.unwrap_or_else(|e| panic!("cmdline.sch failed: {}", scheme_rs::error::strip(&e)));
+}

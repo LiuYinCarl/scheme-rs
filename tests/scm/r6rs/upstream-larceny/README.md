@@ -19,5 +19,9 @@
 | `cpointR6.sch` | R6RS 记录库报告里的 `point` 例子（句法 + 检查层） |
 | `grabbag.sch` | 一次 import 几乎所有 `(rnrs ...)` 库 |
 | `exceptions.sch` | 条件/异常系统，程序末尾故意非续延重抛 |
+| `nothing.sch` / `nothingBig.sch` | 最小 R6RS 程序（分别 import `(rnrs base)` 与 `(rnrs)`） |
+| `cmdline.sch` | `(rnrs programs)` 的 `command-line` |
 
 驱动见 `tests/r6rs_larceny.rs`（进程内以 R6RS 模式求值、捕获输出）。
+同目录的 `earley.sch`/`nboyer.sch` 是需读入规模参数的基准程序（输入 1000/5
+会让树遍历解释器跑数分钟），未纳入测试。
