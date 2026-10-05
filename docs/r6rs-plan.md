@@ -430,5 +430,5 @@ bulk 读取器与 transcoder 访问器已补齐。）
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 进行中 | bytevector 端口/字符字节访问/transcoder 值完成；余自定义端口与真正转码 |
-| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号完成；余 patvar 逃逸检查 |
+| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号/语法对象对 list 过程透明完成；余 patvar 逃逸检查与少数重命名省略号边界 |
 | P10 收尾 | 进行中 | programs/files/sorting 就位；余 `docs/r6rs-compliance.md` 与 README |

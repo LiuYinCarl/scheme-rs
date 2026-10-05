@@ -11,7 +11,7 @@
 |---|---|---|---|
 | `r6rs.scm`（报告正文） | 571/571 | 0 | 3 |
 | `r6rs-lib.scm`（标准库） | 297/297 | 0 | 7 |
-| `r6rs-more.scm`（实现级回归） | 24/25 | 1 | 16 |
+| `r6rs-more.scm`（实现级回归） | 26/28 | 2 | 7 |
 
 此外 `tests/r6rs_larceny.rs` 端到端跑 Larceny 的真实 R6RS 程序
 （`test/R6RS/`，见 `tests/scm/r6rs/upstream-larceny/`）：6/6 通过，
@@ -19,6 +19,9 @@
 `tests/r6rs_msgpack.rs` 加载第三方库 r6rs-msgpack（`(msgpack)`，BSD-2：
 `syntax-case`/`eval`/`environment`/bytevector 位运算）并核对它的
 pack/unpack 精确编码。
+`tests/r6rs_chez_srfi.rs` 运行引入的 chez-srfi 可移植库
+（`tests/scm/r6rs/chez-srfi`，MIT）：SRFI 5 `let`（含 `tests/let.sps`
+的全部用例）与 SRFI 39 `parameters`。
 
 ## 语言模式
 
