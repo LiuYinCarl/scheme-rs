@@ -91,3 +91,20 @@ fn pack_size_matches_the_encoded_length() {
                      '((1 . 2)) '() #t #f))";
     assert_eq!(ev(src), "#t");
 }
+
+#[test]
+fn user_extension_packers() {
+    // `define-ext-pack`/`define-ext-unpack` are syntax-case macros; this is
+    // upstream's own extension example.
+    let src = "
+      (import (rnrs) (msgpack))
+      (define-record-type ext (fields a))
+      (define-ext-pack (ext? #x01 m)
+        (let ((bv (make-bytevector 1)))
+          (bytevector-u8-set! bv 0 (ext-a m))
+          bv))
+      (define-ext-unpack (#x01 bv)
+        (make-ext (bytevector-u8-ref bv 0)))
+      (ext-a (unpack (pack (make-ext 42))))";
+    assert_eq!(ev(src), "42");
+}
