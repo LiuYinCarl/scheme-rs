@@ -16,6 +16,7 @@ use crate::value::{
 
 pub const NAMES: &[&str] = &[
     "identifier?",
+    "syntax?",
     "free-identifier=?",
     "bound-identifier=?",
     "syntax->datum",
@@ -337,6 +338,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
     match name {
         "identifier?" => Ok(Value::Bool(is_identifier(&args[0]))),
         "syntax->datum" => Ok(datum_of(&args[0])),
+        "syntax?" => Ok(Value::Bool(matches!(&args[0], Value::Syntax(_)))),
         "datum->syntax" => {
             let ctxt = as_syntax("datum->syntax", &args[0])?;
             // R6RS: the datum's identifiers take the lexical context of

@@ -1,4 +1,5 @@
 # fnv1a64 0xc8e27925e1375357
+Check issue 1/free id 1
 Check issue 10/
 Check issue 16/
 Check issue 18/
@@ -22,4 +23,5 @@ record/
 renamed ellipsis and literal, more variations/
 renamed ellipsis and literal/
 srfi-149 extensions/
+sweet-macros/
 variable bound ellipsis/

@@ -434,13 +434,31 @@ fn resolve_library(name: &str) -> Result<Rc<Library>, String> {
     if LOADING.with(|l| l.borrow().iter().any(|n| n == name)) {
         return Err(format!("import: cyclic library dependency: {}", name));
     }
-    let rel: std::path::PathBuf = name.split(' ').collect::<Vec<_>>().iter().collect();
+    // Try both the plain path (`srfi/:1/lists.sls`) and the scheme-libraries
+    // convention that percent-encodes the colon (`srfi/%3a1/lists.sls`), which
+    // is what chez-srfi's `include/resolve` paths and most installed SRFI
+    // trees use.
+    let rels: Vec<std::path::PathBuf> = [":", "%3a"]
+        .iter()
+        .map(|enc| {
+            name.split(' ')
+                .map(|p| p.replace(':', enc))
+                .collect::<Vec<_>>()
+                .iter()
+                .collect()
+        })
+        .collect();
     let mut found = None;
     for dir in search_dirs() {
-        for ext in ["sls", "scm"] {
-            let p = dir.join(&rel).with_extension(ext);
-            if p.is_file() {
-                found = Some(p);
+        for rel in &rels {
+            for ext in ["sls", "scm"] {
+                let p = dir.join(rel).with_extension(ext);
+                if p.is_file() {
+                    found = Some(p);
+                    break;
+                }
+            }
+            if found.is_some() {
                 break;
             }
         }

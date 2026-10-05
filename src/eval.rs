@@ -1835,20 +1835,27 @@ fn desugar_with_syntax(args: &[Value]) -> Result<Value, String> {
     }
     let bindings = proper_list(&args[0]).ok_or_else(|| "with-syntax: bad bindings".to_string())?;
     let body = args[1..].to_vec();
-    let mut form = vl(vec![vs("let"), Value::Nil]).append_body(body);
-    for b in bindings.iter().rev() {
+    // Report §11.19: `(with-syntax ((p e) ...) body ...)` is
+    // `(syntax-case (list e ...) () ((p ...) (let () body ...)))`.
+    // `let`/`syntax-case`/`list` are referenced hygienically: a library may
+    // rebind `let` (chez-srfi's `(srfi :5 let)` does).
+    let mut patterns = Vec::with_capacity(bindings.len());
+    let mut exprs = vec![core_ref("list")];
+    for b in &bindings {
         let p = proper_list(b).ok_or_else(|| "with-syntax: bad binding".to_string())?;
         if p.len() != 2 {
             return Err("with-syntax: bad binding".into());
         }
-        form = vl(vec![
-            vs("syntax-case"),
-            p[1].clone(),
-            Value::Nil,
-            vl(vec![p[0].clone(), form]),
-        ]);
+        patterns.push(p[0].clone());
+        exprs.push(p[1].clone());
     }
-    Ok(form)
+    let output = vl(vec![core_kw("let"), Value::Nil]).append_body(body);
+    Ok(vl(vec![
+        core_kw("syntax-case"),
+        list_from_vec(exprs),
+        Value::Nil,
+        vl(vec![list_from_vec(patterns), output]),
+    ]))
 }
 
 /// R6RS `identifier-syntax` (11.19): expands to a procedure transformer (the
@@ -2408,6 +2415,27 @@ fn vl(items: Vec<Value>) -> Value {
 
 fn vs(s: &str) -> Value {
     Value::Symbol(intern(s))
+}
+
+/// A hygienic reference to a binding of the standard environment: a fresh
+/// symbol that resolves like `name` does there, immune to local rebinding.
+/// Builtin derived forms (with-syntax, let-values, …) use this so their
+/// expansions keep meaning the core `let`/`list`/… even when a library
+/// redefines those names (R6RS report: derived forms are library macros).
+fn core_ref(name: &str) -> Value {
+    let orig = intern(name);
+    let fresh = gensym(name);
+    crate::value::register_rename(fresh, orig, crate::builtins::global_env());
+    Value::Symbol(fresh)
+}
+
+/// Like [`core_ref`] but for a builtin special form: the alias resolves to the
+/// keyword even when the program or a library has rebound the name.
+fn core_kw(name: &str) -> Value {
+    let orig = intern(name);
+    let fresh = gensym(name);
+    crate::value::register_rename(fresh, orig, Env::new(None));
+    Value::Symbol(fresh)
 }
 
 fn parse_bindings(v: &Value) -> Result<(Vec<Sym>, Vec<Value>), String> {
@@ -3554,6 +3582,63 @@ pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, String> {
                             }
                             continue 'top;
                         }
+                        // R6RS: a top-level `let-syntax`/`letrec-syntax` is a
+                        // definition; its body is spliced into the enclosing
+                        // body, so definitions it produces land at top level
+                        // (scheme-libraries' `SRFI-23-error->R6RS` relies on
+                        // this to define library exports).
+                        Meaning::Keyword(k)
+                            if matches!(sym_str(k).as_str(), "let-syntax" | "letrec-syntax") =>
+                        {
+                            let cdr = p.borrow().1.clone();
+                            let items = proper_list(&cdr)
+                                .ok_or_else(|| "let-syntax: malformed".to_string())?;
+                            if items.is_empty() {
+                                return Err("let-syntax: malformed".into());
+                            }
+                            let bindings = proper_list(&items[0])
+                                .ok_or_else(|| "let-syntax: bad bindings".to_string())?;
+                            let rec = sym_str(k) == "letrec-syntax";
+                            // The keywords are visible only in the body, so
+                            // bind them in a child env; expand the body there
+                            // (definitions get the enclosing body's region) and
+                            // re-queue the resulting definitions for the top
+                            // level.
+                            let e2 = Env::new(Some(env.clone()));
+                            for b in &bindings {
+                                let pair = proper_list(b)
+                                    .ok_or_else(|| "let-syntax: bad binding".to_string())?;
+                                if pair.len() != 2 {
+                                    return Err("let-syntax: bad binding".into());
+                                }
+                                let name = match &pair[0] {
+                                    Value::Symbol(s) => *s,
+                                    _ => return Err("let-syntax: name must be identifier".into()),
+                                };
+                                let def_env = if rec { e2.clone() } else { env.clone() };
+                                let t = make_transformer(&pair[1], &def_env)?;
+                                e2.define_macro(name, t);
+                            }
+                            let prep = prepare_body(&items[1..], &e2)?;
+                            if prep.defines.is_empty() {
+                                // Expression context: leave the let-syntax for
+                                // the runtime, which evaluates its body in a
+                                // fresh scope.
+                                break;
+                            }
+                            let mut forms: Vec<Value> = prep
+                                .defines
+                                .iter()
+                                .map(|(n, rhs)| {
+                                    vl(vec![vs("define"), Value::Symbol(*n), rhs.clone()])
+                                })
+                                .collect();
+                            forms.extend(prep.rest);
+                            for x in forms.into_iter().rev() {
+                                queue.push_front(x);
+                            }
+                            continue 'top;
+                        }
                         _ => {}
                     }
                 }
@@ -3587,6 +3672,15 @@ pub fn kick_map(
     lists: Vec<Value>,
     is_map: bool,
 ) -> Result<State, String> {
+    // Syntax objects are transparent to the list procedures: a macro may pass
+    // `#'(...)` where `map`/`for-each` expect a list.
+    let lists: Vec<Value> = lists
+        .into_iter()
+        .map(|l| match l {
+            Value::Syntax(s) => s.datum.clone(),
+            other => other,
+        })
+        .collect();
     advance_map(m, &f, &lists, vec![], is_map)
 }
 

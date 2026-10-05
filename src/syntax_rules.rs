@@ -147,6 +147,15 @@ fn split_list(v: &Value) -> (Vec<Value>, Value) {
     }
 }
 
+/// Unwrap (nested) syntax objects down to the datum: pattern matching treats a
+/// syntax object as its datum.
+fn unwrap_syntax(v: &Value) -> &Value {
+    match v {
+        Value::Syntax(s) => unwrap_syntax(&s.datum),
+        other => other,
+    }
+}
+
 /// 沿 rename 链回退到根符号。宏生成宏时，内层 syntax-rules 的 aux
 /// literal 是外层宏模板引入的标识符，已被卫生重命名；两个都未绑定的
 /// 标识符要回到各自的原名再比较（上限同 env.rs 的 MAX_RENAME_CHAIN）。
@@ -184,6 +193,13 @@ impl Transformer {
     }
 
     fn match_pat(&self, pat: &Value, form: &Value, b: &mut Bindings, ctx: &MatchCtx) -> bool {
+        // `syntax-case` matches a syntax object as its datum: unwrap it for
+        // structural/literal patterns, but keep the syntax object itself when
+        // binding a pattern variable so its lexical context survives.
+        let form = match pat {
+            Value::Symbol(s) if !self.literals.contains(s) => form,
+            _ => unwrap_syntax(form),
+        };
         match pat {
             Value::Symbol(s) => {
                 if *s == self.underscore {

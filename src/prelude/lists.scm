@@ -1,13 +1,18 @@
 ;;; R6RS (rnrs lists).
 
+;; Syntax objects are transparent to these list procedures: a macro fender
+;; may pass `#'(...)` where a list is expected (scheme-libraries' `vanish`
+;; does exactly that).
+(define (%%un x) (if (syntax? x) (syntax->datum x) x))
+
 (define (find proc list)
-  (let loop ((l list))
+  (let loop ((l (%%un list)))
     (cond ((null? l) #f)
           ((proc (car l)) (car l))
           (else (loop (cdr l))))))
 
 (define (for-all proc list . rest)
-  (let loop ((ls (cons list rest)) (result #t))
+  (let loop ((ls (map %%un (cons list rest))) (result #t))
     (if (null? (car ls))
         result
         (let* ((heads (map car ls))
@@ -15,7 +20,7 @@
           (if r (loop (map cdr ls) r) #f)))))
 
 (define (exists proc list . rest)
-  (let loop ((ls (cons list rest)))
+  (let loop ((ls (map %%un (cons list rest))))
     (if (null? (car ls))
         #f
         (let* ((heads (map car ls))
@@ -41,7 +46,7 @@
         (loop (apply proc acc (map car ls)) (map cdr ls)))))
 
 (define (fold-right proc nil list1 . rest)
-  (let loop ((ls (cons list1 rest)))
+  (let loop ((ls (map %%un (cons list1 rest))))
     (if (null? (car ls))
         nil
         (apply proc (append (map car ls) (list (loop (map cdr ls))))))))
@@ -59,7 +64,7 @@
   (filter (lambda (x) (not (eq? obj x))) list))
 
 (define (memp proc list)
-  (let loop ((l list))
+  (let loop ((l (%%un list)))
     (cond ((null? l) #f)
           ((proc (car l)) l)
           (else (loop (cdr l))))))
