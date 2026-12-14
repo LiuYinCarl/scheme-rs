@@ -166,3 +166,74 @@ fn derived_syntax_can_be_imported_renamed_and_prefixed() {
         "yes"
     );
 }
+
+#[test]
+fn sublibraries_export_only_the_reported_lists() {
+    // The per-library export lists come from the report: inside a library
+    // that imports only `(rnrs base)`, a hashtable procedure is unbound
+    // (the top level stays implicitly `(rnrs)`; see the compliance doc).
+    let src = "
+        (library (m) (export f) (import (only (rnrs base) car))
+          (define (f) (hashtable-ref #f #f #f)))
+        (import (m))
+        (f)";
+    assert!(ev_err(src).contains("unbound variable"), "expected unbound");
+    // NOTE: builtin special forms resolve by name (guard, do, with-syntax
+    // …), so keyword-level strictness is not enforced; derived-form
+    // expansions use hygienic standard-environment references, so they work
+    // under narrow imports (see docs/r6rs-compliance.md).
+    // Base-only code keeps working with its own exports.
+    assert_eq!(
+        ev("(library (e) (export f) (import (rnrs exceptions))
+             (define (f) (guard (c (#t 'caught)) (raise 1))))
+           (import (e))
+           (f)"),
+        "caught"
+    );
+    assert_eq!(
+        ev("(library (b) (export f) (import (rnrs base))
+             (define (f x) (car x)))
+           (import (b))
+           (f '(1 2))"),
+        "1"
+    );
+}
+
+#[test]
+fn report_export_lists_resolve_in_the_standard_environment() {
+    // Every report-listed binding must resolve to some binding in the
+    // standard environment, except the names we intentionally do not define
+    // as bindings (recognized by shape instead, or absent features).
+    let env = standard_env_with(Dialect::R6rs);
+    let mut missing: Vec<String> = Vec::new();
+    for (name, list) in scheme_rs::library_exports::LIBRARY_EXPORTS {
+        if *name == "rnrs" {
+            continue;
+        }
+        for n in *list {
+            let s = scheme_rs::value::intern(n);
+            let ok = env.vars.borrow().contains_key(&s)
+                || env.macros.borrow().contains_key(&s)
+                || scheme_rs::env::KEYWORDS.contains(n)
+                || scheme_rs::library::AUX_SYNTAX.contains(n);
+            if !ok {
+                missing.push(format!("{}: {}", name, n));
+            }
+        }
+    }
+    // `syntax-rules` is recognized by shape; `define-values` is not part of
+    // R6RS but supported as an extension of the full environment.
+    let intentional = ["syntax-rules", "define-values"];
+    let unexpected: Vec<&String> = missing
+        .iter()
+        .filter(|m| {
+            let n = m.rsplit(": ").next().unwrap();
+            !intentional.contains(&n)
+        })
+        .collect();
+    assert!(
+        unexpected.is_empty(),
+        "report exports missing from the environment: {:?}",
+        unexpected
+    );
+}

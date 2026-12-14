@@ -6,6 +6,7 @@ pub mod error;
 pub mod eval;
 pub mod hashtable;
 pub mod library;
+pub mod library_exports;
 pub mod number;
 pub mod port;
 pub mod prelude;

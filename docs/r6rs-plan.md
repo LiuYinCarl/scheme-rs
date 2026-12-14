@@ -177,7 +177,7 @@ body 局部环境承载定义占位与宏重命名，保证宏模板里的自由
 区间按报告示例处理（`(rationalize +inf.0 3)` → `+inf.0`、`(rationalize 3
 +inf.0)` → `0.0`、双无穷 → nan）。
 
-### P4 库系统（进行中）
+### P4 库系统（已完成）
 
 - `library` 形式、`export`、`import`（`only`/`except`/`prefix`/`rename`）、
   import set 与版本；
@@ -209,6 +209,15 @@ body 局部环境承载定义占位与宏重命名，保证宏模板里的自由
   import 进来的绑定（程序顶层仍按报告禁止）。这是为了跑通 Ypsilon 语料里
   自造 `define-values`/`define-record-type` 的库；严格 R6RS 会把库内
   "导入 + 定义同名"判为冲突。
+
+收尾完成：每个 `(rnrs X)` 子库按报告各章的导出清单拆分
+（`src/library_exports.rs`，由报告 HTML 收割生成，26 库 1297 项），
+库体内"未导入即 unbound"对过程绑定生效；内建派生形式（guard/
+case-lambda/let-values/define-values/assert/case/identifier-syntax/
+define-condition-type/define-enumeration/define-record-type）展开里
+引用的过程绑定改经 `core_ref` 卫生锚定标准环境，窄导入下照常工作。
+关键字（guard/do/with-syntax 等）仍按名字解析，关键字级别的导入
+严格性未实施（见 compliance 文档）。
 
 ### P5 记录、哈希表、枚举（已完成）
 
@@ -448,10 +457,10 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 | P1 词法与读取器 | 已完成 | reader 词法/bytevector/letrec*/body/REPL；复数字面量归 P3 |
 | P2 核心派生形式 | 已完成 | 形式已实现；语料验收待 P3 越过复数字面量 |
 | P3 数字塔 | 已完成 | 复数/除法族/fx/fl/bitwise 全部落地 |
-| P4 库系统 | 进行中 | 机制/import set/磁盘加载/`for`/`environment` 完成；余子库导出拆分与严格导入 |
+| P4 库系统 | 已完成 | 机制/import set/磁盘加载/`for`/`environment`；子库导出清单按报告拆分（library_exports.rs） |
 | P5 记录/哈希表/枚举 | 已完成 | 记录三库、哈希表、枚举全部落地 |
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 已完成 | 转码层（codec/BOM/eol/错误模式）、自定义端口六件套、file-options、&i/o-* 细分条件 |
 | P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号/patvar 逃逸检查/局部 variable transformer 完成；余同模式双 `...` 一例 |
-| P10 收尾 | 进行中 | programs/files/sorting 就位；余 `docs/r6rs-compliance.md` 与 README |
+| P10 收尾 | 进行中 | programs/files/sorting 就位，compliance/README 已同步；余 syntax-case 同模式双 `...` 一例 |

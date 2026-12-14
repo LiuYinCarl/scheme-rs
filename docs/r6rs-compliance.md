@@ -55,7 +55,11 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
   `.sls` 加载（含循环依赖检测）、导入绑定共享 location、宏导出保持卫生、
   `(rnrs eval)` 的 `eval`/`environment`；内建派生语法（`let`/`cond`…）也作为
   库绑定，可被 `only`/`rename`/`prefix` 导入（chez-srfi 的 `(srfi :5 let)`
-  这类库依赖 `(rename (rnrs) (let ...))`）。
+  这类库依赖 `(rename (rnrs) (let ...))`）；**每个 `(rnrs X)` 子库按报告
+  各章的导出清单拆分**（`src/library_exports.rs`，报告收割生成），`(only
+  (rnrs base) …)` 之外的过程在库体里是 unbound；内建派生形式展开里引用的
+  过程绑定（call/cc、call-with-values、memv、record-constructor 等）经
+  卫生引用锚定标准环境，窄导入下照常工作。
 - **记录/哈希表/枚举**：三套记录库（句法/过程/检查层）、`(rnrs hashtables)`
   （含自定义 hash/等价）、`(rnrs enums)` 与 `define-enumeration`。
 - **条件与异常**：复合 `condition`、`define-condition-type`、标准条件类型、
@@ -103,7 +107,6 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 
 ### 库与导入
 
-- 每个 `(rnrs X)` 子库都 re-export 整个标准环境，尚未按报告拆分导出清单；
 - 顶层程序禁止重定义导入的绑定（报告要求），但**库体**允许遮蔽（Ypsilon
   语料里自造 `define-values`/`define-record-type` 的库依赖这一点）；副作用
   是语料里 9 个"报告参考实现"用例（`r6rs.scm` 的 `and`/`or`、
@@ -113,7 +116,14 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
   被本实现的严格检查拒绝，计为顶层 form 出错；
 - 库版本引用只参与名字匹配，不做版本校验；`for` 的 phase level 被接受
   但忽略（所有子库都在同一环境）；
-- 顶层环境隐式 `(import (rnrs))`，"未导入即未绑定"的严格校验未实施。
+- 顶层环境隐式 `(import (rnrs))`，"未导入即未绑定"的严格校验只在**库体**
+  按 import set 生效，顶层不实施（语料与 REPL 依赖隐式全量）；
+- 内建特殊形式（`guard`/`do`/`with-syntax`/`define-record-type`…）按名字
+  解析、不经导入过滤——关键字级别的导入严格性未实施；其展开里引用的
+  过程绑定已做卫生锚定，窄导入下语义完整；
+- 子库导出清单按报告收割（`src/library_exports.rs`），`syntax-rules`
+  按形状识别而非绑定，故不在导出表内；`define-values` 等报告之外的
+  实现扩展只能经 `(rnrs)` 全量库获得。
 
 ### `syntax-case` / `syntax-rules`
 

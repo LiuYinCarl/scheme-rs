@@ -1900,7 +1900,7 @@ fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
             let reference = vl(vec![
                 Value::Symbol(id),
                 vl(vec![
-                    vs("identifier?"),
+                    core_ref("identifier?"),
                     vl(vec![vs("syntax"), Value::Symbol(id)]),
                 ]),
                 vl(vec![vs("syntax"), e.clone()]),
@@ -1954,7 +1954,7 @@ fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
             let reference = vl(vec![
                 Value::Symbol(id),
                 vl(vec![
-                    vs("identifier?"),
+                    core_ref("identifier?"),
                     vl(vec![vs("syntax"), Value::Symbol(id)]),
                 ]),
                 vl(vec![vs("syntax"), exp1]),
@@ -1968,7 +1968,7 @@ fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
                 reference,
             ]);
             let lam = vl(vec![vs("lambda"), vl(vec![Value::Symbol(x)]), sc]);
-            Ok(vl(vec![vs("make-variable-transformer"), lam]))
+            Ok(vl(vec![core_ref("make-variable-transformer"), lam]))
         }
         _ => Err("identifier-syntax: malformed".into()),
     }
@@ -2165,7 +2165,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 args[0].clone(),
                 Value::Unspecified,
                 vl(vec![
-                    vs("error"),
+                    core_ref("error"),
                     Value::Str(Rc::new(RefCell::new("assertion failed".to_string()))),
                 ]),
             ]);
@@ -2452,7 +2452,7 @@ fn vs(s: &str) -> Value {
 /// Builtin derived forms (with-syntax, let-values, …) use this so their
 /// expansions keep meaning the core `let`/`list`/… even when a library
 /// redefines those names (R6RS report: derived forms are library macros).
-fn core_ref(name: &str) -> Value {
+pub(crate) fn core_ref(name: &str) -> Value {
     let orig = intern(name);
     let fresh = gensym(name);
     crate::value::register_rename(fresh, orig, crate::builtins::global_env());
@@ -2599,7 +2599,7 @@ fn desugar_let_values(args: &[Value], sequential: bool) -> Result<Value, String>
     };
     for ((_, init), lam_formals) in parsed.into_iter().zip(lam_formals_list).rev() {
         inner = vl(vec![
-            vs("call-with-values"),
+            core_ref("call-with-values"),
             make_lambda_value(Value::Nil, vec![init]),
             make_lambda_value(lam_formals, vec![inner]),
         ]);
@@ -2643,7 +2643,7 @@ fn desugar_define_values(args: &[Value]) -> Result<Value, String> {
         sets.push(Value::Unspecified);
     }
     forms.push(vl(vec![
-        vs("call-with-values"),
+        core_ref("call-with-values"),
         make_lambda_value(Value::Nil, vec![expr]),
         make_lambda_value(temps, sets),
     ]));
@@ -2683,13 +2683,13 @@ fn desugar_case_lambda(args: &[Value]) -> Result<Value, String> {
             ])
         } else {
             vl(vec![
-                vs("="),
+                core_ref("="),
                 Value::Symbol(len_sym),
                 Value::Int(BigInt::from(n)),
             ])
         };
         let apply = vl(vec![
-            vs("apply"),
+            core_ref("apply"),
             make_lambda_value(formals, body),
             Value::Symbol(rest_sym),
         ]);
@@ -2741,7 +2741,10 @@ fn desugar_define_enumeration(args: &[Value]) -> Result<Value, String> {
     let enum_def = vl(vec![
         vs("define"),
         Value::Symbol(type_name),
-        vl(vec![vs("make-enumeration"), list_from_vec(quoted_enum)]),
+        vl(vec![
+            core_ref("make-enumeration"),
+            list_from_vec(quoted_enum),
+        ]),
     ]);
     let rule1 = vl(vec![
         vl(vec![vs("_"), vs("s")]),
@@ -2813,7 +2816,7 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
         vs("lambda"),
         vl(vec![Value::Symbol(c)]),
         vl(vec![
-            vs("call-with-current-continuation"),
+            core_ref("call-with-current-continuation"),
             vl(vec![
                 vs("lambda"),
                 vl(vec![Value::Symbol(hk)]),
@@ -2823,7 +2826,7 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     ]);
     let body_seq = vl(vec![vs("begin")]).append_body(body);
     let cwv = vl(vec![
-        vs("call-with-values"),
+        core_ref("call-with-values"),
         vl(vec![vs("lambda"), Value::Nil, body_seq]),
         vl(vec![
             vs("lambda"),
@@ -2833,15 +2836,23 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
                 vl(vec![
                     vs("lambda"),
                     Value::Nil,
-                    vl(vec![vs("apply"), vs("values"), Value::Symbol(rest)]),
+                    vl(vec![
+                        core_ref("apply"),
+                        core_ref("values"),
+                        Value::Symbol(rest),
+                    ]),
                 ]),
             ]),
         ]),
     ]);
     let body_thunk = vl(vec![vs("lambda"), Value::Nil, cwv]);
-    let weh = vl(vec![vs("with-exception-handler"), handler, body_thunk]);
+    let weh = vl(vec![
+        core_ref("with-exception-handler"),
+        handler,
+        body_thunk,
+    ]);
     let outer = vl(vec![
-        vs("call-with-current-continuation"),
+        core_ref("call-with-current-continuation"),
         vl(vec![vs("lambda"), vl(vec![Value::Symbol(gk)]), weh]),
     ]);
     Ok(vl(vec![outer]))
@@ -2911,8 +2922,11 @@ fn desugar_define_condition_type(args: &[Value]) -> Result<Value, String> {
             vs("define"),
             Value::Symbol(pred),
             vl(vec![
-                vs("condition-predicate"),
-                vl(vec![vs("record-type-descriptor"), Value::Symbol(type_name)]),
+                core_ref("condition-predicate"),
+                vl(vec![
+                    core_ref("record-type-descriptor"),
+                    Value::Symbol(type_name),
+                ]),
             ]),
         ]),
     ];
@@ -2921,8 +2935,11 @@ fn desugar_define_condition_type(args: &[Value]) -> Result<Value, String> {
             vs("define"),
             Value::Symbol(accessor),
             vl(vec![
-                vs("condition-accessor"),
-                vl(vec![vs("record-type-descriptor"), Value::Symbol(type_name)]),
+                core_ref("condition-accessor"),
+                vl(vec![
+                    core_ref("record-type-descriptor"),
+                    Value::Symbol(type_name),
+                ]),
                 Value::Symbol(internal),
             ]),
         ]));
@@ -3249,7 +3266,7 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
                     rest = vl(vec![
                         vs("if"),
                         vl(vec![
-                            vs("memv"),
+                            core_ref("memv"),
                             k.clone(),
                             vl(vec![vs("quote"), datums.clone()]),
                         ]),
@@ -3263,7 +3280,11 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
         if !handled {
             rest = vl(vec![
                 vs("if"),
-                vl(vec![vs("memv"), k.clone(), vl(vec![vs("quote"), datums])]),
+                vl(vec![
+                    core_ref("memv"),
+                    k.clone(),
+                    vl(vec![vs("quote"), datums]),
+                ]),
                 vl(vec![vs("begin")]).append_body(clause[1..].to_vec()),
                 rest,
             ]);

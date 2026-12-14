@@ -334,6 +334,8 @@ pub const PRIMITIVES: &[&str] = &[
     "flush-output-port",
     "close-port",
     "call-with-port",
+    "port?",
+    "eof-object",
     "open-bytevector-input-port",
     "open-bytevector-output-port",
     "get-output-bytevector",
@@ -2132,9 +2134,17 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 None => ret(Value::Eof),
             }
         }
+        "eof-object" => {
+            arity(name, &args, 0)?;
+            ret(Value::Eof)
+        }
         "eof-object?" => {
             arity(name, &args, 1)?;
             ret(boolv(matches!(args[0], Value::Eof)))
+        }
+        "port?" => {
+            arity(name, &args, 1)?;
+            ret(boolv(matches!(&args[0], Value::Port(_))))
         }
         "char-ready?" => {
             arity_range(name, &args, 0, 1)?;

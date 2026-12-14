@@ -100,6 +100,10 @@ pub const STANDARD_LIBRARIES: &[&str] = &[
     "rnrs r5rs",
 ];
 
+/// Auxiliary syntax exported by the report's libraries but recognized by
+/// name (`aux_name`) rather than through environment bindings.
+pub const AUX_SYNTAX: &[&str] = &["else", "=>", "_", "...", "unquote", "unquote-splicing"];
+
 /// Register `(rnrs ...)` as the bindings of `env`. Called whenever a fresh
 /// standard environment is created; the registry is per-thread and is reset
 /// so tests with separate environments do not leak libraries into each other.
@@ -117,6 +121,15 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
         let s = intern(k);
         exports.insert(s, Binding::Keyword(s));
     }
+    // Auxiliary syntax (`else`, `=>`, `_`, `...`, `unquote`, …) is recognized
+    // by name rather than through bindings, but the report lists it among the
+    // library exports, so make it importable too (as a keyword-shaped
+    // binding; `aux_name` ignores keyword bindings, so cond/quasiquote keep
+    // recognizing it).
+    for k in AUX_SYNTAX {
+        let s = intern(k);
+        exports.insert(s, Binding::Keyword(s));
+    }
     STD_BINDINGS.with(|b| {
         let mut b = b.borrow_mut();
         b.clear();
@@ -124,7 +137,7 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
             b.insert(*k);
         }
     });
-    let lib = Rc::new(Library {
+    let full = Rc::new(Library {
         name: "rnrs".to_string(),
         env: env.clone(),
         exports: RefCell::new(exports),
@@ -132,8 +145,33 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
     REGISTRY.with(|r| {
         let mut reg = r.borrow_mut();
         reg.clear();
-        for name in STANDARD_LIBRARIES {
-            reg.insert((*name).to_string(), lib.clone());
+        reg.insert("rnrs".to_string(), full);
+        // Sublibraries export only what the report gives them; names the
+        // implementation does not define (or recognizes only by shape, like
+        // `syntax-rules`) resolve to nothing at import time.
+        for (name, list) in crate::library_exports::LIBRARY_EXPORTS {
+            if *name == "rnrs" {
+                continue;
+            }
+            let mut exports: HashMap<Sym, Binding> = HashMap::new();
+            for n in *list {
+                let s = intern(n);
+                if let Some(b) = env.vars.borrow().get(&s) {
+                    exports.insert(s, Binding::Var(b.clone()));
+                } else if let Some(t) = env.macros.borrow().get(&s) {
+                    exports.insert(s, Binding::Macro(t.clone()));
+                } else if crate::env::KEYWORDS.contains(n) || AUX_SYNTAX.contains(n) {
+                    exports.insert(s, Binding::Keyword(s));
+                }
+            }
+            reg.insert(
+                (*name).to_string(),
+                Rc::new(Library {
+                    name: (*name).to_string(),
+                    env: env.clone(),
+                    exports: RefCell::new(exports),
+                }),
+            );
         }
     });
     LOADING.with(|l| l.borrow_mut().clear());

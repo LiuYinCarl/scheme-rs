@@ -677,7 +677,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
         define_form(
             cd_var,
             list_from_vec(vec![
-                Value::sym("make-record-constructor-descriptor"),
+                crate::eval::core_ref("make-record-constructor-descriptor"),
                 Value::Symbol(rtd_var),
                 parent_cd_expr,
                 protocol_expr,
@@ -687,7 +687,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
         define_form(
             ctor_name,
             list_from_vec(vec![
-                Value::sym("record-constructor"),
+                crate::eval::core_ref("record-constructor"),
                 Value::Symbol(cd_var),
             ]),
         ),
@@ -700,7 +700,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
         forms.push(define_form(
             f.accessor,
             list_from_vec(vec![
-                Value::sym("record-accessor"),
+                crate::eval::core_ref("record-accessor"),
                 Value::Symbol(rtd_var),
                 Value::Int(num_bigint::BigInt::from(i)),
             ]),
@@ -712,7 +712,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
             forms.push(define_form(
                 m,
                 list_from_vec(vec![
-                    Value::sym("record-mutator"),
+                    crate::eval::core_ref("record-mutator"),
                     Value::Symbol(rtd_var),
                     Value::Int(num_bigint::BigInt::from(i)),
                 ]),
