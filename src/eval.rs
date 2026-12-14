@@ -277,6 +277,7 @@ pub enum ContKind {
         depth: usize,
         env: Rc<Env>,
         splice: bool,
+        strip_renames: bool,
     },
     /// quasiquote 模板构造：cdr 已就绪，与保存的 car 合并
     /// （splice 时是 qq_append，否则 cons）。
@@ -907,9 +908,10 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
             depth,
             env,
             splice,
+            strip_renames,
         } => {
             m.push(ContKind::QuasiCdr { head: v, splice });
-            kick_quasi(m, &d, depth, &env)
+            kick_quasi(m, &d, depth, &env, strip_renames)
         }
         ContKind::QuasiCdr { head, splice } => {
             if splice {
@@ -988,13 +990,8 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
             try_syntax_clauses(m, &v, &input, &use_env, &literals, &clauses, &env)
         }
         ContKind::DefineSyntaxProc { name, env } => {
-            match &v {
-                Value::VariableTransformer(inner) => env.define_macro(
-                    name,
-                    syntax_rules::procedure_transformer((**inner).clone(), &env, true),
-                ),
-                _ => env.define_macro(name, syntax_rules::procedure_transformer(v, &env, false)),
-            }
+            let t = transformer_from_value(v, &env);
+            env.define_macro(name, t);
             Ok(State::Return(Value::Unspecified))
         }
         ContKind::SyntaxFender {
@@ -1551,12 +1548,10 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                             )
                                         }
                                     };
+                                    crate::syntax_case::check_patvar_context(&items[1], &body_env)?;
                                     let proc =
                                         run(State::Eval(items[1].clone(), body_env.clone()))?;
-                                    let variable = matches!(proc, Value::VariableTransformer(_));
-                                    let t = syntax_rules::procedure_transformer(
-                                        proc, &body_env, variable,
-                                    );
+                                    let t = transformer_from_value(proc, &body_env);
                                     if r6rs {
                                         for f in free_identifiers(&items[1]) {
                                             used.entry(f).or_insert_with(|| {
@@ -1741,9 +1736,20 @@ fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), String> {
     Ok(())
 }
 
+/// Wrap an evaluated transformer expression (`lambda` or
+/// `make-variable-transformer`) into a [`syntax_rules::Transformer`].
+fn transformer_from_value(v: Value, def_env: &Rc<Env>) -> Rc<syntax_rules::Transformer> {
+    match v {
+        Value::VariableTransformer(inner) => {
+            syntax_rules::procedure_transformer((*inner).clone(), def_env, true)
+        }
+        other => syntax_rules::procedure_transformer(other, def_env, false),
+    }
+}
+
 /// Build a transformer from a `define-syntax`/`let-syntax` right-hand side:
-/// `syntax-rules` specs are parsed directly, anything else is a procedure
-/// transformer whose expression is evaluated here.
+/// either a `(syntax-rules ...)` form or an R6RS expression evaluating to a
+/// procedure / variable transformer.
 fn make_transformer(
     spec: &Value,
     def_env: &Rc<Env>,
@@ -1751,9 +1757,9 @@ fn make_transformer(
     if is_syntax_rules_spec(spec) {
         syntax_rules::parse_transformer(spec, def_env).map_err(|e| crate::error::tag("syntax", e))
     } else {
+        crate::syntax_case::check_patvar_context(spec, def_env)?;
         let proc = run(State::Eval(spec.clone(), def_env.clone()))?;
-        let variable = matches!(proc, Value::VariableTransformer(_));
-        Ok(syntax_rules::procedure_transformer(proc, def_env, variable))
+        Ok(transformer_from_value(proc, def_env))
     }
 }
 
@@ -2193,7 +2199,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             if args.len() != 1 {
                 return Err("quasiquote: malformed".into());
             }
-            kick_quasi(m, &args[0], 1, &env)
+            kick_quasi(m, &args[0], 1, &env, true)
         }
         "define-syntax" => {
             if args.len() != 2 {
@@ -2208,6 +2214,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 do_define_syntax(&args, &env)?;
                 Ok(State::Return(Value::Unspecified))
             } else {
+                crate::syntax_case::check_patvar_context(&args[1], &env)?;
                 // R6RS: a procedure transformer; evaluate the expression and
                 // install the resulting procedure.
                 m.push(ContKind::DefineSyntaxProc {
@@ -2244,7 +2251,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             let mut renames = std::collections::HashMap::new();
             let t = quasi_rename(&args[0], &env, &mut renames, false)?;
             m.push(ContKind::QuasiSyntax { env: env.clone() });
-            kick_quasi(m, &t, 1, &env)
+            kick_quasi(m, &t, 1, &env, false)
         }
         "unsyntax" | "unsyntax-splicing" => Err(crate::error::tag(
             "syntax",
@@ -3252,11 +3259,34 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
 // 随续延恢复而重做（值回填进模板），逃逸也正常触发 dynamic-wind 的
 // after/before。模板只是数据时 kick 直接返回 State::Return，不压帧。
 
-fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result<State, String> {
+fn has_renamed_symbol(v: &Value) -> bool {
+    match v {
+        Value::Symbol(s) => crate::value::get_rename(*s).is_some(),
+        Value::Pair(p) => {
+            let b = p.borrow();
+            has_renamed_symbol(&b.0) || has_renamed_symbol(&b.1)
+        }
+        Value::Vector(items) => items.borrow().iter().any(has_renamed_symbol),
+        _ => false,
+    }
+}
+
+fn kick_quasi(
+    m: &mut Machine,
+    t: &Value,
+    depth: usize,
+    env: &Rc<Env>,
+    strip_renames: bool,
+) -> Result<State, String> {
     // A subtree with no quasiquote syntax at all is constant: return it as-is
     // so repeated evaluations share the literal structure (R6RS permits this,
-    // and the report's `qq lit` examples require it).
+    // and the report's `qq lit` examples require it). When `quasiquote` runs
+    // on a macro expansion that introduced hygienically renamed symbols, strip
+    // those renames so quoted data never leaks internal gensym names.
     if is_quasi_constant(t, env)? {
+        if strip_renames && has_renamed_symbol(t) {
+            return Ok(State::Return(crate::syntax_case::datum_of(t)));
+        }
         return Ok(State::Return(t.clone()));
     }
     match t {
@@ -3294,7 +3324,7 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                         tag: vs("unquote"),
                         tail: true,
                     });
-                    return kick_quasi(m, &d, depth - 1, env);
+                    return kick_quasi(m, &d, depth - 1, env, strip_renames);
                 }
                 if aux_name(env, *s)?.as_deref() == Some("quasiquote") {
                     let (xs, tail) =
@@ -3304,7 +3334,7 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                             tag: vs("quasiquote"),
                             tail: false,
                         });
-                        return kick_quasi(m, &xs[0], depth + 1, env);
+                        return kick_quasi(m, &xs[0], depth + 1, env, strip_renames);
                     }
                     return Err("quasiquote: malformed".into());
                 }
@@ -3331,6 +3361,7 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                                 depth,
                                 env: env.clone(),
                                 splice: true,
+                                strip_renames,
                             });
                             if xs.len() == 1 {
                                 return Ok(State::Eval(xs[0].clone(), env.clone()));
@@ -3341,7 +3372,7 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                             tag: vs("unquote-splicing"),
                             tail: true,
                         });
-                        return kick_quasi(m, &ad, depth - 1, env);
+                        return kick_quasi(m, &ad, depth - 1, env, strip_renames);
                     }
                 }
             }
@@ -3363,6 +3394,7 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                                     depth,
                                     env: env.clone(),
                                     splice: true,
+                                    strip_renames,
                                 });
                                 return eval_quasi_values(m, false, xs, env);
                             }
@@ -3375,13 +3407,14 @@ fn kick_quasi(m: &mut Machine, t: &Value, depth: usize, env: &Rc<Env>) -> Result
                 depth,
                 env: env.clone(),
                 splice: false,
+                strip_renames,
             });
-            kick_quasi(m, &a, depth, env)
+            kick_quasi(m, &a, depth, env, strip_renames)
         }
         Value::Vector(items) => {
             let as_list = list_from_vec(items.borrow().clone());
             m.push(ContKind::QuasiVec);
-            kick_quasi(m, &as_list, depth, env)
+            kick_quasi(m, &as_list, depth, env, strip_renames)
         }
         _ => Ok(State::Return(t.clone())),
     }

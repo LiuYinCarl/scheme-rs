@@ -36,6 +36,11 @@ use crate::value::{
 
 pub struct Transformer {
     pub ellipsis: Sym,
+    /// True when the transformer explicitly named `<ellipsis>` in
+    /// `(syntax-rules <ellipsis> (<literal> ...) ...)`. Explicit ellipses
+    /// match by `bound-identifier=?`; the default `...` matches by
+    /// `free-identifier=?` (R6RS §11.19).
+    pub explicit_ellipsis: bool,
     pub literals: Vec<Sym>,
     pub rules: Vec<(Value, Value)>,
     pub def_env: Rc<Env>,
@@ -77,8 +82,10 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
     // items[0] is `syntax-rules` (possibly renamed); optional custom ellipsis
     let mut idx = 1;
     let mut ellipsis = intern("...");
+    let mut explicit_ellipsis = false;
     if let Value::Symbol(s) = &items[1] {
         ellipsis = *s;
+        explicit_ellipsis = true;
         idx = 2;
         // SRFI-149/larceny: an explicitly specified ellipsis identifier must
         // not be bound in the definition environment (report §11.19 only
@@ -100,11 +107,20 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
     let lit_list = crate::value::proper_list(&items[idx])
         .ok_or_else(|| "syntax-rules: bad literals".to_string())?;
     let underscore = intern("_");
+    let default_ell_active =
+        !explicit_ellipsis && matches!(resolve(def_env, ellipsis), Meaning::Unbound);
     let mut literals = Vec::new();
     for l in lit_list {
         match l {
             Value::Symbol(s) => {
-                if s == ellipsis {
+                let is_ell = if explicit_ellipsis {
+                    s == ellipsis
+                } else {
+                    default_ell_active
+                        && matches!(resolve(def_env, s), Meaning::Unbound)
+                        && root_sym(s) == ellipsis
+                };
+                if is_ell {
                     return Err("syntax-rules: ellipsis cannot be a literal".into());
                 }
                 if s == underscore {
@@ -126,6 +142,7 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
     }
     let t = Rc::new(Transformer {
         ellipsis,
+        explicit_ellipsis,
         literals,
         rules,
         def_env: def_env.clone(),
@@ -186,9 +203,32 @@ impl Transformer {
     /// Decide whether the ellipsis identifier is effective at the use site.
     /// If the user has locally rebound it, it loses its special meaning.
     fn effective_ellipsis(&self, use_env: &Rc<Env>) -> Option<Sym> {
-        match resolve(use_env, self.ellipsis) {
-            Meaning::Var(_) | Meaning::Macro(_) => None,
+        if self.explicit_ellipsis {
+            return Some(self.ellipsis);
+        }
+        match (
+            resolve(&self.def_env, self.ellipsis),
+            resolve(use_env, self.ellipsis),
+        ) {
+            (Meaning::Var(_) | Meaning::Macro(_), _) | (_, Meaning::Var(_) | Meaning::Macro(_)) => {
+                None
+            }
             _ => Some(self.ellipsis),
+        }
+    }
+
+    /// Check whether `s` denotes this transformer's ellipsis under `ell`.
+    /// Explicit ellipses match by symbol identity (`bound-identifier=?`);
+    /// the default `...` matches any unbound identifier whose root name is
+    /// `...` (`free-identifier=?`, R6RS §11.19).
+    fn is_ellipsis(&self, s: Sym, ell: Option<Sym>) -> bool {
+        let Some(e) = ell else {
+            return false;
+        };
+        if self.explicit_ellipsis {
+            s == e
+        } else {
+            matches!(resolve(&self.def_env, s), Meaning::Unbound) && root_sym(s) == e
         }
     }
 
@@ -247,12 +287,10 @@ impl Transformer {
         b: &mut Bindings,
         ctx: &MatchCtx,
     ) -> bool {
-        // find first top-level ellipsis: pats[i+1] == ell
+        // find first top-level ellipsis: pats[i+1] is ellipsis
         let ell = ctx.ell;
-        let ell_pos = ell.and_then(|e| {
-            (0..pats.len().saturating_sub(1))
-                .find(|&i| matches!(&pats[i + 1], Value::Symbol(s) if *s == e))
-        });
+        let ell_pos = (0..pats.len().saturating_sub(1))
+            .find(|&i| matches!(&pats[i + 1], Value::Symbol(s) if self.is_ellipsis(*s, ell)));
         if let Some(pos) = ell_pos {
             let after = &pats[pos + 2..];
             // 同层第二个 ellipsis 在 parse_transformer 已被拒绝，这里至多一个
@@ -348,7 +386,7 @@ impl Transformer {
             Value::Symbol(s) => {
                 if *s != self.underscore
                     && !self.literals.contains(s)
-                    && Some(*s) != ell
+                    && !self.is_ellipsis(*s, ell)
                     && !out.contains(s)
                 {
                     out.push(*s);
@@ -379,19 +417,21 @@ impl Transformer {
         }
         let (items, rest) = split_list(pat);
         let mut vars = HashSet::new();
+        let def_ell = self.effective_ellipsis(&self.def_env);
         // items[0] 是关键字位，匹配时被忽略，不参与校验
-        self.validate_seq(&items[1..], &rest, &mut vars)
+        self.validate_seq(&items[1..], &rest, def_ell, &mut vars)
     }
 
     fn validate_seq(
         &self,
         items: &[Value],
         rest: &Value,
+        ell: Option<Sym>,
         vars: &mut HashSet<Sym>,
     ) -> Result<(), String> {
         let mut seen_ellipsis = false;
         for (i, it) in items.iter().enumerate() {
-            if matches!(it, Value::Symbol(s) if *s == self.ellipsis) {
+            if matches!(it, Value::Symbol(s) if self.is_ellipsis(*s, ell)) {
                 if i == 0 {
                     return Err("syntax-rules: ellipsis must follow a sub-pattern".into());
                 }
@@ -401,19 +441,24 @@ impl Transformer {
                 seen_ellipsis = true;
                 continue;
             }
-            self.validate_pat(it, vars)?;
+            self.validate_pat(it, ell, vars)?;
         }
-        self.validate_pat(rest, vars)
+        self.validate_pat(rest, ell, vars)
     }
 
-    fn validate_pat(&self, pat: &Value, vars: &mut HashSet<Sym>) -> Result<(), String> {
+    fn validate_pat(
+        &self,
+        pat: &Value,
+        ell: Option<Sym>,
+        vars: &mut HashSet<Sym>,
+    ) -> Result<(), String> {
         match pat {
             Value::Symbol(s) => {
                 // `_` 与字面量不是模式变量，可以重复出现
                 if *s == self.underscore || self.literals.contains(s) {
                     return Ok(());
                 }
-                if *s == self.ellipsis {
+                if self.is_ellipsis(*s, ell) {
                     return Err("syntax-rules: stray ellipsis in pattern".into());
                 }
                 if !vars.insert(*s) {
@@ -427,11 +472,11 @@ impl Transformer {
             Value::Nil => Ok(()),
             Value::Pair(_) => {
                 let (items, rest) = split_list(pat);
-                self.validate_seq(&items, &rest, vars)
+                self.validate_seq(&items, &rest, ell, vars)
             }
             Value::Vector(v) => {
                 let items = v.borrow().clone();
-                self.validate_seq(&items, &Value::Nil, vars)
+                self.validate_seq(&items, &Value::Nil, ell, vars)
             }
             _ => Ok(()), // datum 模式
         }
@@ -454,13 +499,7 @@ impl<'a> Expander<'a> {
         fresh
     }
 
-    fn expand_tmpl(
-        &mut self,
-        tmpl: &Value,
-        b: &Bindings,
-        escape: bool,
-        data: bool,
-    ) -> Result<Value, String> {
+    fn expand_tmpl(&mut self, tmpl: &Value, b: &Bindings, escape: bool) -> Result<Value, String> {
         match tmpl {
             Value::Symbol(s) => {
                 if let Some(m) = b.get(s) {
@@ -472,11 +511,7 @@ impl<'a> Expander<'a> {
                         )),
                     };
                 }
-                if data {
-                    // quoted datum: introduced identifiers stay literal
-                    return Ok(tmpl.clone());
-                }
-                if Some(*s) == self.ell {
+                if self.t.is_ellipsis(*s, self.ell) {
                     if escape {
                         // literal ellipsis produced by (... ...)
                         return Ok(tmpl.clone());
@@ -487,36 +522,11 @@ impl<'a> Expander<'a> {
             }
             Value::Pair(_) => {
                 let (items, rest) = split_list(tmpl);
-                // (quote <datum>) : identifiers in the datum are data。
-                // 不能只看名字字符串：若宏定义环境把 quote 重绑定为变量/宏，
-                // 这里是普通组合，应展开为引用而非 quotation。判定经过
-                // def_env 的解析（含 rename 回退），与求值器识别 quote
-                // 特殊形式的标准一致。
-                if !data {
-                    if let Some(Value::Symbol(q)) = items.first() {
-                        let is_quote = !b.contains_key(q)
-                            && matches!(
-                                resolve(&self.t.def_env, *q),
-                                Meaning::Keyword(k) if sym_str(k) == "quote"
-                            )
-                            && items.len() == 2
-                            && rest.is_nil();
-                        if is_quote {
-                            let datum = self.expand_tmpl(&items[1], b, false, true)?;
-                            return Ok(crate::value::list_from_vec(vec![
-                                Value::Symbol(self.rename(*q)),
-                                datum,
-                            ]));
-                        }
-                    }
-                }
                 // (... <template>) escape
-                if let Some(e) = self.ell {
-                    if !escape {
-                        if let Some(Value::Symbol(s0)) = items.first() {
-                            if *s0 == e && items.len() == 2 && rest.is_nil() {
-                                return self.expand_tmpl(&items[1], b, true, data);
-                            }
+                if !escape {
+                    if let Some(Value::Symbol(s0)) = items.first() {
+                        if self.t.is_ellipsis(*s0, self.ell) && items.len() == 2 && rest.is_nil() {
+                            return self.expand_tmpl(&items[1], b, true);
                         }
                     }
                 }
@@ -526,29 +536,28 @@ impl<'a> Expander<'a> {
                     // count ellipses following items[i]
                     let mut k = 0;
                     if !escape {
-                        if let Some(e) = self.ell {
-                            while i + 1 + k < items.len() {
-                                if matches!(&items[i + 1 + k], Value::Symbol(s) if *s == e) {
-                                    k += 1;
-                                } else {
-                                    break;
-                                }
+                        while i + 1 + k < items.len() {
+                            if matches!(&items[i + 1 + k], Value::Symbol(s) if self.t.is_ellipsis(*s, self.ell))
+                            {
+                                k += 1;
+                            } else {
+                                break;
                             }
                         }
                     }
                     if k > 0 {
-                        let expanded = self.expand_ell(&items[i], b, k, data)?;
+                        let expanded = self.expand_ell(&items[i], b, k)?;
                         out.extend(expanded);
                         i += 1 + k;
                     } else {
-                        out.push(self.expand_tmpl(&items[i], b, escape, data)?);
+                        out.push(self.expand_tmpl(&items[i], b, escape)?);
                         i += 1;
                     }
                 }
                 let rest_out = if rest.is_nil() {
                     Value::Nil
                 } else {
-                    self.expand_tmpl(&rest, b, escape, data)?
+                    self.expand_tmpl(&rest, b, escape)?
                 };
                 let mut result = rest_out;
                 for x in out.into_iter().rev() {
@@ -558,7 +567,7 @@ impl<'a> Expander<'a> {
             }
             Value::Vector(items) => {
                 let as_list = crate::value::list_from_vec(items.borrow().clone());
-                let expanded = self.expand_tmpl(&as_list, b, escape, data)?;
+                let expanded = self.expand_tmpl(&as_list, b, escape)?;
                 let v = crate::value::proper_list(&expanded)
                     .ok_or_else(|| "syntax-rules: bad vector template".to_string())?;
                 Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(v))))
@@ -568,13 +577,7 @@ impl<'a> Expander<'a> {
     }
 
     /// Expand `item` under k ellipses, producing a flat list of expansions.
-    fn expand_ell(
-        &mut self,
-        item: &Value,
-        b: &Bindings,
-        k: usize,
-        data: bool,
-    ) -> Result<Vec<Value>, String> {
+    fn expand_ell(&mut self, item: &Value, b: &Bindings, k: usize) -> Result<Vec<Value>, String> {
         // Pattern variables of `item` that are `Many` at this level, together
         // with the number of ellipses applied to each *within* the item. The
         // variables this ellipsis advances are those with the greatest
@@ -583,7 +586,7 @@ impl<'a> Expander<'a> {
         // (depth 2, one level consumed inside) while `Var` (depth 1) is left
         // to its inner `...`.
         let mut infos: Vec<(Sym, usize)> = Vec::new();
-        collect_ell_infos(item, b, self.ell, 0, &mut infos);
+        collect_ell_infos(self.t, item, b, self.ell, 0, &mut infos);
         let effective = |(var, internal): &(Sym, usize)| -> usize {
             tree_depth(b.get(var).unwrap()).saturating_sub(*internal)
         };
@@ -634,9 +637,9 @@ impl<'a> Expander<'a> {
                 sub.insert(*key, nm);
             }
             if k == 1 {
-                out.push(self.expand_tmpl(item, &sub, false, data)?);
+                out.push(self.expand_tmpl(item, &sub, false)?);
             } else {
-                out.extend(self.expand_ell(item, &sub, k - 1, data)?);
+                out.extend(self.expand_ell(item, &sub, k - 1)?);
             }
         }
         Ok(out)
@@ -647,6 +650,7 @@ impl<'a> Expander<'a> {
 /// the number of ellipses that apply to each *within* `v` (from enclosing
 /// `(subtemplate ...)` groups). `acc` carries the count from the ancestors.
 fn collect_ell_infos(
+    t: &Transformer,
     v: &Value,
     b: &Bindings,
     ell: Option<Sym>,
@@ -671,18 +675,18 @@ fn collect_ell_infos(
             while i < items.len() {
                 let mut j = 0;
                 while i + 1 + j < items.len()
-                    && matches!(&items[i + 1 + j], Value::Symbol(s) if Some(*s) == ell)
+                    && matches!(&items[i + 1 + j], Value::Symbol(s) if t.is_ellipsis(*s, ell))
                 {
                     j += 1;
                 }
-                collect_ell_infos(&items[i], b, ell, acc + j, out);
+                collect_ell_infos(t, &items[i], b, ell, acc + j, out);
                 i += 1 + j;
             }
-            collect_ell_infos(&rest, b, ell, acc, out);
+            collect_ell_infos(t, &rest, b, ell, acc, out);
         }
         Value::Vector(items) => {
             let as_list = crate::value::list_from_vec(items.borrow().clone());
-            collect_ell_infos(&as_list, b, ell, acc, out);
+            collect_ell_infos(t, &as_list, b, ell, acc, out);
         }
         _ => {}
     }
@@ -707,7 +711,7 @@ pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Va
                 ell,
                 renames: HashMap::new(),
             };
-            return ex.expand_tmpl(tmpl, &b, false, false);
+            return ex.expand_tmpl(tmpl, &b, false);
         }
     }
     Err(format!(
@@ -722,6 +726,7 @@ pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Va
 pub fn procedure_transformer(proc: Value, def_env: &Rc<Env>, variable: bool) -> Rc<Transformer> {
     Rc::new(Transformer {
         ellipsis: intern("..."),
+        explicit_ellipsis: false,
         literals: Vec::new(),
         rules: Vec::new(),
         def_env: def_env.clone(),
@@ -743,6 +748,7 @@ pub fn match_pattern(
 ) -> Option<MatchBindings> {
     let t = Transformer {
         ellipsis: intern("..."),
+        explicit_ellipsis: false,
         literals: literals.to_vec(),
         rules: Vec::new(),
         def_env: def_env.clone(),

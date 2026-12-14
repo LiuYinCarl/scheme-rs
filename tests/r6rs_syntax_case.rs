@@ -341,3 +341,77 @@ fn exported_syntax_case_macro() {
       z";
     assert_eq!(ev(src), "42");
 }
+
+#[test]
+fn local_variable_transformer_in_body_and_let_syntax() {
+    // Regression for R6RS-lib `sc cnv 3`: body-level define-syntax and
+    // let-syntax must unwrap `make-variable-transformer` just like top-level.
+    let src = "
+      (let ((x 'u))
+        (define id-value 'foo)
+        (define-syntax id
+          (identifier-syntax (_ id-value) ((set! _ val) (set! id-value val))))
+        (set! id (list id))
+        id)";
+    assert_eq!(ev(src), "(foo)");
+
+    let src2 = "
+      (let ((v 1))
+        (let-syntax ((alias (identifier-syntax (_ v) ((set! _ e) (set! v e)))))
+          (set! alias (+ alias 41))
+          alias))";
+    assert_eq!(ev(src2), "42");
+}
+
+#[test]
+fn pattern_variable_out_of_context_is_syntax_violation() {
+    // Pattern variable referenced inside a nested transformer's template.
+    let src = "
+      (guard (c ((syntax-violation? c) 'syntax))
+        (eval '(define-syntax foo
+                 (lambda (x)
+                   (syntax-case x ()
+                     ((_)
+                      (syntax-case '(1 2) ()
+                        ((a b)
+                         (let ()
+                           (define-syntax inner
+                             (lambda (y)
+                               (syntax-case y ()
+                                 ((_) #'(list a b)))))
+                           (inner))))))))
+              (interaction-environment)))";
+    assert_eq!(ev(src), "syntax");
+
+    // Pattern variables bound by a clause are ordinary variables in the
+    // output expression: a bare reference evaluates to the matched syntax
+    // object (report §12.3), it is only transformer *definitions* at a
+    // higher meta level that turn references into violations.
+    assert_eq!(
+        ev("(syntax-case '(1 2) () ((a b) (list a b)))"),
+        "(#<syntax 1> #<syntax 2>)"
+    );
+    // Template-substituted identifiers reach a nested syntax-rules spec
+    // already replaced (an enclosing patvar name used there becomes its
+    // match), so a fresh binder name must be used for the inner pattern.
+    assert_eq!(
+        ev("(define-syntax outer
+             (lambda (x)
+               (syntax-case x ()
+                 ((_ a) #'(let ()
+                            (define-syntax inner
+                              (syntax-rules () ((_ p) p)))
+                            (inner a))))))
+           (outer 'ok)"),
+        "ok"
+    );
+}
+
+#[test]
+fn quasiquote_inside_syntax_rules_strips_renames() {
+    let src = "
+      (let-syntax ((m (syntax-rules () ((_ x) `(foo ,x bar)))))
+        (let ((r (m 42)))
+          (list r (eq? (car r) 'foo) (eq? (caddr r) 'bar))))";
+    assert_eq!(ev(src), "((foo 42 bar) #t #t)");
+}

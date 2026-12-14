@@ -7,11 +7,11 @@
 
 当前通过率（`cargo test --test r6rs_suites -- --nocapture`）：
 
-| 语料 | 断言 | 失败 | 未跑到的 form |
+| 语料 | 断言 | 失败 | 出错的顶层 form |
 |---|---|---|---|
 | `r6rs.scm`（报告正文） | 571/571 | 0 | 3 |
-| `r6rs-lib.scm`（标准库） | 297/297 | 0 | 7 |
-| `r6rs-more.scm`（实现级回归） | 26/28 | 2 | 7 |
+| `r6rs-lib.scm`（标准库） | 298/298 | 0 | 6 |
+| `r6rs-more.scm`（实现级回归） | 29/29 | 0 | 4 |
 
 此外 `tests/r6rs_larceny.rs` 端到端跑 Larceny 的真实 R6RS 程序
 （`test/R6RS/`，见 `tests/scm/r6rs/upstream-larceny/`）：6/6 通过，
@@ -73,7 +73,13 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
   `identifier?`/`free-identifier=?`/`bound-identifier=?`/
   `generate-temporaries`、`identifier-syntax`/`make-variable-transformer`、
   `(... <template>)` 省略号转义；`define-syntax`/`let-syntax` 的右值可以是
-  过程型 transformer（`lambda`）。
+  过程型 transformer（`lambda`），body 与 `let-syntax` 内的
+  `identifier-syntax`（`make-variable-transformer`）同样生效；模式变量
+  逃出 `syntax-case` 作用域、被嵌套 transformer 引用时按 §12.4 报语法
+  违规（静态检查，模板/绑定位置的合法引用不误报）；syntax-rules 模板里的
+  quasiquote 不再泄漏卫生重命名符号（宏生成宏输出的 quoted 数据以原名
+  呈现）；`map`/`for-all`/`fold-right` 等列表过程对语法对象参数只剥外层
+  包装，元素级语法对象与重命名保持原样（sweet-macros / issue 54 依赖）。
 - **`(rnrs r5rs)`**：R6RS 报告里 R5RS 兼容库所需的绑定都在标准环境里。
 - **`(rnrs programs)`/`(rnrs files)`/`(rnrs sorting)`**：
   `command-line`/`exit`、`file-exists?`/`delete-file`/`open-file-*`、
@@ -87,25 +93,43 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 
 - 每个 `(rnrs X)` 子库都 re-export 整个标准环境，尚未按报告拆分导出清单；
 - 顶层程序禁止重定义导入的绑定（报告要求），但**库体**允许遮蔽（Ypsilon
-  语料里自造 `define-values`/`define-record-type` 的库依赖这一点）；
+  语料里自造 `define-values`/`define-record-type` 的库依赖这一点）；副作用
+  是语料里 9 个"报告参考实现"用例（`r6rs.scm` 的 `and`/`or`、
+  `r6rs-lib.scm` 的 `let`/`case`/`cond`/`with-syntax`/`identifier-syntax`）
+  以顶层 `define-syntax` 重定义标准绑定——在报告里它们位于 `(rnrs base)`/
+  `(rnrs syntax-case)` 库体内部（首次定义、非重定义），展平到语料顶层后
+  被本实现的严格检查拒绝，计为顶层 form 出错；
 - 库版本引用只参与名字匹配，不做版本校验；`for` 的 phase level 被接受
   但忽略（所有子库都在同一环境）；
 - 顶层环境隐式 `(import (rnrs))`，"未导入即未绑定"的严格校验未实施。
 
 ### `syntax-case` / `syntax-rules`
 
-- 模式变量**逃出**其 `syntax-case` 作用域时不报错（报告要求语法违规），
-  当前按普通模板标识符处理（`r6rs-more` 的 `patvar out of context`）；
 - SRFI-149 的"省略号跟在含不同嵌套深度的子模板后"扩展（`(a b ...) ...`、
   `[Var ... Var2 ...] ...` 等混合 rank）已支持：每层省略号只推进
   **有效深度最大**的那组模式变量（剩余深度减去模板内已消耗的省略号），
   且要求这组等长；自定义省略号、被绑定的省略号标识符使 `...` 失去含义、
-  显式指定的省略号标识符被绑定时报错也都实现；
+  显式指定的省略号标识符被绑定时报错也都实现；显式省略号按符号同一性
+  （`bound-identifier=?`）匹配，默认 `...` 按 `free-identifier=?`（未绑定
+  且根名为 `...`）匹配；
+- Larceny 的 `be-like-begin-alt`/`renamed ellipsis and literal` 系列
+  （宏模板里生成的内层 `syntax-rules` 用改名后的 `...` 当省略号）已支持；
+  剩一例已知的实现差异：`(syntax-rules () ((n m dots ...) ...))` 这类
+  **同一模式里同时出现**"外层模式变量替换进来的 `...`"与"模板引入的
+  改名 `...`"时，本实现把两者都按默认省略号识别并报"同层多个省略号"
+  （`r6rs-more` form 149），Larceny/Ypsilon 则把后者当省略号、前者当
+  模式变量；
 - `datum->syntax` 按 template-id 的词法环境给**已绑定**的标识符附加上下文
   （未绑定的保持原样，以便被模板引入的绑定捕获），库内省用例
   （`library inspection`）通过；
 - body 内的过程型 transformer 在展开期求值（近似报告语义），其捕获的
-  自由标识符用启发式分析参与 §10 判定。
+  自由标识符用启发式分析参与 §10 判定；
+- 模式变量逃逸检查是**静态近似**：识别 `syntax`/`quasisyntax`/
+  `syntax-case`/`with-syntax`/`let`/`lambda`/`define` 等核心形式的绑定
+  结构；`do`/`case` 等派生形式的绑定位置未逐一区分（绑定名恰与外层
+  模式变量同名的极端写法可能误报）；
+- `destructuring-match`/`destructuring-bind` 是 Ypsilon 的私有扩展宏，
+  语料里也没有定义，维持 unbound（`r6rs-more` form 174–176）。
 
 ### 数字与常量
 

@@ -373,8 +373,6 @@ bulk 读取器与 transcoder 访问器已补齐。）
 - body/库体内的**过程型 transformer**（`(define-syntax k (lambda ...))`）
   会在展开期求值并安装；其自由标识符用 `free_identifiers` 近似收集，供
   §10 限制判定（能区分 transformer 内部被 `let`/`lambda` 绑定的标识符）；
-- 模式变量**逃出**其 `syntax-case` 作用域时（报告要求语法违规）我们按普通
-  模板标识符处理，不报错（`r6rs-more` 的 `patvar out of context` 用例）；
 - `bound-identifier=?` 按（含卫生重命名的）符号身份比较，`free-identifier=?`
   在双方都未绑定时按原始名字比较；`eval` 接受语法对象（取其 datum，保留
   重命名）；
@@ -382,7 +380,24 @@ bulk 读取器与 transcoder 访问器已补齐。）
   指定的省略号标识符若在使用处被绑定则报语法违规（`...` 被局部绑定时只是
   失去省略号含义）；SRFI-149 的混合 rank 扩展（`(a b ...) ...`、
   `[Var ... Var2 ...] ...`）已支持：每层省略号只推进有效深度最大的一组
-  模式变量，混合深度不再误报长度不匹配。
+  模式变量，混合深度不再误报长度不匹配。显式省略号按符号同一性匹配、
+  默认 `...` 按 free-identifier 匹配（Larceny 的 renamed ellipsis 系列
+  依赖）；宏模板 quasiquote 输出的数据会剥掉卫生重命名。
+
+已收口：
+
+- **模式变量逃逸**：模式变量被嵌套 `define-syntax`/`let-syntax`
+  transformer 引用时按 §12.4 报语法违规——对 transformer 右值做静态
+  上下文检查（识别 `syntax`/`syntax-case`/`with-syntax`/`let`/`lambda`/
+  `define` 等核心绑定结构；`syntax-rules` 整个 spec 跳过，模式位置是
+  绑定不是引用）。输出表达式里裸引用模式变量仍然合法（§12.3，求值得到
+  匹配到的语法对象）；
+- **局部 variable transformer**：body 与 `let-syntax` 里的
+  `define-syntax name (identifier-syntax ...)` 与顶层一致地解包
+  `make-variable-transformer`（`sc cnv 3`）；
+- 列表过程（`find`/`for-all`/`exists`/`filter`/`partition`/`fold-left`/
+  `fold-right`/`memp`）对语法对象参数只剥外层包装、保留元素级语法对象
+  与重命名（sweet-macros，Ypsilon issue 54）。
 
 ### P10 收尾
 
@@ -395,7 +410,8 @@ bulk 读取器与 transcoder 访问器已补齐。）
 已完成：`(rnrs files)`（`file-exists?`/`delete-file`/`open-file-*`）、
 `(rnrs sorting)`（`list-sort`/`vector-sort`/`vector-sort!`）、
 `(rnrs programs)`（`command-line`、`exit`）都已就位。剩余是若干
-`syntax-case` 边缘语义（patvar 逃逸检查）与"子库导出拆分"（见上）。
+`syntax-case` 边缘语义（宏模板生成的内层 `syntax-rules` 同时出现替换进来的
+`...` 与改名的 `...`，见 compliance 文档）与"子库导出拆分"（见上）。
 
 ## 测试与 CI 策略
 
@@ -430,5 +446,5 @@ bulk 读取器与 transcoder 访问器已补齐。）
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
 | P8 I/O | 进行中 | bytevector 端口/字符字节访问/transcoder 值完成；余自定义端口与真正转码 |
-| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号/语法对象对 list 过程透明完成；余 patvar 逃逸检查与少数重命名省略号边界 |
+| P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号/patvar 逃逸检查/局部 variable transformer 完成；余同模式双 `...` 一例 |
 | P10 收尾 | 进行中 | programs/files/sorting 就位；余 `docs/r6rs-compliance.md` 与 README |

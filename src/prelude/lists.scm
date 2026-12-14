@@ -2,8 +2,9 @@
 
 ;; Syntax objects are transparent to these list procedures: a macro fender
 ;; may pass `#'(...)` where a list is expected (scheme-libraries' `vanish`
-;; does exactly that).
-(define (%%un x) (if (syntax? x) (syntax->datum x) x))
+;; and sweet-macros' `fold-right` do exactly that). Strip only the outer
+;; syntax wrapper so element-level syntax objects and hygienic renames survive.
+(define (%%un x) (if (syntax? x) (%%syntax-unwrap x) x))
 
 (define (find proc list)
   (let loop ((l (%%un list)))
@@ -28,19 +29,19 @@
           (if r r (loop (map cdr ls)))))))
 
 (define (filter proc list)
-  (let loop ((l list) (out '()))
+  (let loop ((l (%%un list)) (out '()))
     (cond ((null? l) (reverse out))
           ((proc (car l)) (loop (cdr l) (cons (car l) out)))
           (else (loop (cdr l) out)))))
 
 (define (partition proc list)
-  (let loop ((l list) (yes '()) (no '()))
+  (let loop ((l (%%un list)) (yes '()) (no '()))
     (cond ((null? l) (values (reverse yes) (reverse no)))
           ((proc (car l)) (loop (cdr l) (cons (car l) yes) no))
           (else (loop (cdr l) yes (cons (car l) no))))))
 
 (define (fold-left proc nil list1 . rest)
-  (let loop ((acc nil) (ls (cons list1 rest)))
+  (let loop ((acc nil) (ls (map %%un (cons list1 rest))))
     (if (null? (car ls))
         acc
         (loop (apply proc acc (map car ls)) (map cdr ls)))))

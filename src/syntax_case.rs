@@ -22,6 +22,7 @@ pub const NAMES: &[&str] = &[
     "syntax->datum",
     "datum->syntax",
     "generate-temporaries",
+    "%%syntax-unwrap",
 ];
 
 pub fn is_primitive(name: &str) -> bool {
@@ -322,7 +323,10 @@ fn project(obj: &Rc<SyntaxObj>, s: Sym, proj: &Proj) -> Result<Value, String> {
         MatchTree::One(v) => Ok(Value::Syntax(Rc::new(SyntaxObj {
             datum: v.clone(),
             env: obj.env.clone(),
-            multi: Some(node.clone()),
+            // Projected values are ordinary syntax objects, not pattern-variable
+            // bindings (only bindings stored in a `syntax-case` frame carry
+            // `multi: Some(...)`).
+            multi: None,
         }))),
         MatchTree::Many(_) => Err(format!(
             "syntax: pattern variable {} used without ellipsis",
@@ -339,6 +343,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "identifier?" => Ok(Value::Bool(is_identifier(&args[0]))),
         "syntax->datum" => Ok(datum_of(&args[0])),
         "syntax?" => Ok(Value::Bool(matches!(&args[0], Value::Syntax(_)))),
+        "%%syntax-unwrap" => Ok(unwrap_outer_syntax(&args[0]).clone()),
         "datum->syntax" => {
             let ctxt = as_syntax("datum->syntax", &args[0])?;
             // R6RS: the datum's identifiers take the lexical context of
@@ -393,12 +398,18 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
     }
 }
 
-pub fn is_identifier(v: &Value) -> bool {
+/// Strip outer `Value::Syntax` wrappers while keeping hygienic renames and
+/// element-level syntax objects intact (used by list procedures so they can
+/// traverse `#'(...)` without destroying the hygiene of its elements).
+pub fn unwrap_outer_syntax(v: &Value) -> &Value {
     match v {
-        Value::Symbol(_) => true,
-        Value::Syntax(s) => matches!(s.datum, Value::Symbol(_)),
-        _ => false,
+        Value::Syntax(s) => unwrap_outer_syntax(&s.datum),
+        other => other,
     }
+}
+
+pub fn is_identifier(v: &Value) -> bool {
+    matches!(unwrap_outer_syntax(v), Value::Symbol(_))
 }
 
 /// The datum of a syntax object: nested syntax objects are stripped and
@@ -465,12 +476,431 @@ fn as_syntax(name: &str, v: &Value) -> Result<Rc<SyntaxObj>, String> {
 }
 
 fn identifier_parts(name: &str, v: &Value) -> Result<(Sym, Rc<Env>), String> {
-    match v {
-        Value::Syntax(s) => match &s.datum {
-            Value::Symbol(sym) => Ok((*sym, s.env.clone())),
-            _ => Err(format!("{}: not an identifier", name)),
-        },
-        Value::Symbol(sym) => Ok((*sym, crate::builtins::global_env())),
+    let mut cur = v;
+    let mut env: Option<Rc<Env>> = None;
+    while let Value::Syntax(s) = cur {
+        env = Some(s.env.clone());
+        cur = &s.datum;
+    }
+    match cur {
+        Value::Symbol(sym) => Ok((*sym, env.unwrap_or_else(crate::builtins::global_env))),
         _ => Err(format!("{}: not an identifier", name)),
     }
+}
+
+/// Static check for R6RS §12.4 "pattern variable out of context": a pattern
+/// variable bound by `syntax-case` / `with-syntax` may not be referenced
+/// inside a nested `define-syntax` / `let-syntax` / `letrec-syntax`
+/// transformer expression (which belongs to a higher meta-level).
+pub fn check_patvar_context(expr: &Value, env: &Rc<Env>) -> Result<(), String> {
+    let active = std::collections::HashSet::new();
+    let out_of_ctx = std::collections::HashSet::new();
+    check_expr(expr, env, &active, &out_of_ctx)
+}
+
+fn check_expr(
+    expr: &Value,
+    env: &Rc<Env>,
+    active: &std::collections::HashSet<Sym>,
+    out_of_ctx: &std::collections::HashSet<Sym>,
+) -> Result<(), String> {
+    match expr {
+        Value::Symbol(s) => {
+            if out_of_ctx.contains(s) {
+                return Err(crate::error::tag(
+                    "syntax",
+                    format!(
+                        "pattern variable `{}` used out of context",
+                        crate::value::display_name(*s)
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Value::Pair(_) => {
+            let Some((items, _)) = list_to_vec(expr) else {
+                return Ok(());
+            };
+            let Some(Value::Symbol(head)) = items.first() else {
+                for it in &items {
+                    check_expr(it, env, active, out_of_ctx)?;
+                }
+                return Ok(());
+            };
+            let kw = match resolve(env, *head) {
+                Meaning::Keyword(k) => Some(sym_str(k)),
+                _ => None,
+            };
+            // `syntax-rules` is recognized by shape, not as a keyword. Skip its
+            // whole spec: pattern-position identifiers are binders of the inner
+            // macro, not references to enclosing pattern variables, and template
+            // positions are checked by that macro's own definition context.
+            if kw.is_none() && sym_str(root_symbol(*head)) == "syntax-rules" {
+                return Ok(());
+            }
+            match kw.as_deref() {
+                Some("quote") | Some("syntax-rules") => Ok(()),
+                Some("syntax") => {
+                    if let Some(tmpl) = items.get(1) {
+                        check_template(tmpl, env, active, out_of_ctx, false)?;
+                    }
+                    Ok(())
+                }
+                Some("quasisyntax") => {
+                    if let Some(tmpl) = items.get(1) {
+                        check_template(tmpl, env, active, out_of_ctx, true)?;
+                    }
+                    Ok(())
+                }
+                Some("syntax-case") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    check_expr(&items[1], env, active, out_of_ctx)?;
+                    let lits: std::collections::HashSet<Sym> = proper_list(&items[2])
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter_map(|v| match v {
+                            Value::Symbol(s) => Some(s),
+                            _ => None,
+                        })
+                        .collect();
+                    for clause in &items[3..] {
+                        let Some(parts) = proper_list(clause) else {
+                            continue;
+                        };
+                        if parts.len() < 2 {
+                            continue;
+                        }
+                        let mut pvars = Vec::new();
+                        collect_sc_pat_vars(&parts[0], &lits, &mut pvars);
+                        let mut next_active = active.clone();
+                        let mut next_out = out_of_ctx.clone();
+                        for p in pvars {
+                            next_active.insert(p);
+                            next_out.remove(&p);
+                        }
+                        for sub in &parts[1..] {
+                            check_expr(sub, env, &next_active, &next_out)?;
+                        }
+                    }
+                    Ok(())
+                }
+                Some("with-syntax") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    let mut next_active = active.clone();
+                    let mut next_out = out_of_ctx.clone();
+                    let empty_lits = std::collections::HashSet::new();
+                    if let Some(bs) = proper_list(&items[1]) {
+                        for b in bs {
+                            if let Some(pair) = proper_list(&b) {
+                                if pair.len() == 2 {
+                                    check_expr(&pair[1], env, active, out_of_ctx)?;
+                                    let mut pvars = Vec::new();
+                                    collect_sc_pat_vars(&pair[0], &empty_lits, &mut pvars);
+                                    for p in pvars {
+                                        next_active.insert(p);
+                                        next_out.remove(&p);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    for body in &items[2..] {
+                        check_expr(body, env, &next_active, &next_out)?;
+                    }
+                    Ok(())
+                }
+                Some("define-syntax") => {
+                    // Entering a nested transformer: pattern variables from
+                    // enclosing `syntax-case` forms are now out of context.
+                    if let Some(rhs) = items.get(2) {
+                        let mut next_out = out_of_ctx.clone();
+                        next_out.extend(active.iter().copied());
+                        let next_active = std::collections::HashSet::new();
+                        check_expr(rhs, env, &next_active, &next_out)?;
+                    }
+                    Ok(())
+                }
+                Some("let-syntax") | Some("letrec-syntax") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    if let Some(bs) = proper_list(&items[1]) {
+                        let mut next_out = out_of_ctx.clone();
+                        next_out.extend(active.iter().copied());
+                        let next_active = std::collections::HashSet::new();
+                        for b in bs {
+                            if let Some(pair) = proper_list(&b) {
+                                if pair.len() == 2 {
+                                    check_expr(&pair[1], env, &next_active, &next_out)?;
+                                }
+                            }
+                        }
+                    }
+                    for body in &items[2..] {
+                        check_expr(body, env, active, out_of_ctx)?;
+                    }
+                    Ok(())
+                }
+                Some("lambda") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    let mut next_active = active.clone();
+                    let mut next_out = out_of_ctx.clone();
+                    for p in collect_formals(&items[1]) {
+                        next_active.remove(&p);
+                        next_out.remove(&p);
+                    }
+                    check_body(&items[2..], env, &next_active, &next_out)
+                }
+                Some("let") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    let (start, named) = if let Value::Symbol(loop_name) = &items[1] {
+                        (2, Some(*loop_name))
+                    } else {
+                        (1, None)
+                    };
+                    if items.len() <= start + 1 {
+                        return Ok(());
+                    }
+                    let mut next_active = active.clone();
+                    let mut next_out = out_of_ctx.clone();
+                    if let Some(n) = named {
+                        next_active.remove(&n);
+                        next_out.remove(&n);
+                    }
+                    if let Some(bs) = proper_list(&items[start]) {
+                        for b in bs {
+                            if let Some(pair) = proper_list(&b) {
+                                if pair.len() == 2 {
+                                    check_expr(&pair[1], env, active, out_of_ctx)?;
+                                    if let Value::Symbol(s) = &pair[0] {
+                                        next_active.remove(s);
+                                        next_out.remove(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check_body(&items[start + 1..], env, &next_active, &next_out)
+                }
+                Some("let*") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    let mut cur_active = active.clone();
+                    let mut cur_out = out_of_ctx.clone();
+                    if let Some(bs) = proper_list(&items[1]) {
+                        for b in bs {
+                            if let Some(pair) = proper_list(&b) {
+                                if pair.len() == 2 {
+                                    check_expr(&pair[1], env, &cur_active, &cur_out)?;
+                                    if let Value::Symbol(s) = &pair[0] {
+                                        cur_active.remove(s);
+                                        cur_out.remove(s);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    check_body(&items[2..], env, &cur_active, &cur_out)
+                }
+                Some("letrec") | Some("letrec*") => {
+                    if items.len() < 3 {
+                        return Ok(());
+                    }
+                    let mut next_active = active.clone();
+                    let mut next_out = out_of_ctx.clone();
+                    if let Some(bs) = proper_list(&items[1]) {
+                        for b in &bs {
+                            if let Some(pair) = proper_list(b) {
+                                if let Some(Value::Symbol(s)) = pair.first() {
+                                    next_active.remove(s);
+                                    next_out.remove(s);
+                                }
+                            }
+                        }
+                        for b in bs {
+                            if let Some(pair) = proper_list(&b) {
+                                if pair.len() == 2 {
+                                    check_expr(&pair[1], env, &next_active, &next_out)?;
+                                }
+                            }
+                        }
+                    }
+                    check_body(&items[2..], env, &next_active, &next_out)
+                }
+                Some("define") => {
+                    if items.len() >= 3 {
+                        if let Value::Pair(_) = &items[1] {
+                            let mut next_active = active.clone();
+                            let mut next_out = out_of_ctx.clone();
+                            if let Some((sig, rest)) = list_to_vec(&items[1]) {
+                                for p in sig.iter().skip(1) {
+                                    if let Value::Symbol(s) = p {
+                                        next_active.remove(s);
+                                        next_out.remove(s);
+                                    }
+                                }
+                                if let Value::Symbol(s) = rest {
+                                    next_active.remove(&s);
+                                    next_out.remove(&s);
+                                }
+                            }
+                            return check_body(&items[2..], env, &next_active, &next_out);
+                        }
+                        check_expr(&items[2], env, active, out_of_ctx)?;
+                    }
+                    Ok(())
+                }
+                _ => {
+                    for it in &items {
+                        check_expr(it, env, active, out_of_ctx)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+fn check_body(
+    forms: &[Value],
+    env: &Rc<Env>,
+    active: &std::collections::HashSet<Sym>,
+    out_of_ctx: &std::collections::HashSet<Sym>,
+) -> Result<(), String> {
+    // Internal `define` shadows enclosing pattern variables across the body.
+    let mut next_active = active.clone();
+    let mut next_out = out_of_ctx.clone();
+    for f in forms {
+        if let Some((items, _)) = list_to_vec(f) {
+            if let Some(Value::Symbol(head)) = items.first() {
+                if matches!(resolve(env, *head), Meaning::Keyword(k) if sym_str(k) == "define") {
+                    if let Some(target) = items.get(1) {
+                        match target {
+                            Value::Symbol(s) => {
+                                next_active.remove(s);
+                                next_out.remove(s);
+                            }
+                            Value::Pair(p) => {
+                                if let Value::Symbol(s) = p.borrow().0 {
+                                    next_active.remove(&s);
+                                    next_out.remove(&s);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for f in forms {
+        check_expr(f, env, &next_active, &next_out)?;
+    }
+    Ok(())
+}
+
+fn check_template(
+    v: &Value,
+    env: &Rc<Env>,
+    active: &std::collections::HashSet<Sym>,
+    out_of_ctx: &std::collections::HashSet<Sym>,
+    quasi: bool,
+) -> Result<(), String> {
+    match v {
+        Value::Symbol(s) => {
+            if out_of_ctx.contains(s) {
+                return Err(crate::error::tag(
+                    "syntax",
+                    format!(
+                        "pattern variable `{}` used out of context",
+                        crate::value::display_name(*s)
+                    ),
+                ));
+            }
+            Ok(())
+        }
+        Value::Pair(_) => {
+            let Some((items, tail)) = list_to_vec(v) else {
+                return Ok(());
+            };
+            if quasi {
+                if let Some(Value::Symbol(head)) = items.first() {
+                    let h = sym_str(root_symbol(*head));
+                    if h == "unsyntax" || h == "unsyntax-splicing" {
+                        for it in items.iter().skip(1) {
+                            check_expr(it, env, active, out_of_ctx)?;
+                        }
+                        return Ok(());
+                    }
+                }
+            }
+            for it in &items {
+                check_template(it, env, active, out_of_ctx, quasi)?;
+            }
+            check_template(&tail, env, active, out_of_ctx, quasi)
+        }
+        Value::Vector(items) => {
+            for it in items.borrow().iter() {
+                check_template(it, env, active, out_of_ctx, quasi)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+fn collect_sc_pat_vars(pat: &Value, lits: &std::collections::HashSet<Sym>, out: &mut Vec<Sym>) {
+    match pat {
+        Value::Symbol(s) => {
+            let name = sym_str(root_symbol(*s));
+            if name != "_" && name != "..." && !lits.contains(s) && !out.contains(s) {
+                out.push(*s);
+            }
+        }
+        Value::Pair(_) => {
+            if let Some((items, tail)) = list_to_vec(pat) {
+                for it in &items {
+                    collect_sc_pat_vars(it, lits, out);
+                }
+                collect_sc_pat_vars(&tail, lits, out);
+            }
+        }
+        Value::Vector(items) => {
+            for it in items.borrow().iter() {
+                collect_sc_pat_vars(it, lits, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_formals(v: &Value) -> Vec<Sym> {
+    let mut out = Vec::new();
+    match v {
+        Value::Symbol(s) => out.push(*s),
+        Value::Pair(_) => {
+            if let Some((items, tail)) = list_to_vec(v) {
+                for it in items {
+                    if let Value::Symbol(s) = it {
+                        out.push(s);
+                    }
+                }
+                if let Value::Symbol(s) = tail {
+                    out.push(s);
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }

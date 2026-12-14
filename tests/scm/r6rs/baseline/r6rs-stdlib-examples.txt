@@ -121,6 +121,7 @@
 12.4 Parsing input and producing output/sc exn 3
 12.6 Syntax-object and datum conversions/sc cnv 1
 12.6 Syntax-object and datum conversions/sc cnv 2
+12.6 Syntax-object and datum conversions/sc cnv 3
 13.2 Procedures/ht 1
 2.2 General operations/bv 1
 2.3 Operations on bytes and octets/bv 2

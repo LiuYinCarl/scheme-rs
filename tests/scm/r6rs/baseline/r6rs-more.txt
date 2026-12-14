@@ -9,6 +9,7 @@ Check issue 32/
 Check issue 33.1/
 Check issue 33.2/
 Check issue 33.3/
+Check issue 54/
 Check issue 67.1/
 Check issue 67.2/
 apply/
@@ -19,7 +20,9 @@ issue #169 / 2/
 library inspection/
 literal pattern match/
 nested escape ellipsis/
+patvar out of context/
 record/
+renamed ellipsis and literal, default <ellipsis>/
 renamed ellipsis and literal, more variations/
 renamed ellipsis and literal/
 srfi-149 extensions/
