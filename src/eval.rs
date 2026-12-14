@@ -260,6 +260,14 @@ pub enum ContKind {
     ClosePortAfter {
         port: Rc<crate::port::Port>,
     },
+    /// A custom-port operation: the Scheme `read!`/`write!`/position/close
+    /// procedure was applied; `temp` is the bytevector/string handed to
+    /// `read!` (its first `v` units go into the port buffer).
+    CustomPort {
+        port: Rc<crate::port::Port>,
+        op: crate::builtins::CustomOp,
+        temp: Option<Value>,
+    },
     GetOutputString {
         port: Rc<crate::port::Port>,
     },
@@ -486,6 +494,7 @@ fn frame_label(kind: &ContKind) -> String {
         ContKind::CallWithValues { .. } => "call-with-values".into(),
         ContKind::Load { .. } => "load".into(),
         ContKind::ClosePortAfter { .. } => "port cleanup".into(),
+        ContKind::CustomPort { .. } => "custom port operation".into(),
         ContKind::GetOutputString { .. } => "get-output-string".into(),
         ContKind::GetOutputBytevector { .. } => "get-output-bytevector".into(),
         ContKind::TraceReturn { .. } => "trace".into(),
@@ -892,8 +901,22 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
             }
         }
         ContKind::ClosePortAfter { port } => {
+            if port.is_custom() {
+                if let Some(c) = port.custom_close_proc() {
+                    // Close through the evaluator, then deliver the value.
+                    m.push(ContKind::CustomPort {
+                        port,
+                        op: crate::builtins::CustomOp::CloseWithValue(v.clone()),
+                        temp: None,
+                    });
+                    return Ok(State::Apply(c, vec![]));
+                }
+            }
             port.close();
             Ok(State::Return(v))
+        }
+        ContKind::CustomPort { port, op, temp } => {
+            crate::builtins::custom_resume(m, port, op, &temp, &v)
         }
         ContKind::GetOutputString { port } => {
             let s = port.get_output_string()?;

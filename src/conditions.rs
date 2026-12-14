@@ -63,6 +63,21 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
     }
 }
 
+// Extra condition-constructor data recorded by the failing operation
+// (port / filename / character / position), consumed when the condition is
+// built for the innermost handler.
+thread_local! {
+    static IO_DATA: RefCell<Option<Vec<Value>>> = const { RefCell::new(None) };
+}
+
+pub fn set_io_data(data: Vec<Value>) {
+    IO_DATA.with(|d| *d.borrow_mut() = Some(data));
+}
+
+fn take_io_data() -> Option<Vec<Value>> {
+    IO_DATA.with(|d| d.borrow_mut().take())
+}
+
 /// Route a Rust evaluation error to the innermost Scheme exception handler.
 ///
 /// Returns `None` when no handler is installed (the caller then propagates the
@@ -87,7 +102,9 @@ pub fn handle_runtime_error(msg: &str) -> Option<Result<Value, String>> {
     )))
 }
 
-/// Build `(condition &error &message)` for an internal error message.
+/// Build `(condition <typed> &message)` for an internal error message.
+/// I/O errors map to the fine-grained `&i/o-*` condition types, with the
+/// port/filename/character recorded by the failing operation when available.
 fn error_condition(msg: &str, env: &Rc<Env>) -> Value {
     let (kind, text) = crate::error::split(msg);
     let type_ctor = match kind {
@@ -95,16 +112,45 @@ fn error_condition(msg: &str, env: &Rc<Env>) -> Value {
         "lexical" => "make-lexical-violation",
         "syntax" => "make-syntax-violation",
         "i/o" => "make-i/o-error",
+        "i/o-read" => "make-i/o-read-error",
+        "i/o-write" => "make-i/o-write-error",
+        "i/o-port" => "make-i/o-port-error",
+        "i/o-decoding" => "make-i/o-decoding-error",
+        "i/o-encoding" => "make-i/o-encoding-error",
+        "i/o-filename" => "make-i/o-filename-error",
+        "i/o-file-already-exists" => "make-i/o-file-already-exists-error",
+        "i/o-file-does-not-exist" => "make-i/o-file-does-not-exist-error",
+        "i/o-file-protection" => "make-i/o-file-protection-error",
+        "i/o-invalid-position" => "make-i/o-invalid-position-error",
         _ => "make-error",
     };
     let mut simples = Vec::new();
+    let ctor_args = match type_ctor {
+        "make-syntax-violation" => vec![Value::Bool(false), Value::Bool(false)],
+        "make-i/o-error" | "make-i/o-read-error" | "make-i/o-write-error" => vec![],
+        _ if type_ctor.starts_with("make-i/o") => match take_io_data() {
+            Some(data) => match type_ctor {
+                "make-i/o-encoding-error" => {
+                    let mut a = vec![data.first().cloned().unwrap_or(Value::Bool(false))];
+                    if let Some(c) = data.get(1) {
+                        a.push(c.clone());
+                    }
+                    a
+                }
+                "make-i/o-invalid-position-error" => data,
+                _ => vec![data.first().cloned().unwrap_or(Value::Bool(false))],
+            },
+            // No recorded data (e.g. an error raised on a bare bytevector):
+            // pad to the constructor's arity with #f.
+            None => match type_ctor {
+                "make-i/o-encoding-error" => vec![Value::Bool(false), Value::Bool(false)],
+                _ => vec![Value::Bool(false)],
+            },
+        },
+        _ => vec![],
+    };
     if let Some(ctor_loc) = lookup_var(env, intern(type_ctor)) {
         let ctor = ctor_loc.borrow().clone();
-        let ctor_args = if type_ctor == "make-syntax-violation" {
-            vec![Value::Bool(false), Value::Bool(false)]
-        } else {
-            vec![]
-        };
         if let Ok(v) = crate::eval::run(crate::eval::State::Apply(ctor, ctor_args)) {
             simples.push(v);
         }

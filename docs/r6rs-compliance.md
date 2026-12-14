@@ -62,8 +62,20 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
   `raise`/`raise-continuable`/`with-exception-handler`/`guard`。
 - **Unicode**：完整大小写映射（含最终 sigma）、`char-general-category`、
   规范化（NFC/NFD/NFKC/NFKD）。
-- **I/O**：bytevector 端口、字符/字节访问器、transcoder 值与
-  `file-options`/`buffer-mode`/`eol-style`/`error-handling-mode`。
+- **I/O**：bytevector 端口、字符/字节访问器；**真正的转码层**——
+  transcoder 按 codec（UTF-8/UTF-16 含 BOM 自动检测/Latin-1）解码与编码
+  字节，eol-style 在输入方向把所有行尾编码折叠成单个 linefeed、输出方向
+  按 codec 展开各行尾（`none` 与 `lf` 等价），error-handling-mode 的
+  ignore/replace/raise 三种行为在两个方向都实现；binary/textual 端口
+  按报告 §8.3 划分（字节端口无 transcoder 为 binary，挂 transcoder 即
+  textual；`transcoded-port` 要求 binary 端口）；`file-options` 的
+  no-create/no-fail/no-truncate 按 §8.2.2 语义生效；`&i/o-*` 细分条件
+  （decoding/encoding/filename/already-exists/does-not-exist/protection/
+  read/write/port，含字段访问器）在出错时携带 port/filename/char；
+  **自定义端口**：`make-custom-binary/textual-input/output(-input/output)-port`
+  全部六个，`read!`/`write!`/`get-position`/`set-position!`/`close`
+  经求值机帧调用（put-*/write/display/newline/flush、get-*/port-eof?/
+  port-position/close-port 都走帧），`call-with-port` 的关闭钩子同样。
 - **Bytevector 补全**：全部定宽整数访问器 + IEEE-754
   `bytevector-ieee-single/double-(native-)ref/set!`，以及
   `string->utf8/16/32`、`utf8/16/32->string`（含 BOM 检测与
@@ -142,16 +154,19 @@ R5RS 的默认行为、三套套件与真实程序全程全绿（`bash scripts/t
 
 ### I/O
 
-- 端口本体是 UTF-8 文本，transcoder 只记录、不参与真正的字节↔字符转码；
-- 已补齐 `(rnrs io ports)` 的 `standard-*`/`current-error-port`、
-  `get-line`/`get-string-all`/`get-string-n!`/`get-bytevector-all`/`-some`、
-  `put-datum`、`call-with-*-output-port`、transcoder 访问器、buffer-mode、
-  `string<->bytevector`，以及 string/bytevector 端口上的
-  `port-position`/`set-port-position!`（`port-has-port-position?` 等）；
-  `open-file-input/output-port` 也已实现（同一文件句柄读写，支持定位）；
-- 仍缺自定义端口（`make-custom-binary/textual-input/output-port`）。
-  `transcoder` 只记录、不参与真正的字节↔字符转码（`string<->bytevector`
-  按 codec 做了 UTF-8/Latin-1 编解码）；`&i/o-*` 细分条件类型未逐一区分。
+- UTF-16 输出方向不带 BOM、默认大端（与 `string->utf16` 一致）；输入方向
+  BOM 自动检测，无 BOM 时按大端；`read`/`get-datum` 在 raise 模式的
+  transcoder 下不触发 `&i/o-decoding`（reader 走宽松路径，`get-char`/
+  `get-line`/`get-string-*` 才传播 raise）；
+- `lookahead-char`/`lookahead-u8` 在文件/bytevector 端口上的 peek 会把
+  原始字节取入内部 pushback，`port-position` 反映的是逻辑位置
+  （FileIn 类端口未提供 `port-position`，与此前一致）；
+- `standard-input-port` 等三个标准端口保持 textual（报告里它们是
+  binary）；
+- `buffer-mode` 记录但不影响实际缓冲行为；`(file-options …)` 里报告之外
+  的符号被忽略；
+- `read`/`get-datum` 尚不支持自定义端口（reader 是同步拉取，未逐字符
+  帧化）；其它字符/字节访问器全部经帧驱动。
 
 ### 其它
 

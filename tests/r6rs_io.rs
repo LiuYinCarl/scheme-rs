@@ -25,32 +25,47 @@ fn bytevector_input_port_octets() {
 
 #[test]
 fn bytevector_port_decodes_characters() {
-    // 0xCE 0xBB is UTF-8 for λ.
+    // 0xCE 0xBB is UTF-8 for λ. A bytevector port is binary until a
+    // transcoder is attached (report §8.3).
     let src = "
-      (define p (open-bytevector-input-port #vu8(#xCE #xBB)))
+      (define p (open-bytevector-input-port #vu8(#xCE #xBB) (native-transcoder)))
       (list (lookahead-char p) (get-char p) (eof-object? (get-char p)))";
     assert_eq!(ev(src), "(#\\λ #\\λ #t)");
+    let src = "
+      (guard (c ((assertion-violation? c) 'assertion))
+        (lookahead-char (open-bytevector-input-port #vu8(#xCE #xBB))))";
+    assert_eq!(ev(src), "assertion");
 }
 
 #[test]
 fn invalid_utf8_raises_i_o_condition() {
     let src = "
-      (guard (c ((i/o-error? c) 'i/o)) 
-        (lookahead-char (open-bytevector-input-port #vu8(#xFC #x80 #x80))))";
+      (guard (c ((i/o-decoding-error? c) 'i/o)) 
+        (lookahead-char
+          (open-bytevector-input-port #vu8(#xFC #x80 #x80)
+            (make-transcoder (utf-8-codec) (eol-style none) (error-handling-mode raise)))))";
     assert_eq!(ev(src), "i/o");
 }
 
 #[test]
 fn bytevector_output_port() {
+    // Binary output: put-u8/put-bytevector on a bare port.
     let src = "
       (call-with-values
         (lambda () (open-bytevector-output-port))
         (lambda (p extract)
           (put-u8 p 1)
           (put-bytevector p #vu8(2 3))
+          (extract)))";
+    assert_eq!(ev(src), "#vu8(1 2 3)");
+    // Textual output through a transcoder: put-string encodes to bytes.
+    let src = "
+      (call-with-values
+        (lambda () (open-bytevector-output-port (native-transcoder)))
+        (lambda (p extract)
           (put-string p \"ab\")
           (extract)))";
-    assert_eq!(ev(src), "#vu8(1 2 3 97 98)");
+    assert_eq!(ev(src), "#vu8(97 98)");
 }
 
 #[test]
@@ -68,7 +83,7 @@ fn transcoders_and_port_transcoder() {
     assert_eq!(ev("(transcoder? (make-transcoder (utf-8-codec)))"), "#t");
     assert_eq!(ev("(transcoder? 5)"), "#f");
     let src = "
-      (define p (transcoded-port (open-string-input-port \"x\")
+      (define p (transcoded-port (open-bytevector-input-port #vu8(#xE9 #x82))
                                  (native-transcoder)))
       (transcoder? (port-transcoder p))";
     assert_eq!(ev(src), "#t");
@@ -207,4 +222,272 @@ fn file_input_output_port_round_trips() {
         path
     );
     assert_eq!(ev(&src), "\"hello\"");
+}
+
+#[test]
+fn codecs_round_trip() {
+    // latin-1: one byte per char.
+    assert_eq!(
+        ev(
+            "(bytevector->string (string->bytevector \"hé\" (make-transcoder (latin-1-codec)))
+                                (make-transcoder (latin-1-codec)))"
+        ),
+        "\"hé\""
+    );
+    // utf-16 input detects the byte-order mark.
+    assert_eq!(
+        ev("(bytevector->string #vu8(#xFE #xFF #x00 #x68 #x00 #xE9)
+                                (make-transcoder (utf-16-codec)))"),
+        "\"hé\""
+    );
+    assert_eq!(
+        ev("(bytevector->string #vu8(#xFF #xFE #x68 #x00 #xE9 #x00)
+                                (make-transcoder (utf-16-codec)))"),
+        "\"hé\""
+    );
+    // utf-8 remains the default for (native-transcoder).
+    assert_eq!(
+        ev("(bytevector->string (string->bytevector \"hé\" (native-transcoder)) (native-transcoder))"),
+        "\"hé\""
+    );
+}
+
+#[test]
+fn error_handling_modes_apply_to_encoding() {
+    assert_eq!(
+        ev("(bytevector->u8-list (string->bytevector \"aλ\" (make-transcoder (latin-1-codec) (eol-style none) (error-handling-mode replace))))"),
+        "(97 63)"
+    );
+    assert_eq!(
+        ev("(bytevector->u8-list (string->bytevector \"aλ\" (make-transcoder (latin-1-codec) (eol-style none) (error-handling-mode ignore))))"),
+        "(97)"
+    );
+    assert_eq!(
+        ev("(guard (c ((i/o-encoding-error? c) (char->integer (i/o-encoding-error-char c))))
+              (string->bytevector \"aλ\" (make-transcoder (latin-1-codec) (eol-style none) (error-handling-mode raise))))"),
+        "955"
+    );
+}
+
+#[test]
+fn error_handling_modes_apply_to_decoding() {
+    // replace: U+FFFD for the invalid leading byte.
+    assert_eq!(
+        ev("(let ((p (open-bytevector-input-port #vu8(#xFC #x68 #x69)
+                      (make-transcoder (utf-8-codec) (eol-style none) (error-handling-mode replace)))))
+              (let ((first (get-char p)) (rest (get-string-all p)))
+                (list (char->integer first) rest)))"),
+        "(65533 \"hi\")"
+    );
+    // ignore: the invalid byte vanishes.
+    assert_eq!(
+        ev(
+            "(get-string-all (open-bytevector-input-port #vu8(#xFC #x68 #x69)
+                  (make-transcoder (utf-8-codec) (eol-style none) (error-handling-mode ignore))))"
+        ),
+        "\"hi\""
+    );
+}
+
+#[test]
+fn eol_styles_translate_line_endings() {
+    // Input: any non-`none` style recognizes all line-ending encodings.
+    assert_eq!(
+        ev("(get-string-all (open-bytevector-input-port
+                  (string->bytevector \"a\\r\\nb\\rc\\x85;d\\x2028;\"
+                                      (make-transcoder (utf-8-codec) (eol-style none)))
+                  (make-transcoder (utf-8-codec) (eol-style crlf))))"),
+        "\"a\\nb\\nc\\nd\\n\""
+    );
+    // Output: \n is encoded per the transcoder's eol style.
+    assert_eq!(
+        ev("(bytevector->u8-list (string->bytevector \"a\\nb\"
+                                (make-transcoder (utf-8-codec) (eol-style crlf))))"),
+        "(97 13 10 98)"
+    );
+    // none and lf are equivalent on output.
+    assert_eq!(
+        ev("(bytevector->u8-list (string->bytevector \"a\\nb\"
+                                (make-transcoder (utf-8-codec) (eol-style none))))"),
+        "(97 10 98)"
+    );
+}
+
+#[test]
+fn file_options_control_output_opening() {
+    std::fs::create_dir_all("target/tmp").unwrap();
+    let base = format!("target/tmp/r6rs-fileopt-{}", std::process::id());
+
+    // Default on an existing file: &i/o-file-already-exists.
+    std::fs::write(&base, "keep").unwrap();
+    let src = format!(
+        "(guard (c ((i/o-file-already-exists-error? c) (i/o-error-filename c)))
+           (open-file-output-port \"{}\" (file-options)))",
+        base
+    );
+    assert_eq!(ev(&src), format!("\"{}\"", base));
+
+    // no-fail: existing file is truncated.
+    let src = format!(
+        "(define p (open-file-output-port \"{}\" (file-options no-fail) (buffer-mode block) (native-transcoder)))
+         (put-string p \"x\")
+         (close-port p)
+         (call-with-input-file \"{}\" get-string-all)",
+        base, base
+    );
+    assert_eq!(ev(&src), "\"x\"");
+
+    // no-truncate: existing content survives, position at the beginning.
+    std::fs::write(&base, "keep").unwrap();
+    let src = format!(
+        "(define p (open-file-output-port \"{}\" (file-options no-fail no-truncate) (buffer-mode block) (native-transcoder)))
+         (put-string p \"X\")
+         (close-port p)
+         (call-with-input-file \"{}\" get-string-all)",
+        base, base
+    );
+    assert_eq!(ev(&src), "\"Xeep\"");
+
+    // no-create on a missing file: &i/o-file-does-not-exist.
+    let missing = format!("{}-missing", base);
+    let _ = std::fs::remove_file(&missing);
+    let src = format!(
+        "(guard (c ((i/o-file-does-not-exist-error? c) 'noent))
+           (open-file-output-port \"{}\" (file-options no-create)))",
+        missing
+    );
+    assert_eq!(ev(&src), "noent");
+
+    // Input on a missing file: &i/o-file-does-not-exist with the filename.
+    let src = format!(
+        "(guard (c ((i/o-file-does-not-exist-error? c) (i/o-error-filename c)))
+           (open-file-input-port \"{}\"))",
+        missing
+    );
+    assert_eq!(ev(&src), format!("\"{}\"", missing));
+
+    let _ = std::fs::remove_file(&base);
+}
+
+#[test]
+fn transcoded_ports_report_kind() {
+    // A bytevector port with a transcoder is textual; without one, binary.
+    assert_eq!(
+        ev("(list (binary-port? (open-bytevector-input-port #vu8()))
+                  (textual-port? (open-bytevector-input-port #vu8() (native-transcoder))))"),
+        "(#t #t)"
+    );
+}
+
+#[test]
+fn custom_textual_input_port() {
+    let src = "
+      (define pos 0)
+      (define data \"abc\")
+      (define p (make-custom-textual-input-port
+                  \"src\"
+                  (lambda (str start count)
+                    (let ((n (min count (- (string-length data) pos))))
+                      (do ((i 0 (+ i 1))) ((= i n))
+                        (string-set! str (+ start i) (string-ref data (+ pos i))))
+                      (set! pos (+ pos n))
+                      n))))
+      (list (get-char p) (get-string-n p 5) (eof-object? (get-char p)))";
+    assert_eq!(ev(src), "(#\\a \"bc\" #t)");
+}
+
+#[test]
+fn custom_binary_input_port() {
+    let src = "
+      (define pos 0)
+      (define data '(1 2 3))
+      (define p (make-custom-binary-input-port
+                  \"bytes\"
+                  (lambda (bv start count)
+                    (let ((n (min count (- (length data) pos))))
+                      (do ((i 0 (+ i 1))) ((= i n))
+                        (bytevector-u8-set! bv (+ start i) (list-ref data (+ pos i))))
+                      (set! pos (+ pos n))
+                      n))))
+      (list (get-u8 p) (bytevector->u8-list (get-bytevector-all p))
+            (eof-object? (get-u8 p)) (port-eof? p))";
+    assert_eq!(ev(src), "(1 (2 3) #t #t)");
+}
+
+#[test]
+fn custom_textual_output_port_collects_writes() {
+    let src = "
+      (define out '())
+      (define p (make-custom-textual-output-port
+                  \"sink\"
+                  (lambda (str start count)
+                    (set! out (cons (substring str start (+ start count)) out))
+                    count)))
+      (display \"hi \" p)
+      (write 42 p)
+      (put-string p \"!\" 0 1)
+      (newline p)
+      out";
+    assert_eq!(ev(src), "(\"\\n\" \"!\" \"42\" \"hi \")");
+}
+
+#[test]
+fn custom_binary_output_port_sees_write_calls() {
+    let src = "
+      (define writes (quote ()))
+      (define p (make-custom-binary-output-port
+                  \"sink\"
+                  (lambda (bv start count)
+                    (set! writes (cons (list start count (bytevector->u8-list bv)) writes))
+                    count)))
+      (put-u8 p 7)
+      (put-bytevector p #vu8(1 2 3) 1 2)
+      writes";
+    assert_eq!(ev(src), "((1 2 (1 2 3)) (0 1 (7)))");
+}
+
+#[test]
+fn custom_port_positions_and_close() {
+    let src = "
+      (define saved #f)
+      (define closed #f)
+      (define p (make-custom-binary-input/output-port
+                  \"io\"
+                  (lambda (bv start count) 0)
+                  (lambda (bv start count) count)
+                  (lambda () 42)
+                  (lambda (n) (set! saved n))
+                  (lambda () (set! closed #t))))
+      (list (port-position p)
+            (port-has-port-position? p)
+            (port-has-set-port-position!? p))";
+    assert_eq!(ev(src), "(42 #t #t)");
+    let src2 = "
+      (define saved #f)
+      (define closed #f)
+      (define p (make-custom-binary-input/output-port
+                  \"io\"
+                  (lambda (bv start count) 0)
+                  (lambda (bv start count) count)
+                  (lambda () 42)
+                  (lambda (n) (set! saved n))
+                  (lambda () (set! closed #t))))
+      (set-port-position! p 7)
+      (define r (call-with-port p (lambda (q) 'ok)))
+      (list saved r closed)";
+    assert_eq!(ev(src2), "(7 ok #t)");
+}
+
+#[test]
+fn custom_port_eof_tracking() {
+    let src = "
+      (define pos 0)
+      (define p (make-custom-textual-input-port
+                  \"one\"
+                  (lambda (str start count)
+                    (if (= pos 0)
+                        (begin (string-set! str start #\\x) (set! pos 1) 1)
+                        0))))
+      (list (port-eof? p) (get-char p) (eof-object? (get-char p)) (port-eof? p))";
+    assert_eq!(ev(src), "(#f #\\x #t #t)");
 }

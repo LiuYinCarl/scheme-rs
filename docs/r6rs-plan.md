@@ -306,32 +306,39 @@ escape 续延天然生效）。`print_trace` 和对外错误文本会剥掉标�
 顺带（P5/P6 收尾）：`(rnrs lists)`（`for-all`/`exists` 返回最后一个真值/
 第一个真值，与报告一致）、`(rnrs sorting)`。
 
-### P8 I/O（进行中）
+### P8 I/O（已完成）
 
 - transcode/编解码、bytevector 端口、`file-options`/`buffer-mode`；
 - `(rnrs io ports)` 与 `(rnrs io simple)` 全量。
 
 验收：`r6rs-lib.scm` 第 8 章通过。
 
-已完成（`src/port.rs` + `src/builtins.rs`）：
+已完成（`src/port.rs` + `src/builtins.rs` + `src/conditions.rs`）：
 
 - side-by-side 端口：`open-bytevector-input-port`、`open-bytevector-output-port`
   （返回端口 + 提取过程）、`get-output-bytevector`；
 - 字符/字节访问器：`get-char`、`lookahead-char`、`get-u8`、`lookahead-u8`、
   `put-char`、`put-u8`、`put-string`、`put-bytevector`、`get-string-n`、
   `get-bytevector-n`、`port-eof?`、`flush-output-port`、`close-port`、
-  `call-with-port`；
-- bytevector 端口上的字符读取按 UTF-8 解码，非法序列报 `&i/o` 条件
-  （`lookahead-char`/`get-char`），`textual-port?`/`binary-port?` 区分端口种类；
+  `call-with-port`；binary/textual 端口按报告 §8.3 严格划分；
+- **转码层**：transcoder 的 codec（UTF-8/UTF-16/Latin-1，UTF-16 输入 BOM
+  自动检测）参与字节↔字符解码与编码，eol-style 输入折叠/输出展开，
+  error-handling-mode 的 ignore/replace/raise 两方向生效
+  （`&i/o-decoding`/`&i/o-encoding`）；
+- **自定义端口**：`make-custom-binary/textual-input/output(-input/output)-port`
+  全部六个，`read!`/`write!`/`get-position`/`set-position!`/`close` 经
+  `CustomPort` 求值机帧调用；`call-with-port` 的关闭钩子同样；
+- `file-options` 的 no-create/no-fail/no-truncate 按 §8.2.2 生效，
+  `&i/o-file-*` 细分条件带 filename/port 字段；
 - transcoder：`native-transcoder`、`utf-8/utf-16/latin-1-codec`、
-  `make-transcoder`、`transcoder?`、`transcoded-port`、`port-transcoder`；
+  `make-transcoder`（codec/eol/mode 校验）、`transcoder?`、
+  `transcoded-port`（要求 binary 端口）、`port-transcoder`；
 - 辅助语法 `(file-options ...)`、`(buffer-mode ...)`、`(eol-style ...)`、
-  `(error-handling-mode ...)`；`open-file-input-port`/`open-file-output-port`。
+  `(error-handling-mode ...)`；`open-file-input-port`/`open-file-output-port`/
+  `open-file-input/output-port`（`no-truncate` 时保留原内容、定位到开头）。
 
-未完成：真正的字节↔字符转码层（目前端口本体是 UTF-8 文本，transcoder 只记录
-不参与编码）、自定义端口（`make-custom-*`）、`&i/o-*` 细分条件类型。
-（`port-position`/`set-port-position!`、`open-file-input/output-port`、
-bulk 读取器与 transcoder 访问器已补齐。）
+已知取舍见 `docs/r6rs-compliance.md` 的 I/O 一节（UTF-16 输出无 BOM、
+`read`/`get-datum` 在自定义端口上暂不支持、标准端口保持 textual）。
 
 ### P9 `syntax-case`（进行中）
 
@@ -445,6 +452,6 @@ bulk 读取器与 transcoder 访问器已补齐。）
 | P5 记录/哈希表/枚举 | 已完成 | 记录三库、哈希表、枚举全部落地 |
 | P6 条件与异常 | 已完成 | 条件类型/raise/guard/handler、内部错误条件化 |
 | P7 Unicode | 已完成 | 大小写/折叠/类别/规范化 |
-| P8 I/O | 进行中 | bytevector 端口/字符字节访问/transcoder 值完成；余自定义端口与真正转码 |
+| P8 I/O | 已完成 | 转码层（codec/BOM/eol/错误模式）、自定义端口六件套、file-options、&i/o-* 细分条件 |
 | P9 `syntax-case` | 进行中 | 过程型 transformer/语法对象/quasisyntax/identifier-syntax/混合 rank 省略号/patvar 逃逸检查/局部 variable transformer 完成；余同模式双 `...` 一例 |
 | P10 收尾 | 进行中 | programs/files/sorting 就位；余 `docs/r6rs-compliance.md` 与 README |

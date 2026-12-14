@@ -340,6 +340,12 @@ pub const PRIMITIVES: &[&str] = &[
     "open-file-input-port",
     "open-file-output-port",
     "open-file-input/output-port",
+    "make-custom-binary-input-port",
+    "make-custom-textual-input-port",
+    "make-custom-binary-output-port",
+    "make-custom-textual-output-port",
+    "make-custom-binary-input/output-port",
+    "make-custom-textual-input/output-port",
     "transcoded-port",
     "port-transcoder",
     "make-transcoder",
@@ -574,31 +580,6 @@ fn transcoder_codec(v: &Value) -> String {
     }
 }
 
-fn encode_with_codec(codec: &str, s: &str) -> Vec<u8> {
-    if codec.starts_with("latin-1") {
-        s.chars()
-            .map(|c| {
-                let u = c as u32;
-                if u <= 0xff {
-                    u as u8
-                } else {
-                    b'?'
-                }
-            })
-            .collect()
-    } else {
-        s.as_bytes().to_vec()
-    }
-}
-
-fn decode_with_codec(codec: &str, bytes: &[u8]) -> String {
-    if codec.starts_with("latin-1") {
-        bytes.iter().map(|&b| b as char).collect()
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
-}
-
 fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
     if args.len() != n {
         Err(assert_err(format!(
@@ -719,6 +700,350 @@ fn want_port_out(name: &str, v: &Value) -> Result<Rc<Port>, String> {
         Value::Port(p) if p.output => Ok(p.clone()),
         _ => Err(assert_err(format!("{}: not an output port", name))),
     }
+}
+
+/// What to do when a custom-port procedure returns (R6RS §8.2.7). Fill ops
+/// copy the units `read!` returned into the port buffer and re-dispatch.
+#[derive(Clone)]
+pub enum CustomOp {
+    U8 {
+        consume: bool,
+    },
+    Char {
+        consume: bool,
+    },
+    String {
+        want: usize,
+        all: bool,
+    },
+    Bytes {
+        want: usize,
+        all: bool,
+    },
+    /// `get-string-n!`: splice buffered chars into `target` at
+    /// `start + copied` until `remaining` is satisfied or eof.
+    StringN {
+        target: Value,
+        start: usize,
+        remaining: usize,
+        copied: usize,
+    },
+    Eof,
+    /// A `write!` call: the result is ignored.
+    Write,
+    GetPos,
+    SetPos,
+    Close,
+    /// `call-with-port` on a custom port: close, then return the body value.
+    CloseWithValue(Value),
+}
+
+/// Apply a custom port's `write!` with `(obj start count)`; the frame
+/// discards the result and yields unspecified.
+fn custom_write_step(
+    m: &mut Machine,
+    p: Rc<Port>,
+    obj: Value,
+    start: usize,
+    count: usize,
+) -> Result<State, String> {
+    let Some(w) = p.custom_write_proc() else {
+        return Err(assert_err("custom port: no write! procedure"));
+    };
+    m.push(ContKind::CustomPort {
+        port: p,
+        op: CustomOp::Write,
+        temp: None,
+    });
+    Ok(State::Apply(
+        w,
+        vec![
+            obj,
+            Value::Int(num_bigint::BigInt::from(start)),
+            Value::Int(num_bigint::BigInt::from(count)),
+        ],
+    ))
+}
+
+fn is_procedure_value(v: &Value) -> bool {
+    matches!(
+        v,
+        Value::Closure(_)
+            | Value::Primitive(_)
+            | Value::Continuation(_)
+            | Value::VariableTransformer(_)
+    )
+}
+
+/// Answer a custom-port read from the buffer when possible; `None` means
+/// another `read!` call is needed. May consume buffered units (and splice
+/// into the target string for `StringN`).
+fn custom_answer(p: &Rc<Port>, op: &mut CustomOp) -> Option<State> {
+    match op {
+        CustomOp::U8 { consume } => {
+            let b = if *consume {
+                p.custom_pop_byte()
+            } else {
+                p.custom_peek_byte()
+            };
+            match b {
+                Some(b) => Some(State::Return(Value::Int(num_bigint::BigInt::from(b)))),
+                None if p.custom_is_eof() => Some(State::Return(Value::Eof)),
+                _ => None,
+            }
+        }
+        CustomOp::Char { consume } => {
+            let c = if *consume {
+                p.custom_pop_char()
+            } else {
+                p.custom_peek_char()
+            };
+            match c {
+                Some(c) => Some(State::Return(Value::Char(c))),
+                None if p.custom_is_eof() => Some(State::Return(Value::Eof)),
+                _ => None,
+            }
+        }
+        CustomOp::String { want, all } => {
+            let have = p.custom_buffered_chars();
+            let done = if *all {
+                p.custom_is_eof()
+            } else {
+                have >= *want || p.custom_is_eof()
+            };
+            if !done {
+                return None;
+            }
+            let n = if *all { have } else { (*want).min(have) };
+            if n == 0 {
+                Some(State::Return(Value::Eof))
+            } else {
+                let taken: String = p.custom_take_chars(n).into_iter().collect();
+                Some(State::Return(make_string(taken)))
+            }
+        }
+        CustomOp::Bytes { want, all } => {
+            let have = p.custom_buffered_bytes();
+            let done = if *all {
+                p.custom_is_eof()
+            } else {
+                have >= *want || p.custom_is_eof()
+            };
+            if !done {
+                return None;
+            }
+            let n = if *all { have } else { (*want).min(have) };
+            if n == 0 {
+                Some(State::Return(Value::Eof))
+            } else {
+                let taken = p.custom_take_bytes(n);
+                Some(State::Return(Value::Bytevector(Rc::new(RefCell::new(
+                    taken,
+                )))))
+            }
+        }
+        CustomOp::StringN {
+            target,
+            start,
+            remaining,
+            copied,
+        } => {
+            let have = p.custom_buffered_chars();
+            if have == 0 && !p.custom_is_eof() {
+                return None;
+            }
+            let take = have.min(*remaining);
+            let taken = p.custom_take_chars(take);
+            if !taken.is_empty() {
+                if let Value::Str(s) = target {
+                    let mut chars: Vec<char> = s.borrow().chars().collect();
+                    let at = (*start + *copied).min(chars.len());
+                    for (i, c) in taken.iter().enumerate() {
+                        if at + i < chars.len() {
+                            chars[at + i] = *c;
+                        }
+                    }
+                    *s.borrow_mut() = chars.into_iter().collect();
+                }
+                *copied += taken.len();
+                *remaining -= taken.len();
+            }
+            if *remaining == 0 {
+                Some(State::Return(Value::Int(num_bigint::BigInt::from(*copied))))
+            } else if p.custom_is_eof() {
+                if *copied == 0 {
+                    Some(State::Return(Value::Eof))
+                } else {
+                    Some(State::Return(Value::Int(num_bigint::BigInt::from(*copied))))
+                }
+            } else {
+                None
+            }
+        }
+        CustomOp::Eof => {
+            if p.custom_buffered_bytes() + p.custom_buffered_chars() > 0 {
+                Some(State::Return(boolv(false)))
+            } else if p.custom_is_eof() {
+                Some(State::Return(boolv(true)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Drive a custom-port read: answer from the buffer, or apply the port's
+/// `read!` procedure (pushing a [`ContKind::CustomPort`] frame).
+pub fn custom_read_step(m: &mut Machine, p: Rc<Port>, mut op: CustomOp) -> Result<State, String> {
+    if let Some(st) = custom_answer(&p, &mut op) {
+        return Ok(st);
+    }
+    // The port kind decides what one `read!` fills: bytes or characters.
+    let textual = !p.is_binary();
+    let Some(proc) = p.custom_read_proc() else {
+        return Err(assert_err("custom port: no read! procedure"));
+    };
+    let temp = if textual {
+        make_string("\u{0}".repeat(64))
+    } else {
+        Value::Bytevector(Rc::new(RefCell::new(vec![0u8; 64])))
+    };
+    m.push(ContKind::CustomPort {
+        port: p,
+        op,
+        temp: Some(temp.clone()),
+    });
+    Ok(State::Apply(
+        proc,
+        vec![
+            temp,
+            Value::Int(num_bigint::BigInt::from(0)),
+            Value::Int(num_bigint::BigInt::from(64)),
+        ],
+    ))
+}
+
+/// A custom-port procedure returned `v`: fill the buffer (for read ops) and
+/// continue the operation.
+pub fn custom_resume(
+    m: &mut Machine,
+    p: Rc<Port>,
+    op: CustomOp,
+    temp: &Option<Value>,
+    v: &Value,
+) -> Result<State, String> {
+    match op {
+        CustomOp::Write => ret(Value::Unspecified),
+        CustomOp::GetPos => match v {
+            Value::Int(i) if *i >= num_bigint::BigInt::from(0) => ret(v.clone()),
+            _ => Err(assert_err("custom port: get-position returned a bad value")),
+        },
+        CustomOp::SetPos => ret(Value::Unspecified),
+        CustomOp::Close => {
+            p.close();
+            ret(Value::Unspecified)
+        }
+        CustomOp::CloseWithValue(prev) => {
+            p.close();
+            ret(prev.clone())
+        }
+        fill_op => {
+            let n = match v {
+                Value::Int(i) if *i >= num_bigint::BigInt::from(0) => match i.try_into() {
+                    Ok(n) => n,
+                    Err(_) => return Err(assert_err("custom port: bad read! count")),
+                },
+                _ => return Err(assert_err("custom port: bad read! count")),
+            };
+            let temp_v = temp.clone().unwrap_or(Value::Bool(false));
+            p.custom_fill(&temp_v, n);
+            custom_read_step(m, p, fill_op)
+        }
+    }
+}
+
+/// Wrap a port-level decoding/encoding failure into the R6RS `&i/o-*`
+/// condition tag. `bad_char` carries the unencodable character for
+/// `&i/o-encoding` when known.
+fn io_kind_error_str(msg: &str, who: &str) -> String {
+    let (kind, text) = if msg.starts_with("decoding error") {
+        ("i/o-decoding", msg.to_string())
+    } else if msg.starts_with("encoding error") {
+        // Recover the unencodable character from the message so the
+        // `&i/o-encoding` condition carries it.
+        if let Some(c) = extract_char_from_encoding_error(msg) {
+            crate::conditions::set_io_data(vec![Value::Bool(false), Value::Char(c)]);
+        }
+        ("i/o-encoding", format!("{}: {}", who, msg))
+    } else {
+        ("i/o", format!("{}: {}", who, msg))
+    };
+    crate::error::tag(kind, text)
+}
+
+/// `encode_str` errors read "encoding error: character #\\λ cannot be
+/// encoded by ..."; pull the character back out of that text.
+fn extract_char_from_encoding_error(msg: &str) -> Option<char> {
+    let rest = msg.strip_prefix("encoding error: character ")?;
+    let written = rest.split(" cannot be encoded").next()?;
+    let mut src = crate::reader::StrSource::new(written);
+    match crate::reader::read_datum(&mut src) {
+        Ok(Value::Char(c)) => Some(c),
+        _ => None,
+    }
+}
+
+fn io_kind_error(p: &Rc<Port>, msg: &str, who: &str, bad_char: Option<Value>) -> String {
+    let mut data = vec![Value::Port(p.clone())];
+    if let Some(c) = bad_char {
+        data.push(c);
+    }
+    crate::conditions::set_io_data(data);
+    io_kind_error_str(msg, who)
+}
+
+/// Read the boolean flags of a `(file-options ...)` enum-set record:
+/// `[no-create, no-fail, no-truncate]`.
+fn file_options_flags(name: &str, v: &Value) -> Result<[bool; 3], String> {
+    let mut flags = [false; 3];
+    let members = match v {
+        Value::Record(r) => r.fields.borrow().get(1).cloned(),
+        _ => None,
+    };
+    let members =
+        members.ok_or_else(|| assert_err(format!("{}: not a file-options object", name)))?;
+    for m in crate::value::proper_list(&members).unwrap_or_default() {
+        if let Value::Symbol(s) = m {
+            match sym_str(s).as_str() {
+                "no-create" => flags[0] = true,
+                "no-fail" => flags[1] = true,
+                "no-truncate" => flags[2] = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(flags)
+}
+
+/// Same classification for errors already rendered as text by the Port
+/// constructors.
+fn io_file_error_from_str(op: &str, path: &str, msg: &str) -> String {
+    let kind = if msg.contains("No such file")
+        || msg.contains("no such file")
+        || msg.contains("os error 2")
+    {
+        "i/o-file-does-not-exist"
+    } else if msg.contains("Permission denied")
+        || msg.contains("os error 13")
+        || msg.contains("Access is denied")
+    {
+        "i/o-file-protection"
+    } else {
+        "i/o"
+    };
+    crate::conditions::set_io_data(vec![make_string(path.to_string())]);
+    crate::error::tag(kind, format!("{}: {}", op, msg))
 }
 
 fn ret(v: Value) -> Result<State, String> {
@@ -1832,6 +2157,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 display_to_string(&args[0])
             };
+            if p.is_custom() {
+                let n = s.chars().count();
+                return custom_write_step(m, p, make_string(s), 0, n);
+            }
             p.write_str(&s)?;
             ret(Value::Unspecified)
         }
@@ -1842,6 +2171,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 want_port_out(name, &args[0])?
             };
+            if p.is_custom() {
+                return custom_write_step(m, p, make_string("\n".to_string()), 0, 1);
+            }
             p.write_str("\n")?;
             ret(Value::Unspecified)
         }
@@ -1853,6 +2185,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 port::current_output()
             };
+            if p.is_custom() {
+                return custom_write_step(m, p, make_string(c.to_string()), 0, 1);
+            }
             p.write_str(&c.to_string())?;
             ret(Value::Unspecified)
         }
@@ -1941,6 +2276,18 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 want_port_in(name, &args[0])?
             };
+            if p.is_binary() {
+                return Err(assert_err(format!("{}: not a textual port", name)));
+            }
+            if p.is_custom() {
+                return custom_read_step(
+                    m,
+                    p,
+                    CustomOp::Char {
+                        consume: name == "get-char",
+                    },
+                );
+            }
             let r = if name == "get-char" {
                 p.read_char_checked()
             } else {
@@ -1949,7 +2296,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             match r {
                 Ok(Some(c)) => ret(Value::Char(c)),
                 Ok(None) => ret(Value::Eof),
-                Err(m) => Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                Err(m) => Err(io_kind_error(&p, &m, name, None)),
             }
         }
         "get-u8" | "lookahead-u8" => {
@@ -1959,6 +2306,18 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 want_port_in(name, &args[0])?
             };
+            if !p.is_binary() {
+                return Err(assert_err(format!("{}: not a binary port", name)));
+            }
+            if p.is_custom() {
+                return custom_read_step(
+                    m,
+                    p,
+                    CustomOp::U8 {
+                        consume: name == "get-u8",
+                    },
+                );
+            }
             let b = if name == "get-u8" {
                 p.read_u8()
             } else {
@@ -1973,15 +2332,35 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             // R6RS: (put-char port char)
             arity(name, &args, 2)?;
             let p = want_port_out(name, &args[0])?;
+            if p.is_binary() {
+                return Err(assert_err(format!("{}: not a textual port", name)));
+            }
             let c = want_char(name, &args[1])?;
-            p.write_str(&c.to_string())?;
+            if p.is_custom() {
+                return custom_write_step(m, p, make_string(c.to_string()), 0, 1);
+            }
+            if let Err(m) = p.write_str(&c.to_string()) {
+                return Err(io_kind_error(&p, &m, name, Some(Value::Char(c))));
+            }
             ret(Value::Unspecified)
         }
         "put-u8" => {
             // R6RS: (put-u8 port byte)
             arity(name, &args, 2)?;
             let p = want_port_out(name, &args[0])?;
+            if !p.is_binary() {
+                return Err(assert_err(format!("{}: not a binary port", name)));
+            }
             let b = want_octet(name, &args[1])?;
+            if p.is_custom() {
+                return custom_write_step(
+                    m,
+                    p,
+                    Value::Bytevector(Rc::new(RefCell::new(vec![b]))),
+                    0,
+                    1,
+                );
+            }
             p.write_u8(b)?;
             ret(Value::Unspecified)
         }
@@ -1989,6 +2368,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             // R6RS: (put-string port string [start [count]])
             arity_range(name, &args, 2, 4)?;
             let p = want_port_out(name, &args[0])?;
+            if p.is_binary() {
+                return Err(assert_err(format!("{}: not a textual port", name)));
+            }
             let s = want_str(name, &args[1])?;
             let t = s.borrow().clone();
             let chars: Vec<char> = t.chars().collect();
@@ -2005,14 +2387,22 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             if start + count > chars.len() {
                 return Err(assert_err("put-string: range out of bounds"));
             }
+            if p.is_custom() {
+                return custom_write_step(m, p, args[1].clone(), start, count);
+            }
             let out: String = chars[start..start + count].iter().collect();
-            p.write_str(&out)?;
+            if let Err(m) = p.write_str(&out) {
+                return Err(io_kind_error(&p, &m, name, None));
+            }
             ret(Value::Unspecified)
         }
         "put-bytevector" => {
             // R6RS: (put-bytevector port bytevector [start [count]])
             arity_range(name, &args, 2, 4)?;
             let p = want_port_out(name, &args[0])?;
+            if !p.is_binary() {
+                return Err(assert_err(format!("{}: not a binary port", name)));
+            }
             let bv = want_bytevector(name, &args[1])?;
             let bytes = bv.borrow().clone();
             let start = if args.len() >= 3 {
@@ -2028,6 +2418,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             if start + count > bytes.len() {
                 return Err(assert_err("put-bytevector: range out of bounds"));
             }
+            if p.is_custom() {
+                return custom_write_step(m, p, args[1].clone(), start, count);
+            }
             p.write_bytes(&bytes[start..start + count])?;
             ret(Value::Unspecified)
         }
@@ -2035,12 +2428,25 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 2)?;
             let p = want_port_in(name, &args[0])?;
             let n = want_usize(name, &args[1])?;
+            if p.is_custom() {
+                if p.is_binary() {
+                    return Err(assert_err(format!("{}: not a textual port", name)));
+                }
+                return custom_read_step(
+                    m,
+                    p,
+                    CustomOp::String {
+                        want: n,
+                        all: false,
+                    },
+                );
+            }
             let mut out = String::new();
             for _ in 0..n {
                 match p.read_char_checked() {
                     Ok(Some(c)) => out.push(c),
                     Ok(None) => break,
-                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                    Err(m) => return Err(io_kind_error(&p, &m, name, None)),
                 }
             }
             if out.is_empty() && n > 0 {
@@ -2053,6 +2459,19 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             arity(name, &args, 2)?;
             let p = want_port_in(name, &args[0])?;
             let n = want_usize(name, &args[1])?;
+            if p.is_custom() {
+                if !p.is_binary() {
+                    return Err(assert_err(format!("{}: not a binary port", name)));
+                }
+                return custom_read_step(
+                    m,
+                    p,
+                    CustomOp::Bytes {
+                        want: n,
+                        all: false,
+                    },
+                );
+            }
             let mut out = Vec::new();
             for _ in 0..n {
                 match p.read_u8() {
@@ -2075,7 +2494,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     Ok(Some('\n')) => break,
                     Ok(Some(c)) => out.push(c),
                     Ok(None) => break,
-                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                    Err(m) => return Err(io_kind_error(&p, &m, name, None)),
                 }
             }
             if out.is_empty() && p.peek_char().is_none() {
@@ -2087,12 +2506,18 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "get-string-all" => {
             arity(name, &args, 1)?;
             let p = want_port_in(name, &args[0])?;
+            if p.is_custom() {
+                if p.is_binary() {
+                    return Err(assert_err(format!("{}: not a textual port", name)));
+                }
+                return custom_read_step(m, p, CustomOp::String { want: 0, all: true });
+            }
             let mut out = String::new();
             loop {
                 match p.read_char_checked() {
                     Ok(Some(c)) => out.push(c),
                     Ok(None) => break,
-                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                    Err(m) => return Err(io_kind_error(&p, &m, name, None)),
                 }
             }
             if out.is_empty() {
@@ -2107,6 +2532,24 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let s = want_str(name, &args[1])?;
             let start = want_usize(name, &args[2])?;
             let count = want_usize(name, &args[3])?;
+            if p.is_custom() {
+                if p.is_binary() {
+                    return Err(assert_err(format!("{}: not a textual port", name)));
+                }
+                if start > s.borrow().chars().count() {
+                    return Err(assert_err("get-string-n!: start out of range"));
+                }
+                return custom_read_step(
+                    m,
+                    p,
+                    CustomOp::StringN {
+                        target: args[1].clone(),
+                        start,
+                        remaining: count,
+                        copied: 0,
+                    },
+                );
+            }
             let mut chars: Vec<char> = s.borrow().chars().collect();
             if start > chars.len() {
                 return Err(assert_err("get-string-n!: start out of range"));
@@ -2119,7 +2562,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                         n += 1;
                     }
                     Ok(None) => break,
-                    Err(m) => return Err(crate::error::tag("i/o", format!("{}: {}", name, m))),
+                    Err(m) => return Err(io_kind_error(&p, &m, name, None)),
                 }
             }
             if n == 0 {
@@ -2132,6 +2575,12 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "get-bytevector-all" => {
             arity(name, &args, 1)?;
             let p = want_port_in(name, &args[0])?;
+            if p.is_custom() {
+                if !p.is_binary() {
+                    return Err(assert_err(format!("{}: not a binary port", name)));
+                }
+                return custom_read_step(m, p, CustomOp::Bytes { want: 0, all: true });
+            }
             let mut out = Vec::new();
             while let Some(b) = p.read_u8() {
                 out.push(b);
@@ -2145,6 +2594,12 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "get-bytevector-some" => {
             arity(name, &args, 1)?;
             let p = want_port_in(name, &args[0])?;
+            if p.is_custom() {
+                if !p.is_binary() {
+                    return Err(assert_err(format!("{}: not a binary port", name)));
+                }
+                return custom_read_step(m, p, CustomOp::U8 { consume: true });
+            }
             match p.read_u8() {
                 Some(b) => ret(Value::Bytevector(Rc::new(RefCell::new(vec![b])))),
                 None => ret(Value::Eof),
@@ -2153,7 +2608,12 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "put-datum" => {
             arity(name, &args, 2)?;
             let p = want_port_out(name, &args[0])?;
-            p.write_str(&write_to_string(&args[1]))?;
+            let s = write_to_string(&args[1]);
+            if p.is_custom() {
+                let n = s.chars().count();
+                return custom_write_step(m, p, make_string(s), 0, n);
+            }
+            p.write_str(&s)?;
             ret(Value::Unspecified)
         }
         "standard-input-port" => {
@@ -2174,7 +2634,15 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         "native-eol-style" => {
             arity(name, &args, 0)?;
-            ret(Value::Symbol(intern("none")))
+            ret(Value::Symbol(intern(match crate::port::NATIVE_EOL {
+                crate::port::EolStyle::Lf => "lf",
+                crate::port::EolStyle::Cr => "cr",
+                crate::port::EolStyle::CrLf => "crlf",
+                crate::port::EolStyle::Nel => "nel",
+                crate::port::EolStyle::CrNel => "crnel",
+                crate::port::EolStyle::Ls => "ls",
+                crate::port::EolStyle::None => "none",
+            })))
         }
         "buffer-mode?" => {
             arity(name, &args, 1)?;
@@ -2201,15 +2669,20 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         "string->bytevector" | "bytevector->string" => {
             arity(name, &args, 2)?;
-            let codec = transcoder_codec(&args[1]);
+            let tc = match port::parse_transcoder(&args[1]) {
+                Some(tc) => tc,
+                None => return Err(assert_err(format!("{}: not a transcoder", name))),
+            };
             if name == "string->bytevector" {
                 let s = want_str(name, &args[0])?.borrow().clone();
-                let bytes = encode_with_codec(&codec, &s);
+                let bytes = port::encode_str(&s, &tc).map_err(|m| io_kind_error_str(&m, name))?;
                 ret(Value::Bytevector(Rc::new(RefCell::new(bytes))))
             } else {
                 let b = want_bytevector(name, &args[0])?;
                 let bv = b.borrow().clone();
-                ret(make_string(decode_with_codec(&codec, &bv)))
+                let s =
+                    port::transcode_to_string(&bv, &tc).map_err(|m| io_kind_error_str(&m, name))?;
+                ret(make_string(s))
             }
         }
         "transcoder-codec" => {
@@ -2246,7 +2719,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     ))
                 }
             };
-            ret(boolv(p.has_port_position()))
+            ret(boolv(p.has_port_position() || p.custom_has_get_position()))
         }
         "port-has-set-port-position!?" => {
             arity(name, &args, 1)?;
@@ -2258,7 +2731,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     ))
                 }
             };
-            ret(boolv(p.has_set_port_position()))
+            ret(boolv(
+                p.has_set_port_position() || p.custom_has_set_position(),
+            ))
         }
         "port-position" => {
             arity(name, &args, 1)?;
@@ -2266,6 +2741,17 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 Value::Port(p) => p.clone(),
                 _ => return Err(assert_err("port-position: not a port".to_string())),
             };
+            if p.is_custom() {
+                let Some(g) = p.custom_get_position_proc() else {
+                    return Err(assert_err("port-position: not supported for this port"));
+                };
+                m.push(ContKind::CustomPort {
+                    port: p,
+                    op: CustomOp::GetPos,
+                    temp: None,
+                });
+                return Ok(State::Apply(g, vec![]));
+            }
             ret(Value::Int(BigInt::from(p.port_position()?)))
         }
         "set-port-position!" => {
@@ -2275,6 +2761,19 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 _ => return Err(assert_err("set-port-position!: not a port".to_string())),
             };
             let k = want_usize(name, &args[1])?;
+            if p.is_custom() {
+                let Some(sp) = p.custom_set_position_proc() else {
+                    return Err(assert_err(
+                        "set-port-position!: not supported for this port",
+                    ));
+                };
+                m.push(ContKind::CustomPort {
+                    port: p,
+                    op: CustomOp::SetPos,
+                    temp: None,
+                });
+                return Ok(State::Apply(sp, vec![args[1].clone()]));
+            }
             p.set_port_position(k)?;
             ret(Value::Unspecified)
         }
@@ -2285,6 +2784,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 want_port_in(name, &args[0])?
             };
+            if p.is_custom() {
+                return custom_read_step(m, p, CustomOp::Eof);
+            }
             ret(boolv(
                 p.peek_char_checked().ok().flatten().is_none() && p.peek_u8().is_none(),
             ))
@@ -2296,15 +2798,36 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 want_port_out(name, &args[0])?
             };
+            // Custom ports write through to `write!` immediately.
+            if p.is_custom() {
+                return ret(Value::Unspecified);
+            }
             p.flush()?;
             ret(Value::Unspecified)
         }
         "close-port" => {
             arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Port(p) => p.close(),
+            let p = match &args[0] {
+                Value::Port(p) => p.clone(),
                 _ => return Err(assert_err("close-port: not a port")),
+            };
+            if p.is_custom() {
+                match p.custom_close_proc() {
+                    Some(c) => {
+                        m.push(ContKind::CustomPort {
+                            port: p,
+                            op: CustomOp::Close,
+                            temp: None,
+                        });
+                        return Ok(State::Apply(c, vec![]));
+                    }
+                    None => {
+                        p.close();
+                        return ret(Value::Unspecified);
+                    }
+                }
             }
+            p.close();
             ret(Value::Unspecified)
         }
         "call-with-port" => {
@@ -2329,6 +2852,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "open-bytevector-output-port" => {
             arity_range(name, &args, 0, 1)?;
             let p = Port::open_bytevector_output();
+            if let Some(t) = args.first() {
+                *p.transcoder.borrow_mut() = Some(t.clone());
+            }
             let extract = Value::Closure(Rc::new(Closure::new(
                 Vec::new(),
                 None,
@@ -2354,21 +2880,156 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 p.get_output_bytevector()?,
             ))))
         }
-        "open-file-input-port" | "open-file-output-port" | "open-file-input/output-port" => {
+        "open-file-input-port" => {
             arity_range(name, &args, 1, 4)?;
             let s = want_str(name, &args[0])?;
             let path = s.borrow().clone();
-            let p = match name {
-                "open-file-input-port" => Port::open_input_file(&path)?,
-                "open-file-output-port" => Port::open_output_file(&path)?,
-                _ => Port::open_file_input_output(&path)?,
-            };
-            if let Some(t) = args.last() {
-                if args.len() == 4 {
-                    *p.transcoder.borrow_mut() = Some(t.clone());
-                }
+            // file-options / buffer-mode have no effect on input ports.
+            let p = Port::open_input_file(&path)
+                .map_err(|e| io_file_error_from_str(name, &path, &e))?;
+            if args.len() == 4 {
+                *p.transcoder.borrow_mut() = Some(args[3].clone());
             }
             ret(Value::Port(p))
+        }
+        "open-file-output-port" | "open-file-input/output-port" => {
+            arity_range(name, &args, 1, 4)?;
+            let s = want_str(name, &args[0])?;
+            let path = s.borrow().clone();
+            let flags = if args.len() >= 2 {
+                file_options_flags(name, &args[1])?
+            } else {
+                [false; 3]
+            };
+            let exists = std::path::Path::new(&path).exists();
+            // Report §8.2.2: by default an existing file raises
+            // &i/o-file-already-exists; no-create/no-fail inhibit it;
+            // no-truncate keeps existing content.
+            let truncate = if !exists {
+                if flags[0] {
+                    crate::conditions::set_io_data(vec![make_string(path.clone())]);
+                    return Err(crate::error::tag(
+                        "i/o-file-does-not-exist",
+                        format!("{}: no such file: {}", name, path),
+                    ));
+                }
+                true
+            } else {
+                if !flags[0] && !flags[1] {
+                    crate::conditions::set_io_data(vec![make_string(path.clone())]);
+                    return Err(crate::error::tag(
+                        "i/o-file-already-exists",
+                        format!("{}: file already exists: {}", name, path),
+                    ));
+                }
+                !flags[2]
+            };
+            let p = if name == "open-file-output-port" {
+                Port::open_output_file_opts(&path, truncate)
+            } else {
+                Port::open_file_input_output_opts(&path, truncate)
+            }
+            .map_err(|e| io_file_error_from_str(name, &path, &e))?;
+            if args.len() == 4 {
+                *p.transcoder.borrow_mut() = Some(args[3].clone());
+            }
+            ret(Value::Port(p))
+        }
+        "make-custom-binary-input-port" | "make-custom-textual-input-port" => {
+            arity_range(name, &args, 2, 5)?;
+            let _ = want_str(name, &args[0])?;
+            if !is_procedure_value(&args[1]) {
+                return Err(assert_err(format!("{}: read! must be a procedure", name)));
+            }
+            let opt = |i: usize| -> Result<Option<Value>, String> {
+                match args.get(i) {
+                    None | Some(Value::Bool(false)) => Ok(None),
+                    Some(p) if is_procedure_value(p) => Ok(Some(p.clone())),
+                    Some(other) => Err(assert_err(format!(
+                        "{}: expected a procedure or #f, got {}",
+                        name,
+                        write_to_string(other)
+                    ))),
+                }
+            };
+            let get_pos = opt(2)?;
+            let set_pos = opt(3)?;
+            let close = opt(4)?;
+            ret(Value::Port(Port::custom_port(
+                name.contains("binary"),
+                true,
+                false,
+                Some(args[1].clone()),
+                None,
+                get_pos,
+                set_pos,
+                close,
+            )))
+        }
+        "make-custom-binary-output-port" | "make-custom-textual-output-port" => {
+            arity_range(name, &args, 2, 5)?;
+            let _ = want_str(name, &args[0])?;
+            if !is_procedure_value(&args[1]) {
+                return Err(assert_err(format!("{}: write! must be a procedure", name)));
+            }
+            let opt = |i: usize| -> Result<Option<Value>, String> {
+                match args.get(i) {
+                    None | Some(Value::Bool(false)) => Ok(None),
+                    Some(p) if is_procedure_value(p) => Ok(Some(p.clone())),
+                    Some(other) => Err(assert_err(format!(
+                        "{}: expected a procedure or #f, got {}",
+                        name,
+                        write_to_string(other)
+                    ))),
+                }
+            };
+            let get_pos = opt(2)?;
+            let set_pos = opt(3)?;
+            let close = opt(4)?;
+            ret(Value::Port(Port::custom_port(
+                name.contains("binary"),
+                false,
+                true,
+                None,
+                Some(args[1].clone()),
+                get_pos,
+                set_pos,
+                close,
+            )))
+        }
+        "make-custom-binary-input/output-port" | "make-custom-textual-input/output-port" => {
+            arity_range(name, &args, 3, 6)?;
+            let _ = want_str(name, &args[0])?;
+            if !is_procedure_value(&args[1]) {
+                return Err(assert_err(format!("{}: read! must be a procedure", name)));
+            }
+            if !is_procedure_value(&args[2]) {
+                return Err(assert_err(format!("{}: write! must be a procedure", name)));
+            }
+            let opt = |i: usize| -> Result<Option<Value>, String> {
+                match args.get(i) {
+                    None | Some(Value::Bool(false)) => Ok(None),
+                    Some(p) if is_procedure_value(p) => Ok(Some(p.clone())),
+                    Some(other) => Err(assert_err(format!(
+                        "{}: expected a procedure or #f, got {}",
+                        name,
+                        write_to_string(other)
+                    ))),
+                }
+            };
+            let get_pos = opt(3)?;
+            let set_pos = opt(4)?;
+            let close = opt(5)?;
+            ret(Value::Port(Port::custom_port(
+                name.contains("binary"),
+                true,
+                true,
+                Some(args[1].clone()),
+                Some(args[2].clone()),
+                get_pos,
+                set_pos,
+                close,
+            )))
         }
         "transcoded-port" => {
             arity(name, &args, 2)?;
@@ -2376,6 +3037,10 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 Value::Port(p) => p.clone(),
                 _ => return Err(assert_err("transcoded-port: not a port")),
             };
+            // R6RS: the first argument must be a binary port.
+            if !p.is_binary() {
+                return Err(assert_err("transcoded-port: not a binary port"));
+            }
             *p.transcoder.borrow_mut() = Some(args[1].clone());
             ret(Value::Port(p))
         }
@@ -2390,8 +3055,32 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         }
         "make-transcoder" => {
             arity_range(name, &args, 1, 3)?;
+            if !matches!(&args[0], Value::Symbol(s) if crate::port::codec_symbol_valid(&sym_str(*s)))
+            {
+                return Err(assert_err("make-transcoder: not a codec"));
+            }
+            if let Some(a) = args.get(1) {
+                if !matches!(a, Value::Symbol(s) if crate::port::eol_symbol_valid(&sym_str(*s))) {
+                    return Err(assert_err("make-transcoder: not an eol-style"));
+                }
+            }
+            if let Some(a) = args.get(2) {
+                if !matches!(a,
+                    Value::Symbol(s) if crate::port::err_mode_symbol_valid(&sym_str(*s)))
+                {
+                    return Err(assert_err("make-transcoder: not an error-handling-mode"));
+                }
+            }
             let mut items = vec![Value::sym("transcoder")];
             items.extend(args.iter().cloned());
+            // Defaults per report: native eol style, replace error mode.
+            // Stored explicitly so the accessors report them.
+            if args.len() < 2 {
+                items.push(Value::Symbol(intern("lf")));
+            }
+            if args.len() < 3 {
+                items.push(Value::Symbol(intern("replace")));
+            }
             ret(list_from_vec(items))
         }
         "transcoder?" => {
