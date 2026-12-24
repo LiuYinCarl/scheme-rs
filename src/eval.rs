@@ -411,7 +411,8 @@ pub fn run(state: State) -> Result<Value, String> {
     loop {
         let step = match state {
             State::Eval(expr, env) => match crate::debug::before_eval(&mut m, &expr, &env) {
-                Ok(()) => eval_step(&mut m, expr, env),
+                Ok(Some(next)) => Ok(next),
+                Ok(None) => eval_step(&mut m, expr, env),
                 Err(e) => Err(e),
             },
             State::Return(v) => match m.cont.take() {
@@ -667,6 +668,33 @@ fn expand_macro(
             syntax_rules::expand(&t, form, &env).map_err(|e| crate::error::tag("syntax", e))?;
         Ok(State::Eval(out, env))
     }
+}
+
+/// Expand outermost `syntax-rules` macro uses repeatedly without evaluating.
+/// Procedure transformers (`syntax-case` / identifier-syntax) need an
+/// evaluator machine and are reported as unsupported by this inspection path.
+pub fn macroexpand(form: &Value, env: &Rc<Env>) -> Result<Value, String> {
+    let mut current = form.clone();
+    for _ in 0..100 {
+        let Value::Pair(p) = &current else {
+            return Ok(current);
+        };
+        let head = p.borrow().0.clone();
+        let Value::Symbol(s) = head else {
+            return Ok(current);
+        };
+        let Meaning::Macro(t) = resolve(env, s) else {
+            return Ok(current);
+        };
+        if t.procedure.is_some() {
+            return Err(
+                "expand: procedure transformers require evaluation and are not supported".into(),
+            );
+        }
+        current =
+            syntax_rules::expand(&t, &current, env).map_err(|e| crate::error::tag("syntax", e))?;
+    }
+    Err("expand: macro expansion exceeded 100 steps".into())
 }
 
 fn combination(m: &mut Machine, expr: &Value, env: Rc<Env>) -> Result<State, String> {
@@ -1307,37 +1335,45 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
             } else {
                 Value::Values(Rc::new(args))
             };
-            // 恢复续延 = 整根续延栈指针换掉；但换之前要先把 dynamic-wind
-            // 的"离开/进入"序列按顺序跑完：afters 由内到外、befores 由外到
-            // 内。每个 thunk 求值时动态环境要处在"已离开/未进入"的中间
-            // 状态，所以 steps 里为每个 thunk 记下当时的 wind 链。
-            let (afters, befores) = wind_diff(&m.winds, &k.winds);
-            let mut steps: Vec<(WindHook, WindList)> = Vec::new();
-            let mut w = m.winds.clone();
-            for dw in &afters {
-                w = wind_parent(&w);
-                steps.push((dw.after.clone(), w.clone()));
-            }
-            for dw in &befores {
-                steps.push((dw.before.clone(), w.clone()));
-                w = wind_push(dw.clone(), &w);
-            }
-            if steps.is_empty() {
-                m.cont = k.cont.clone();
-                m.winds = k.winds.clone();
-                Ok(State::Return(v))
-            } else {
-                let first = steps.remove(0);
-                m.push(ContKind::WindSteps {
-                    steps,
-                    value: v,
-                    target: k.clone(),
-                });
-                m.winds = first.1;
-                Ok(apply_hook(&first.0))
-            }
+            Ok(resume_continuation(m, k.clone(), v))
         }
         _ => Err(format!("not a procedure: {}", write_to_string(&proc))),
+    }
+}
+
+/// Resume a captured continuation with `value`, running the dynamic-wind
+/// exit/entry steps between the current and target wind chains first.
+/// Shared by ordinary continuation application and the debugger's
+/// `resume` command.
+pub fn resume_continuation(m: &mut Machine, target: Rc<ContObj>, value: Value) -> State {
+    // 恢复续延 = 整根续延栈指针换掉；但换之前要先把 dynamic-wind
+    // 的"离开/进入"序列按顺序跑完：afters 由内到外、befores 由外到
+    // 内。每个 thunk 求值时动态环境要处在"已离开/未进入"的中间
+    // 状态，所以 steps 里为每个 thunk 记下当时的 wind 链。
+    let (afters, befores) = wind_diff(&m.winds, &target.winds);
+    let mut steps: Vec<(WindHook, WindList)> = Vec::new();
+    let mut w = m.winds.clone();
+    for dw in &afters {
+        w = wind_parent(&w);
+        steps.push((dw.after.clone(), w.clone()));
+    }
+    for dw in &befores {
+        steps.push((dw.before.clone(), w.clone()));
+        w = wind_push(dw.clone(), &w);
+    }
+    if steps.is_empty() {
+        m.cont = target.cont.clone();
+        m.winds = target.winds.clone();
+        State::Return(value)
+    } else {
+        let first = steps.remove(0);
+        m.push(ContKind::WindSteps {
+            steps,
+            value,
+            target,
+        });
+        m.winds = first.1;
+        apply_hook(&first.0)
     }
 }
 

@@ -16,7 +16,7 @@
 //! `Option` check; ordinary evaluation is unaffected.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -25,7 +25,7 @@ use num_bigint::BigInt;
 
 use crate::dialect::Dialect;
 use crate::env::Env;
-use crate::eval::{Cont, Machine};
+use crate::eval::{Cont, ContObj, Machine, WindHook, WindList};
 use crate::printer::write_to_string;
 use crate::reader::{self, ReadOptions};
 use crate::source_map::{SourceMap, SourceSpan};
@@ -144,6 +144,8 @@ pub enum ResumeAction {
     StepIn,
     Next,
     StepOut,
+    StepExpr,
+    Jump,
     Abort,
 }
 
@@ -206,6 +208,14 @@ struct CallEntry {
     caller_env: Option<Rc<Env>>,
     call_span: Option<SourceSpan>,
     name: String,
+    tail: bool,
+}
+
+#[derive(Clone)]
+pub struct CallRecord {
+    pub name: String,
+    pub span: Option<SourceSpan>,
+    pub tail: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -214,6 +224,7 @@ enum StepMode {
     In,
     Next,
     Out,
+    Expr,
 }
 
 struct StepState {
@@ -240,6 +251,8 @@ pub struct DebugSession {
     /// nested/synthesized expressions of the same form).
     bp_suppress: RefCell<Option<(Rc<str>, u32)>>,
     calls: RefCell<Vec<CallEntry>>,
+    call_history: RefCell<VecDeque<CallRecord>>,
+    pending_jump: RefCell<Option<(Rc<ContObj>, Value)>>,
     frontend: RefCell<Box<dyn DebugFrontend>>,
     pause_flag: Arc<AtomicBool>,
     abort_flag: Arc<AtomicBool>,
@@ -275,6 +288,8 @@ impl DebugSession {
             }),
             bp_suppress: RefCell::new(None),
             calls: RefCell::new(Vec::new()),
+            call_history: RefCell::new(VecDeque::new()),
+            pending_jump: RefCell::new(None),
             frontend: RefCell::new(frontend),
             pause_flag,
             abort_flag,
@@ -331,6 +346,21 @@ impl DebugSession {
         false
     }
 
+    pub fn schedule_jump(&self, target: Rc<ContObj>, value: Value) {
+        *self.pending_jump.borrow_mut() = Some((target, value));
+    }
+
+    fn take_pending_jump(&self) -> Option<(Rc<ContObj>, Value)> {
+        self.pending_jump.borrow_mut().take()
+    }
+
+    /// Return the most recent `limit` closure-entry records (chronological).
+    pub fn call_history_snapshot(&self, limit: Option<usize>) -> Vec<CallRecord> {
+        let history = self.call_history.borrow();
+        let start = limit.map(|n| history.len().saturating_sub(n)).unwrap_or(0);
+        history.iter().skip(start).cloned().collect()
+    }
+
     pub fn set_exception_filters(&self, filters: Vec<String>) {
         *self.exception_filters.borrow_mut() = filters;
     }
@@ -373,6 +403,7 @@ impl DebugSession {
                 }
             },
             StepMode::Out => depth < s.base_depth && loc.is_some(),
+            StepMode::Expr => true,
         }
     }
 
@@ -589,6 +620,7 @@ fn build_frames(session: &Rc<DebugSession>, m: &Machine, expr: &Value) -> Vec<Fr
         name: expr_name(expr),
         env: cur_env,
         span: m.cur_span.clone(),
+        tail: false,
     }];
     let calls = session.calls.borrow();
     for c in calls.iter().rev() {
@@ -601,17 +633,22 @@ fn build_frames(session: &Rc<DebugSession>, m: &Machine, expr: &Value) -> Vec<Fr
                 .clone()
                 .unwrap_or_else(|| session.root_env.clone()),
             span: c.call_span.clone(),
+            tail: c.tail,
         });
     }
     frames
 }
 
-pub fn before_eval(m: &mut Machine, expr: &Value, env: &Rc<Env>) -> Result<(), String> {
+pub fn before_eval(
+    m: &mut Machine,
+    expr: &Value,
+    env: &Rc<Env>,
+) -> Result<Option<crate::eval::State>, String> {
     let Some(session) = active_session() else {
-        return Ok(());
+        return Ok(None);
     };
     if suppressed() {
-        return Ok(());
+        return Ok(None);
     }
     if let Some(span) = session.source_map.span_of(expr) {
         m.cur_span = Some(span.clone());
@@ -684,20 +721,31 @@ pub fn before_eval(m: &mut Machine, expr: &Value, env: &Rc<Env>) -> Result<(), S
             session.clone(),
             build_frames(&session, m, expr),
             expr.clone(),
+            Some(m),
         );
         let action = {
             let mut fe = session.frontend.borrow_mut();
             fe.on_stop(&mut ctx, reason)
         };
+        let mut next_state = None;
         match action {
             ResumeAction::Continue => session.clear_step(),
             ResumeAction::StepIn => session.set_step(StepMode::In, base_loc, base_depth),
             ResumeAction::Next => session.set_step(StepMode::Next, base_loc, base_depth),
             ResumeAction::StepOut => session.set_step(StepMode::Out, base_loc, base_depth),
+            ResumeAction::StepExpr => session.set_step(StepMode::Expr, base_loc, base_depth),
+            ResumeAction::Jump => {
+                session.clear_step();
+                *session.bp_suppress.borrow_mut() = None;
+                if let Some((target, value)) = session.take_pending_jump() {
+                    next_state = Some(crate::eval::resume_continuation(m, target, value));
+                }
+            }
             ResumeAction::Abort => return Err(abort_error()),
         }
+        return Ok(next_state);
     }
-    Ok(())
+    Ok(None)
 }
 
 /// Called right before a closure body starts evaluating (with the freshly
@@ -723,6 +771,10 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
         .map(expr_name)
         .filter(|n| n != "eval")
         .unwrap_or_else(|| "#<procedure>".into());
+    let tail = {
+        let calls = session.calls.borrow();
+        calls.last().is_some_and(|c| c.return_cont == cur)
+    };
     {
         let mut calls = session.calls.borrow_mut();
         while calls.last().is_some_and(|c| c.return_cont == cur) {
@@ -734,7 +786,19 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
             caller_env: m.cur_env.clone(),
             call_span: m.cur_span.clone(),
             name: name.clone(),
+            tail,
         });
+    }
+    {
+        let mut history = session.call_history.borrow_mut();
+        history.push_back(CallRecord {
+            name: name.clone(),
+            span: m.cur_span.clone(),
+            tail,
+        });
+        while history.len() > 200 {
+            history.pop_front();
+        }
     }
 
     // Function breakpoints matching this call name.
@@ -810,7 +874,12 @@ pub fn on_exception(m: &Machine, err: &str, unhandled: bool) -> bool {
     session.prune_calls(&m.cont, m.debug_tag);
     let expr = m.cur_expr.clone().unwrap_or(Value::Unspecified);
     let msg = crate::error::strip(err).to_string();
-    let mut ctx = StopContext::new(session.clone(), build_frames(&session, m, &expr), expr);
+    let mut ctx = StopContext::new(
+        session.clone(),
+        build_frames(&session, m, &expr),
+        expr,
+        None,
+    );
     let mut fe = session.frontend.borrow_mut();
     matches!(
         fe.on_stop(&mut ctx, StopReason::Exception(msg)),
@@ -827,6 +896,65 @@ pub struct FrameInfo {
     pub name: String,
     pub env: Rc<Env>,
     pub span: Option<SourceSpan>,
+    pub tail: bool,
+}
+
+#[derive(Clone)]
+pub struct WindInfo {
+    pub before: String,
+    pub after: String,
+}
+
+fn truncate_label(s: String, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s;
+    }
+    let mut out: String = s.chars().take(max).collect();
+    out.push('…');
+    out
+}
+
+fn hook_label(hook: &WindHook) -> String {
+    match hook {
+        WindHook::Thunk(v) => match v {
+            Value::Closure(c) => {
+                let body = c
+                    .body
+                    .iter()
+                    .map(write_to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                truncate_label(format!("#<procedure {}>", body), 120)
+            }
+            other => truncate_label(write_to_string(other), 120),
+        },
+        WindHook::PortEnter(sw) => {
+            format!(
+                "port-enter ({})",
+                if sw.is_input { "input" } else { "output" }
+            )
+        }
+        WindHook::PortLeave(sw) => {
+            format!(
+                "port-leave ({})",
+                if sw.is_input { "input" } else { "output" }
+            )
+        }
+    }
+}
+
+fn collect_winds(winds: &WindList) -> Vec<WindInfo> {
+    let mut out = Vec::new();
+    let mut cur = winds.clone();
+    while let Some(node) = cur {
+        out.push(WindInfo {
+            before: hook_label(&node.wind.before),
+            after: hook_label(&node.wind.after),
+        });
+        cur = node.parent.clone();
+    }
+    out.reverse();
+    out
 }
 
 #[derive(Clone)]
@@ -888,16 +1016,53 @@ pub struct StopContext {
     pub session: Rc<DebugSession>,
     pub frames: Vec<FrameInfo>,
     pub current_expr: Value,
+    winds: Vec<WindInfo>,
+    cont: Option<Cont>,
+    wind_list: Option<WindList>,
     vars: RefCell<VarStore>,
 }
 
 impl StopContext {
-    fn new(session: Rc<DebugSession>, frames: Vec<FrameInfo>, current_expr: Value) -> StopContext {
+    fn new(
+        session: Rc<DebugSession>,
+        frames: Vec<FrameInfo>,
+        current_expr: Value,
+        machine: Option<&Machine>,
+    ) -> StopContext {
+        let (winds, cont, wind_list) = match machine {
+            Some(m) => (
+                collect_winds(&m.winds),
+                Some(m.cont.clone()),
+                Some(m.winds.clone()),
+            ),
+            None => (Vec::new(), None, None),
+        };
         StopContext {
             session,
             frames,
             current_expr,
+            winds,
+            cont,
+            wind_list,
             vars: RefCell::new(VarStore::new()),
+        }
+    }
+
+    pub fn winds(&self) -> &[WindInfo] {
+        &self.winds
+    }
+
+    pub fn has_continuation(&self) -> bool {
+        self.cont.is_some() && self.wind_list.is_some()
+    }
+
+    pub fn capture_continuation(&self) -> Result<Rc<ContObj>, String> {
+        match (&self.cont, &self.wind_list) {
+            (Some(cont), Some(winds)) => Ok(Rc::new(ContObj {
+                cont: cont.clone(),
+                winds: winds.clone(),
+            })),
+            _ => Err("capture: no continuation available at this stop".into()),
         }
     }
 
@@ -913,19 +1078,45 @@ impl StopContext {
         self.frame(id).map(|f| f.name.as_str())
     }
 
+    fn frame_env(&self, frame: Option<usize>) -> Result<Rc<Env>, String> {
+        match frame {
+            Some(id) => Ok(self
+                .frame(id)
+                .ok_or_else(|| format!("invalid frameId: {}", id))?
+                .env
+                .clone()),
+            None => Ok(self.session.root_env.clone()),
+        }
+    }
+
     /// Evaluate `expr` in the selected frame's lexical environment (or the
     /// root environment when `frame` is `None`). Debug hooks are suppressed
     /// for the duration.
     pub fn evaluate_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, String> {
-        let env = match frame {
-            Some(id) => self
-                .frame(id)
-                .ok_or_else(|| format!("invalid frameId: {}", id))?
-                .env
-                .clone(),
-            None => self.session.root_env.clone(),
-        };
+        let env = self.frame_env(frame)?;
         self.evaluate_env(&env, expr)
+    }
+
+    /// Expand outermost syntax-rules macro uses in `expr` using the selected
+    /// frame's lexical environment.
+    pub fn expand_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, String> {
+        let env = self.frame_env(frame)?;
+        let forms =
+            reader::read_all_strict_with(expr, ReadOptions::for_dialect(self.session.dialect))
+                .map_err(|e| match e {
+                    reader::ReadError::Eof => "unexpected end of input".to_string(),
+                    reader::ReadError::Msg(m) => m,
+                })?;
+        if forms.len() != 1 {
+            return Err("expand: expected exactly one expression".into());
+        }
+        crate::eval::macroexpand(&forms[0], &env)
+    }
+
+    /// Expand the expression at the current stop.
+    pub fn expand_current(&self, frame: Option<usize>) -> Result<Value, String> {
+        let env = self.frame_env(frame)?;
+        crate::eval::macroexpand(&self.current_expr, &env)
     }
 
     pub fn evaluate_env(&self, env: &Rc<Env>, expr: &str) -> Result<Value, String> {

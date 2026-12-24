@@ -92,10 +92,12 @@ make dap                                   # DAP 适配器（stdio，release）
 - **交互式终端调试器**（`scheme-rs-dap program.scm`）：常见命令
   （`break LINE|NAME`、`tbreak`、`until`、`dprintf` 日志点、`condition`、
   `enable`/`disable`、`delete`、`info breakpoints|locals|globals|frame|stack|display`、
-  `continue`、`next`、`step`、`finish`、`backtrace`、`frame`、`up`/`down`、
-  `locals`/`ls`、`globals`、`print`/`eval`、`pp` 美化打印、结构化 `inspect`、
-  `ignore ID [COUNT]`、`display`/`undisplay`、`list`/`longlist`（`l`/`ll`）、
-  `where`、`run`、`quit`、`help [COMMAND]`）、条件断点与函数断点、断点行号
+  `continue`、`next`、`step`、`step-expr`/`sx`、`finish`、`backtrace`
+  （尾调用标记）、`calls [N]`、`frame`、`up`/`down`、`locals`/`ls`、
+  `globals`、`print`/`eval`、`pp` 美化打印、`expand [EXPR]`/`ex`、结构化
+  `inspect`、`ignore ID [COUNT]`、`display`/`undisplay`、`list`/`longlist`
+  （`l`/`ll`）、`where`、`winds`、`capture [NAME]`/`resume NAME VALUE`、
+  `run`、`quit`、`help [COMMAND]`）、条件断点与函数断点、断点行号
   自动对齐到下一条可执行表达式，以及在选中帧环境中直接输入 Scheme 表达式
   求值。使用 rustyline 提供命令补全、行内提示、语法高亮、多行输入
   和持久化历史（与 scheme-rs REPL 体验一致；`--no-hint`/`--no-highlight`

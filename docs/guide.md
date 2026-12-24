@@ -166,12 +166,14 @@ scheme-rs-dap               # DAP 适配器（stdio），供编辑器/IDE 接入
 `condition ID [EXPR]`（设置/清除断点条件）、`ignore ID [COUNT]`（忽略
 接下来 COUNT 次命中，0 清除）、`enable ID` / `disable ID`、
 `delete [ID|LINE]`、`info breakpoints|locals|globals|frame|stack|display`、
-`continue`、`next`、`step`、`finish`、`backtrace`、`frame N`、`up`/`down`、
+`continue`、`next`、`step`、`step-expr`/`sx`（子表达式级步进）、`finish`、
+`backtrace`（尾调用标记）、`calls [N]`（有界调用历史）、`frame N`、`up`/`down`、
 `locals`/`ls`、`globals`、`print EXPR`、`pp EXPR`（Scheme pretty-printer）、
-`eval EXPR`、`inspect EXPR`（嵌套结构美化打印）、`display EXPR` /
-`undisplay [N]`（每次停住自动打印）、`list [LINE|-]`（连续翻页/回退）、
-`longlist [LINE]`/`ll`（更大窗口）、`where`、`run`、`quit`、
-`help [COMMAND]`。
+`eval EXPR`、`expand [EXPR]`/`ex`（`syntax-rules` 宏展开）、`inspect EXPR`
+（嵌套结构美化打印）、`display EXPR` / `undisplay [N]`（每次停住自动打印）、
+`list [LINE|-]`（连续翻页/回退）、`longlist [LINE]`/`ll`（更大窗口）、
+`where`、`winds`（dynamic-wind 链）、`capture [NAME]` / `resume NAME VALUE`
+（续延捕获与多shot恢复）、`run`、`quit`、`help [COMMAND]`。
 支持命令补全、行内提示、语法高亮、多行输入与历史（`--no-hint`/
 `--no-highlight` 关闭）；TTY 下输出（调用栈、源码、变量等）带颜色，
 `--no-color` 或环境变量 `NO_COLOR` 关闭。

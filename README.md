@@ -92,10 +92,12 @@ The standalone `scheme-rs-dap` program has two modes:
 - **Interactive terminal debugger** (`scheme-rs-dap program.scm`): common
   commands (`break LINE|NAME`, `tbreak`, `until`, `dprintf` logpoints,
   `condition`, `enable`/`disable`, `delete`, `info breakpoints|locals|globals|frame|stack|display`,
-  `continue`, `next`, `step`, `finish`, `backtrace`, `frame`, `up`/`down`,
-  `locals`/`ls`, `globals`, `print`/`eval`, `pp` pretty-printing,
-  structured `inspect`, `ignore ID [COUNT]`, `display`/`undisplay`,
-  `list`/`longlist` (`l`/`ll`), `where`, `run`, `quit`, `help [COMMAND]`),
+  `continue`, `next`, `step`, `step-expr`/`sx`, `finish`, `backtrace`
+  (tail-call markers), `calls [N]`, `frame`, `up`/`down`, `locals`/`ls`,
+  `globals`, `print`/`eval`, `pp`, `expand [EXPR]`/`ex`, structured `inspect`,
+  `ignore ID [COUNT]`, `display`/`undisplay`, `list`/`longlist` (`l`/`ll`),
+  `where`, `winds`, `capture [NAME]`/`resume NAME VALUE`, `run`, `quit`,
+  `help [COMMAND]`),
   conditional and function breakpoints, breakpoint line sliding to the next
   executable line, and a bare Scheme expression evaluated in the selected
   frame. It uses rustyline with command completion, inline hints,

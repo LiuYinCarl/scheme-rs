@@ -9,7 +9,7 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,7 +31,7 @@ use crate::debug::{
 };
 use crate::dialect::Dialect;
 use crate::env::{resolve, Env, Meaning, KEYWORDS};
-use crate::eval;
+use crate::eval::{self, ContObj};
 use crate::printer::{pretty_to_string, write_to_string};
 use crate::reader;
 use crate::value::{display_name, sym_str, Value};
@@ -76,6 +76,12 @@ pub const COMMANDS: &[CmdSpec] = &[
         aliases: &["s"],
         args: "",
         desc: "step into the next evaluated expression / procedure call",
+    },
+    CmdSpec {
+        name: "step-expr",
+        aliases: &["sx"],
+        args: "",
+        desc: "step to the next evaluated expression (including subexpressions)",
     },
     CmdSpec {
         name: "finish",
@@ -144,6 +150,24 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "delete a breakpoint by id/line, or all with no argument",
     },
     CmdSpec {
+        name: "calls",
+        aliases: &[],
+        args: "[N]",
+        desc: "show recent closure calls with tail-call markers",
+    },
+    CmdSpec {
+        name: "capture",
+        aliases: &[],
+        args: "[NAME]",
+        desc: "capture the current continuation for later resume",
+    },
+    CmdSpec {
+        name: "resume",
+        aliases: &[],
+        args: "NAME VALUE",
+        desc: "resume a captured continuation, delivering VALUE at the capture point",
+    },
+    CmdSpec {
         name: "info",
         aliases: &["i"],
         args: "breakpoints|locals|globals|frame|stack|display",
@@ -210,6 +234,12 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "evaluate EXPR in the selected frame",
     },
     CmdSpec {
+        name: "expand",
+        aliases: &["ex"],
+        args: "[EXPR]",
+        desc: "expand outermost macros in EXPR (default: current expression)",
+    },
+    CmdSpec {
         name: "inspect",
         aliases: &["ins"],
         args: "EXPR",
@@ -232,6 +262,12 @@ pub const COMMANDS: &[CmdSpec] = &[
         aliases: &["w"],
         args: "",
         desc: "show the current source location and frame",
+    },
+    CmdSpec {
+        name: "winds",
+        aliases: &["wind"],
+        args: "",
+        desc: "show the active dynamic-wind chain",
     },
     CmdSpec {
         name: "run",
@@ -257,6 +293,7 @@ pub enum DebugCommand {
     Continue,
     Next,
     StepIn,
+    StepExpr,
     Finish,
     Until(Option<u32>),
     Up,
@@ -288,6 +325,12 @@ pub enum DebugCommand {
         format: String,
     },
     Delete(Option<String>),
+    Calls(Option<usize>),
+    Capture(Option<String>),
+    Resume {
+        name: String,
+        value: String,
+    },
     InfoBreakpoints,
     InfoDisplay,
     Backtrace,
@@ -297,6 +340,7 @@ pub enum DebugCommand {
     Print(String),
     PrettyPrint(String),
     Eval(String),
+    Expand(Option<String>),
     Inspect(String),
     Display(String),
     Undisplay(Option<i64>),
@@ -304,6 +348,7 @@ pub enum DebugCommand {
     ListPrev,
     LongList(Option<u32>),
     Where,
+    Winds,
     Run,
     Quit,
     Expr(String),
@@ -330,6 +375,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         "c" | "continue" => Ok(DebugCommand::Continue),
         "n" | "next" => Ok(DebugCommand::Next),
         "s" | "step" => Ok(DebugCommand::StepIn),
+        "sx" | "step-expr" => Ok(DebugCommand::StepExpr),
         "o" | "finish" => Ok(DebugCommand::Finish),
         "adv" | "until" => {
             if rest.is_empty() {
@@ -445,6 +491,43 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         } else {
             Some(rest.to_string())
         })),
+        "calls" => {
+            if rest.is_empty() {
+                Ok(DebugCommand::Calls(None))
+            } else {
+                let n: usize = rest
+                    .parse()
+                    .map_err(|_| format!("calls: invalid count: {}", rest))?;
+                if n == 0 {
+                    return Err("calls: count must be positive".into());
+                }
+                Ok(DebugCommand::Calls(Some(n)))
+            }
+        }
+        "capture" => {
+            if rest.contains(char::is_whitespace) {
+                return Err("capture: expected a single name".into());
+            }
+            Ok(DebugCommand::Capture(if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_string())
+            }))
+        }
+        "resume" => {
+            let (name, value) = rest
+                .split_once(char::is_whitespace)
+                .ok_or_else(|| "resume: expected NAME VALUE".to_string())?;
+            let name = name.trim();
+            let value = value.trim();
+            if name.is_empty() || value.is_empty() {
+                return Err("resume: expected NAME VALUE".into());
+            }
+            Ok(DebugCommand::Resume {
+                name: name.to_string(),
+                value: value.to_string(),
+            })
+        }
         "i" | "info" => {
             let sub = rest.to_ascii_lowercase();
             match sub.as_str() {
@@ -489,6 +572,11 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::Eval(rest.to_string()))
             }
         }
+        "ex" | "expand" => Ok(DebugCommand::Expand(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_string())
+        })),
         "ins" | "inspect" => {
             if rest.is_empty() {
                 Err("inspect: expected an expression".into())
@@ -534,6 +622,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
             }
         }
         "w" | "where" => Ok(DebugCommand::Where),
+        "wind" | "winds" => Ok(DebugCommand::Winds),
         "r" | "run" => Ok(DebugCommand::Run),
         "q" | "quit" => Ok(DebugCommand::Quit),
         _ => Ok(DebugCommand::Expr(trimmed.to_string())),
@@ -968,6 +1057,8 @@ struct CliFrontend {
     displays: Vec<(i64, String)>,
     next_display_id: i64,
     list_last: Option<(u32, u32)>,
+    captures: HashMap<String, Rc<ContObj>>,
+    next_capture_id: usize,
 }
 
 enum Flow {
@@ -1046,6 +1137,8 @@ impl CliFrontend {
             displays: Vec::new(),
             next_display_id: 1,
             list_last: None,
+            captures: HashMap::new(),
+            next_capture_id: 1,
         }
     }
 
@@ -1078,6 +1171,8 @@ impl CliFrontend {
             displays: Vec::new(),
             next_display_id: 1,
             list_last: None,
+            captures: HashMap::new(),
+            next_capture_id: 1,
         }
     }
 
@@ -1370,6 +1465,7 @@ impl CliFrontend {
             }
             DebugCommand::Next => Ok(Flow::Resume(ResumeAction::Next)),
             DebugCommand::StepIn => Ok(Flow::Resume(ResumeAction::StepIn)),
+            DebugCommand::StepExpr => Ok(Flow::Resume(ResumeAction::StepExpr)),
             DebugCommand::Finish => Ok(Flow::Resume(ResumeAction::StepOut)),
             DebugCommand::Until(line) => match line {
                 None => Ok(Flow::Resume(ResumeAction::StepOut)),
@@ -1580,6 +1676,67 @@ impl CliFrontend {
                 }
                 Ok(Flow::Loop)
             }
+            DebugCommand::Calls(count) => {
+                let records = ctx.session.call_history_snapshot(Some(count.unwrap_or(20)));
+                if records.is_empty() {
+                    println!("No calls recorded yet.");
+                } else {
+                    println!("Call history (last {} call(s)):", records.len());
+                    let last = records.len() - 1;
+                    for (i, rec) in records.iter().enumerate() {
+                        let mark = if i == last { ">" } else { " " };
+                        let loc = match &rec.span {
+                            Some(s) => format!(" at {}:{}:{}", s.file, s.start_line, s.start_col),
+                            None => String::new(),
+                        };
+                        let tail = if rec.tail { " (tail call)" } else { "" };
+                        println!(
+                            "{} {} {}{}{}",
+                            self.colors.yellow(mark),
+                            self.colors.dim(&format!("[{}]", i + 1)),
+                            self.colors.cyan(&rec.name),
+                            self.colors.dim(&loc),
+                            self.colors.dim(tail)
+                        );
+                    }
+                }
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Capture(name) => {
+                let name = match name {
+                    Some(n) => n,
+                    None => {
+                        let n = format!("k{}", self.next_capture_id);
+                        self.next_capture_id += 1;
+                        n
+                    }
+                };
+                let cont = ctx.capture_continuation()?;
+                let loc = ctx
+                    .frame(self.selected)
+                    .and_then(|f| f.span.as_ref())
+                    .map(|s| format!("{}:{}:{}", s.file, s.start_line, s.start_col))
+                    .unwrap_or_else(|| "<unknown location>".into());
+                self.captures.insert(name.clone(), cont);
+                println!("Captured continuation '{}' at {}.", name, loc);
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Resume { name, value } => {
+                let Some(target) = self.captures.get(&name).cloned() else {
+                    return Err(format!("resume: unknown continuation '{}'", name));
+                };
+                if !ctx.has_continuation() {
+                    return Err("resume: no continuation available at this stop".into());
+                }
+                let value = ctx.evaluate_at(Some(self.selected), &value)?;
+                println!(
+                    "Resuming continuation '{}' with {}.",
+                    name,
+                    write_to_string(&value)
+                );
+                ctx.session.schedule_jump(target, value);
+                Ok(Flow::Resume(ResumeAction::Jump))
+            }
             DebugCommand::InfoBreakpoints => {
                 let bps = ctx.session.breakpoints_snapshot();
                 let fn_bps = ctx.session.function_breakpoints_snapshot();
@@ -1673,9 +1830,12 @@ impl CliFrontend {
                     } else {
                         self.colors.cyan(&f.name)
                     };
+                    let tail = if f.tail { " (tail call)" } else { "" };
                     let loc = match &f.span {
-                        Some(s) => format!(" at {}:{}:{}", s.file, s.start_line, s.start_col),
-                        None => String::new(),
+                        Some(s) => {
+                            format!(" at {}:{}:{}{}", s.file, s.start_line, s.start_col, tail)
+                        }
+                        None => tail.to_string(),
                     };
                     if selected {
                         println!(
@@ -1731,6 +1891,14 @@ impl CliFrontend {
             DebugCommand::PrettyPrint(e) => {
                 let v = ctx.evaluate_at(Some(self.selected), &e)?;
                 println!("{}", pretty_to_string(&v));
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Expand(expr) => {
+                let expanded = match expr {
+                    Some(e) => ctx.expand_at(Some(self.selected), &e)?,
+                    None => ctx.expand_current(Some(self.selected))?,
+                };
+                println!("{}", pretty_to_string(&expanded));
                 Ok(Flow::Loop)
             }
             DebugCommand::Inspect(e) => {
@@ -1857,8 +2025,29 @@ impl CliFrontend {
                 }
                 Ok(Flow::Loop)
             }
+            DebugCommand::Winds => {
+                let winds = ctx.winds();
+                if winds.is_empty() {
+                    println!("No active dynamic-wind frames.");
+                } else {
+                    println!("Dynamic-wind chain (outermost to innermost):");
+                    for (i, w) in winds.iter().enumerate() {
+                        println!(
+                            "  #{} {} {}  {} {}",
+                            self.colors.yellow(&i.to_string()),
+                            self.colors.dim("before:"),
+                            w.before,
+                            self.colors.dim("after:"),
+                            w.after
+                        );
+                    }
+                }
+                Ok(Flow::Loop)
+            }
             DebugCommand::Run => {
                 self.restart.set(true);
+                self.captures.clear();
+                self.next_capture_id = 1;
                 println!("{}", self.colors.cyan("Restarting program..."));
                 Ok(Flow::Resume(ResumeAction::Abort))
             }
@@ -2437,12 +2626,42 @@ mod tests {
             DebugCommand::Help(Some("break".into()))
         );
         assert_eq!(parse_command("help").unwrap(), DebugCommand::Help(None));
+        assert_eq!(parse_command("sx").unwrap(), DebugCommand::StepExpr);
+        assert_eq!(parse_command("winds").unwrap(), DebugCommand::Winds);
+        assert_eq!(parse_command("calls").unwrap(), DebugCommand::Calls(None));
+        assert_eq!(
+            parse_command("calls 5").unwrap(),
+            DebugCommand::Calls(Some(5))
+        );
+        assert_eq!(parse_command("expand").unwrap(), DebugCommand::Expand(None));
+        assert_eq!(
+            parse_command("expand (twice 1)").unwrap(),
+            DebugCommand::Expand(Some("(twice 1)".into()))
+        );
+        assert_eq!(
+            parse_command("capture").unwrap(),
+            DebugCommand::Capture(None)
+        );
+        assert_eq!(
+            parse_command("capture k").unwrap(),
+            DebugCommand::Capture(Some("k".into()))
+        );
+        assert_eq!(
+            parse_command("resume k (+ 1 2)").unwrap(),
+            DebugCommand::Resume {
+                name: "k".into(),
+                value: "(+ 1 2)".into()
+            }
+        );
         assert!(parse_command("b 12abc").is_err());
         assert!(parse_command("condition").is_err());
         assert!(parse_command("ignore").is_err());
         assert!(parse_command("ignore 1 x").is_err());
         assert!(parse_command("pp").is_err());
         assert!(parse_command("ll 0").is_err());
+        assert!(parse_command("calls 0").is_err());
+        assert!(parse_command("capture a b").is_err());
+        assert!(parse_command("resume k").is_err());
     }
 
     #[test]

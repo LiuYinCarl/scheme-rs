@@ -313,6 +313,7 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `continue` / `c` | 运行到下一断点/结束 |
 | `next` / `n` | 单步跳过 |
 | `step` / `s` | 单步进入 |
+| `step-expr` / `sx` | 步进到下一个被求值的表达式（含同一行内的子表达式） |
 | `finish` / `o` | 运行到当前调用返回 |
 | `until [LINE]` / `adv` | 无参数同 finish；有 LINE 设一次性临时断点并继续 |
 | `up` / `u`、`down` / `dn` | 在调用栈中选外层/内层帧 |
@@ -325,18 +326,23 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `delete [ID\|LINE]` / `d` | 删除断点（无参数显示/清空） |
 | `info breakpoints` / `i b` | 列出断点（含启用/禁用、条件、命中次数、日志点） |
 | `info locals\|globals\|frame\|stack\|display` | `info` 子命令别名 |
-| `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行；当前帧高亮） |
+| `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行；当前帧高亮，尾调用标 `(tail call)`） |
+| `calls [N]` | 显示最近 N 条闭包调用记录（有界历史，尾调用带标记） |
 | `frame N` / `f N` | 选择当前检查帧 |
 | `locals` / `ls` | 显示选中帧词法变量 |
 | `globals` | 显示全局绑定（可截断） |
 | `print EXPR` / `p` | 在选中帧环境求值并打印 |
 | `pp EXPR` | 在选中帧环境求值并用 Scheme pretty-printer 打印 |
 | `eval EXPR` / `e` | 同上（Gambit/SLDB 风格直接输入表达式也可） |
+| `expand [EXPR]` / `ex` | 用当前帧环境反复展开最外层 `syntax-rules` 宏；无参数展开当前表达式 |
 | `inspect EXPR` | 递归美化打印嵌套 list/vector/record/hashtable/values（深度/条数限制、环检测、颜色） |
 | `display EXPR` / `disp`、`undisplay [N]` / `undisp` | 每次停住自动求值并打印；按编号删除或清空 |
 | `list [LINE\|-]` / `l` / `li` | 显示源码片段；无参数连续翻页，`-` 回退，带当前行标记 |
 | `longlist [LINE]` / `ll` | 显示更大的源码窗口（当前/指定行前后各 20 行） |
 | `where` | 显示当前位置 |
+| `winds` / `wind` | 显示当前 dynamic-wind 链（由外到内列出 before/after 钩子） |
+| `capture [NAME]` | 捕获当前续延（续延栈 + dynamic-wind 链），默认名 `k1`、`k2`… |
+| `resume NAME VALUE` | 让捕获点当前表达式以 VALUE（在选中帧环境求值）返回并继续；支持多次重入 |
 | `run` / `r` | 从头重跑程序（重置断点/环境，保留断点） |
 | `quit` / `q` | 退出调试器 |
 | 其他文本 | 当作 Scheme 表达式在选中帧环境中求值（嵌套 REPL 语义） |
@@ -349,6 +355,14 @@ scheme-rs REPL 一致。TTY 下输出带颜色：当前帧/位置青色、断点
 黄色、错误红色、停住原因加粗青色、源码行/调用栈/变量名按语法配色（`list`
 与停住行使用当前选中帧环境，绑定名青色、宏/关键字紫色）；`--no-color` 或
 `NO_COLOR` 关闭输出颜色，`--no-highlight` 只关闭输入行语法高亮。
+
+Scheme 特有命令说明：`step-expr` 在每个 `Eval` 事件停住，可观察同一行内的
+子表达式求值；`calls` 只保留最近 200 条调用记录，`bt` 的尾调用标记来自
+求值器对同一续延指针的重入检测；`expand` 仅展开 `syntax-rules` 宏，过程
+变换器（`syntax-case`/`identifier-syntax`）需要机器求值，会明确报错。
+`capture`/`resume` 直接复用求值器的 `resume_continuation`：恢复时自动执行
+dynamic-wind 的离开/进入钩子，且捕获的续延可多次重入（multi-shot）；不会
+回滚已发生的副作用，且续延只属于捕获时所在的那次顶层求值。
 
 ## 5. 实现规划（对应 GitHub issues）
 

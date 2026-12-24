@@ -274,3 +274,108 @@ fn cli_ignore_breakpoint_hits() {
     assert_eq!(out.matches("Breakpoint 1 hit.").count(), 1, "out: {}", out);
     assert!(out.contains("106"), "out: {}", out);
 }
+
+#[test]
+fn cli_winds_dynamic_chain() {
+    let path = temp_program(
+        "winds",
+        "(define (main)\n  (dynamic-wind\n    (lambda () (display \"before\\n\"))\n    (lambda ()\n      (display \"body\\n\")\n      (+ 1 2))\n    (lambda () (display \"after\\n\"))))\n(display (main))\n(newline)\n",
+    );
+    let (code, out, err) = run_cli(&path, "winds\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(
+        out.contains("No active dynamic-wind frames."),
+        "out: {}",
+        out
+    );
+
+    let (code, out, err) = run_cli(&path, "b 6\nc\nwinds\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(
+        out.contains("Dynamic-wind chain (outermost to innermost):"),
+        "out: {}",
+        out
+    );
+    assert!(out.contains("#0"), "out: {}", out);
+    assert!(out.contains("before:"), "out: {}", out);
+    assert!(out.contains("after:"), "out: {}", out);
+    assert!(out.contains("display \"before"), "out: {}", out);
+    assert!(out.contains("display \"after"), "out: {}", out);
+}
+
+#[test]
+fn cli_step_expr_steps_subexpressions() {
+    let path = temp_program("step_expr", "(display (+ 1 2))\n(newline)\n");
+    let (code, out, err) = run_cli(&path, "sx\nsx\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("current: display"), "out: {}", out);
+    assert!(out.contains("current: (+ 1 2)"), "out: {}", out);
+}
+
+#[test]
+fn cli_tail_call_markers_and_call_history() {
+    let path = temp_program(
+        "tail",
+        "(define (loop n)\n  (if (= n 0)\n      'done\n      (loop (- n 1))))\n(loop 3)\n",
+    );
+    let (code, out, err) = run_cli(&path, "b 4\nc\nbt\nc\nbt\ncalls\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Call history (last"), "out: {}", out);
+    assert!(out.contains("(tail call)"), "out: {}", out);
+    assert!(out.matches("(tail call)").count() >= 2, "out: {}", out);
+}
+
+#[test]
+fn cli_expand_macros() {
+    let path = temp_program(
+        "expand",
+        "(define-syntax id\n  (syntax-rules ()\n    ((id x) x)))\n(define-syntax twice\n  (syntax-rules ()\n    ((twice x) (id (id x)))))\n(define (f)\n  (twice (+ 1 2)))\n(display (f))\n(newline)\n",
+    );
+    let (code, out, err) = run_cli(
+        &path,
+        "b 8\nc\nexpand\nexpand (twice 40)\nexpand (id 5)\nq\n",
+    );
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("(dbg 2) (+ 1 2)"), "out: {}", out);
+    assert!(out.contains("(dbg 2) 40"), "out: {}", out);
+    assert!(out.contains("(dbg 2) 5"), "out: {}", out);
+}
+
+#[test]
+fn cli_capture_and_resume_continuation() {
+    let path = temp_program(
+        "capture",
+        "(define (f x)\n  (+ x 1))\n((lambda ()\n   (display (f 5))\n   (newline)\n   (display (f 10))\n   (newline)))\n",
+    );
+    let (code, out, err) = run_cli(
+        &path,
+        "b 2\nc\ncapture k\nc\nresume k 99\nresume k 100\nq\n",
+    );
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Captured continuation 'k'"), "out: {}", out);
+    assert!(
+        out.contains("Resuming continuation 'k' with 99."),
+        "out: {}",
+        out
+    );
+    assert!(
+        out.contains("Resuming continuation 'k' with 100."),
+        "out: {}",
+        out
+    );
+    assert!(out.contains("\n99\n"), "out: {}", out);
+    assert!(out.contains("\n100\n"), "out: {}", out);
+}
+
+#[test]
+fn cli_resume_runs_dynamic_wind_steps() {
+    let path = temp_program(
+        "capture_wind",
+        "(define (f x)\n  (+ x 1))\n(dynamic-wind\n  (lambda () (display \"before\\n\"))\n  (lambda ()\n    (display (f 5)))\n  (lambda () (display \"after\\n\")))\n(newline)\n(display (f 10))\n(newline)\n",
+    );
+    let (code, out, err) = run_cli(&path, "b 2\nc\ncapture k\nc\nresume k 99\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert_eq!(out.matches("before").count(), 2, "out: {}", out);
+    assert_eq!(out.matches("after").count(), 2, "out: {}", out);
+    assert!(out.contains("\n99after"), "out: {}", out);
+}
