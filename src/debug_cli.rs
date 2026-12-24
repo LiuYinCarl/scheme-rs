@@ -29,7 +29,7 @@ use crate::debug::{
     self, Breakpoint, DebugFrontend, DebugSession, ResumeAction, StopContext, StopReason,
 };
 use crate::dialect::Dialect;
-use crate::env::{Env, KEYWORDS};
+use crate::env::{resolve, Env, Meaning, KEYWORDS};
 use crate::eval;
 use crate::printer::write_to_string;
 use crate::reader;
@@ -438,7 +438,7 @@ fn hl_paint(out: &mut String, code: &str, s: &str) {
     out.push_str("\x1b[0m");
 }
 
-fn highlight_debug_line(line: &str) -> String {
+fn highlight_debug_line(line: &str, env: Option<&Rc<Env>>) -> String {
     let trimmed = line.trim_start();
     let leading_len = line.len() - trimmed.len();
     if trimmed.is_empty() {
@@ -501,8 +501,26 @@ fn highlight_debug_line(line: &str) -> String {
                     i += 1;
                 }
                 let tok: String = chars[start..i].iter().collect();
-                if crate::number::parse_number(&tok).is_some() || tok == "#t" || tok == "#f" {
+                if crate::number::parse_number(&tok).is_some()
+                    || tok == "#t"
+                    || tok == "#f"
+                    || tok.starts_with("#\\")
+                {
                     hl_paint(&mut out, "33", &tok);
+                } else if let Some(env) = env {
+                    // Same convention as the scheme-rs REPL: keywords/macros
+                    // magenta, bound variables/procedures cyan, unbound plain.
+                    let folded = if env.dialect().folds_case() {
+                        tok.to_lowercase()
+                    } else {
+                        tok.clone()
+                    };
+                    let sym = crate::value::intern(&folded);
+                    match resolve(env, sym) {
+                        Meaning::Keyword(_) | Meaning::Macro(_) => hl_paint(&mut out, "35", &tok),
+                        Meaning::Var(_) => hl_paint(&mut out, "36", &tok),
+                        Meaning::Unbound => out.push_str(&tok),
+                    }
                 } else if KEYWORDS.contains(&tok.to_lowercase().as_str()) {
                     hl_paint(&mut out, "35", &tok);
                 } else {
@@ -568,7 +586,8 @@ impl Hinter for DebugHelper {
 impl Highlighter for DebugHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
         if self.highlight {
-            Cow::Owned(highlight_debug_line(line))
+            let env = self.env.borrow().clone();
+            Cow::Owned(highlight_debug_line(line, env.as_ref()))
         } else {
             Cow::Borrowed(line)
         }
@@ -1240,9 +1259,21 @@ mod tests {
 
     #[test]
     fn highlight_toggles() {
-        let s = highlight_debug_line("continue");
+        let s = highlight_debug_line("continue", None);
         assert!(s.contains("\x1b["));
-        let s = highlight_debug_line("(+ 1 2)");
+        let s = highlight_debug_line("(+ 1 2)", None);
         assert!(s.contains("1"));
+        let env = builtins::standard_env_with(Dialect::R5rs);
+        // Bound procedure `display` gets the REPL's cyan, special form
+        // `lambda` magenta, and numbers yellow.
+        let s = highlight_debug_line("(display (lambda (x) 1))", Some(&env));
+        assert!(s.contains("\x1b[36mdisplay\x1b[0m"), "s: {:?}", s);
+        assert!(s.contains("\x1b[35mlambda\x1b[0m"), "s: {:?}", s);
+        assert!(s.contains("\x1b[33m1\x1b[0m"), "s: {:?}", s);
+        // Comments gray, strings green.
+        let s = highlight_debug_line("; hi", Some(&env));
+        assert!(s.contains("\x1b[90m; hi\x1b[0m"), "s: {:?}", s);
+        let s = highlight_debug_line("\"abc\"", Some(&env));
+        assert!(s.contains("\x1b[32m\"abc\"\x1b[0m"), "s: {:?}", s);
     }
 }
