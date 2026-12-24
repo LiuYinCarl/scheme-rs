@@ -26,7 +26,21 @@ Lisp 调试器的共同前提是**程序与调试器活在同一个镜像/REPL �
 | **Clojure: FlowStorm** | 记录整个执行 trace（含函数调用、参数、返回值、局部变量），离线/在线时间旅行调试 | 值浏览器、调用树、时间旅行 | v1 不做全量 trace 记录（性能/内存代价大）；显式栈 + 可选 trace 是后续方向 |
 | **Emacs Lisp: Edebug** | 源码级插桩（instrumentation），支持 step/next/continue、断点、条件断点、watchpoint、求值 | 条件断点、求值窗口、单步命令语义按"表达式"定义 | 支持条件断点；watchpoint 留待后续 |
 
-### 1.1 调研结论
+### 1.1 Python / Ruby 第三方调试器
+
+Python 与 Ruby 的第三方调试器把"停顿点即 REPL"做得更成熟，以下是主要项目
+及其可借鉴的轻量特性：
+
+| 系统 | 优势 | scheme-rs 借鉴 |
+|---|---|---|
+| **Python pdb** | 标准库命令行调试器：`pp` 美化打印、`longlist`/`ll` 更大源码窗口、`ignore ID [COUNT]` 忽略若干次命中、`help [CMD]`、`list first,last` | CLI 增加 `pp`、`longlist`/`ll`、`ignore`、`help COMMAND` |
+| **Python pdb++** | `list` 粘性上下文（sticky mode）、语法高亮、更聪明的 `pp`/`p` 显示、隐藏无关栈帧 | 源码列表与当前行按当前帧环境着色；步进保持安静，不重复打印横幅 |
+| **Python ipdb / pudb / debugpy** | 帧内 IPython 补全、全屏多窗格（源码/变量/栈/断点）、IDE 断点与变量展开 | 已有选帧求值、补全、scopes/variables/inspect；继续保留 CLI 轻量入口 |
+| **Ruby byebug** | 断点/条件/命中次数、`display`/`undisplay`、`var local`、`list`、`pp`、nested `irb` | 已有断点条件、display、locals/globals、pretty-print 与裸表达式求值 |
+| **Ruby pry / pry-byebug** | `whereami` 显示当前上下文与行号、`ls` 查看局部变量、`show-source`、彩色输出、nested REPL | `list`/停住行直接展示上下文，`locals` 增加 `ls` 别名，借用 `whereami` 的当前行标记 |
+| **Ruby debug gem** | 官方调试器：`catch`、watchpoint、record/replay（时间旅行）、`info`/`var`/`frame` | 异常断点、display 表达式与帧导航已有简化版本；record/replay 属于后续大特性 |
+
+### 1.2 调研结论
 
 1. **Lisp 调试器的灵魂是交互式、可求值的停顿点**：停住后不只是看栈，还能在
    选中帧的词法环境里求值、检查对象。DAP 的 `evaluate` + `scopes` +
@@ -48,6 +62,10 @@ Lisp 调试器的共同前提是**程序与调试器活在同一个镜像/REPL �
    `next`/`step`（step into）、`finish`（step out）、`break`、`delete`、
    `backtrace`/`bt`、`frame`、`locals`、`print`/`eval`、`inspect`、`list`、
    `where`、`help`、`quit`。CLI 与 DAP 共用同一引擎，两种入口都支持。
+7. **Python/Ruby 调试器的轻量增强**（pdb/pdb++、byebug、pry）：`pp`、
+   `longlist`/`ll`、`ignore ID [COUNT]`、`help COMMAND`、`ls` 别名都能复用
+   现有引擎与源码表，优先纳入 CLI；全屏 TUI、时间旅行与 watchpoint 留作
+   后续扩展。
 
 ## 2. 目标与非目标（v1）
 
@@ -291,7 +309,7 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 
 | 命令（别名） | 行为 |
 |---|---|
-| `help` / `h` / `?` | 命令帮助 |
+| `help [COMMAND]` / `h` / `?` | 命令总览，或显示单个命令的别名/描述/用法 |
 | `continue` / `c` | 运行到下一断点/结束 |
 | `next` / `n` | 单步跳过 |
 | `step` / `s` | 单步进入 |
@@ -301,6 +319,7 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `break LINE\|NAME [if EXPR]` / `b` | 行断点（行号自动对齐到下一条可执行行）或函数断点；可带条件表达式 |
 | `tbreak LINE [if EXPR]` / `tb` | 一次性临时断点，首次命中后删除 |
 | `condition ID [EXPR]` / `cond` | 设置或清除断点 ID 的条件（行/函数断点均可） |
+| `ignore ID [COUNT]` / `ig` | 忽略断点 ID 接下来 COUNT 次命中（0 清除，支持行/函数断点） |
 | `enable ID` / `disable ID` | 启用/禁用断点 ID |
 | `dprintf LINE FMT` / `dp` | 日志点：命中时插值 `{EXPR}` 打印，不停止 |
 | `delete [ID\|LINE]` / `d` | 删除断点（无参数显示/清空） |
@@ -308,13 +327,15 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `info locals\|globals\|frame\|stack\|display` | `info` 子命令别名 |
 | `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行；当前帧高亮） |
 | `frame N` / `f N` | 选择当前检查帧 |
-| `locals` | 显示选中帧词法变量 |
+| `locals` / `ls` | 显示选中帧词法变量 |
 | `globals` | 显示全局绑定（可截断） |
 | `print EXPR` / `p` | 在选中帧环境求值并打印 |
+| `pp EXPR` | 在选中帧环境求值并用 Scheme pretty-printer 打印 |
 | `eval EXPR` / `e` | 同上（Gambit/SLDB 风格直接输入表达式也可） |
 | `inspect EXPR` | 递归美化打印嵌套 list/vector/record/hashtable/values（深度/条数限制、环检测、颜色） |
 | `display EXPR` / `disp`、`undisplay [N]` / `undisp` | 每次停住自动求值并打印；按编号删除或清空 |
 | `list [LINE\|-]` / `l` / `li` | 显示源码片段；无参数连续翻页，`-` 回退，带当前行标记 |
+| `longlist [LINE]` / `ll` | 显示更大的源码窗口（当前/指定行前后各 20 行） |
 | `where` | 显示当前位置 |
 | `run` / `r` | 从头重跑程序（重置断点/环境，保留断点） |
 | `quit` / `q` | 退出调试器 |

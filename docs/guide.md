@@ -163,12 +163,15 @@ scheme-rs-dap               # DAP 适配器（stdio），供编辑器/IDE 接入
 终端命令：`break LINE|NAME [if EXPR]`（行断点或函数断点，行号会自动对齐到
 下一条可执行表达式）、`tbreak LINE [if EXPR]`（一次性临时断点）、
 `until [LINE]`、`dprintf LINE FMT`（不停止的日志点，`{EXPR}` 插值）、
-`condition ID [EXPR]`（设置/清除断点条件）、`enable ID` / `disable ID`、
+`condition ID [EXPR]`（设置/清除断点条件）、`ignore ID [COUNT]`（忽略
+接下来 COUNT 次命中，0 清除）、`enable ID` / `disable ID`、
 `delete [ID|LINE]`、`info breakpoints|locals|globals|frame|stack|display`、
 `continue`、`next`、`step`、`finish`、`backtrace`、`frame N`、`up`/`down`、
-`locals`、`globals`、`print EXPR`、`eval EXPR`、`inspect EXPR`（嵌套结构
-美化打印）、`display EXPR` / `undisplay [N]`（每次停住自动打印）、
-`list [LINE|-]`（连续翻页/回退）、`where`、`run`、`quit`、`help`。
+`locals`/`ls`、`globals`、`print EXPR`、`pp EXPR`（Scheme pretty-printer）、
+`eval EXPR`、`inspect EXPR`（嵌套结构美化打印）、`display EXPR` /
+`undisplay [N]`（每次停住自动打印）、`list [LINE|-]`（连续翻页/回退）、
+`longlist [LINE]`/`ll`（更大窗口）、`where`、`run`、`quit`、
+`help [COMMAND]`。
 支持命令补全、行内提示、语法高亮、多行输入与历史（`--no-hint`/
 `--no-highlight` 关闭）；TTY 下输出（调用栈、源码、变量等）带颜色，
 `--no-color` 或环境变量 `NO_COLOR` 关闭。

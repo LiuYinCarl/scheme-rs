@@ -208,3 +208,69 @@ fn cli_list_scrolling_and_rich_inspect() {
     assert!(out.contains("[0] 2"), "out: {}", out);
     assert!(out.contains("[1] 3"), "out: {}", out);
 }
+
+#[test]
+fn cli_pp_longlist_help_and_ls() {
+    let path = temp_program(
+        "pp_help",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 5))\n(newline)\n",
+    );
+    let script = "b 2\nc\nls\npp (list 'alpha 'beta 'gamma 'delta 'epsilon 'zeta 'eta 'theta 'iota 'kappa 'lambda 'mu)\nhelp b\nhelp nosuch\nq\n";
+    let (code, out, err) = run_cli(&path, script);
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("x = 5"), "out: {}", out);
+    assert!(out.contains("(alpha\n beta"), "out: {}", out);
+    assert!(out.contains("break, b"), "out: {}", out);
+    assert!(
+        out.contains("usage: break LINE|NAME [if EXPR]"),
+        "out: {}",
+        out
+    );
+    assert!(
+        out.contains("Error: help: unknown command: nosuch"),
+        "out: {}",
+        out
+    );
+
+    let mut src = String::new();
+    for i in 1..=30 {
+        src.push_str(&format!("(define a{:<2} {})\n", i, i));
+    }
+    let long_path = temp_program("longlist", &src);
+    let (code, out, err) = run_cli(&long_path, "ll\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("(define a20 20)"), "out: {}", out);
+    assert!(!out.contains("(define a25 25)"), "out: {}", out);
+
+    let (code, out, err) = run_cli(&long_path, "ll 30\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("(define a10 10)"), "out: {}", out);
+    assert!(out.contains("(define a30 30)"), "out: {}", out);
+    assert!(!out.contains("(define a9  9)"), "out: {}", out);
+}
+
+#[test]
+fn cli_ignore_breakpoint_hits() {
+    let path = temp_program(
+        "ignore",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let script = "b 2\nignore 1 1\ninfo b\nc\np (+ x 100)\nq\n";
+    let (code, out, err) = run_cli(&path, script);
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(
+        out.contains("Breakpoint 1 will ignore the next 1 hit(s)."),
+        "out: {}",
+        out
+    );
+    assert!(out.contains("ignore=1"), "out: {}", out);
+    assert_eq!(out.matches("Breakpoint 1 hit.").count(), 1, "out: {}", out);
+    assert!(out.contains("106"), "out: {}", out);
+
+    // Function breakpoints share the same ignore mechanism.
+    let script = "b add1\nignore 1 1\nc\np (+ x 100)\nq\n";
+    let (code, out, err) = run_cli(&path, script);
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert_eq!(out.matches("Breakpoint 1 hit.").count(), 1, "out: {}", out);
+    assert!(out.contains("106"), "out: {}", out);
+}

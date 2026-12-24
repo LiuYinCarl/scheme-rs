@@ -32,7 +32,7 @@ use crate::debug::{
 use crate::dialect::Dialect;
 use crate::env::{resolve, Env, Meaning, KEYWORDS};
 use crate::eval;
-use crate::printer::write_to_string;
+use crate::printer::{pretty_to_string, write_to_string};
 use crate::reader;
 use crate::value::{display_name, sym_str, Value};
 
@@ -56,8 +56,8 @@ pub const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "help",
         aliases: &["h", "?"],
-        args: "",
-        desc: "show this help",
+        args: "[COMMAND]",
+        desc: "show help, or details for one command",
     },
     CmdSpec {
         name: "continue",
@@ -150,6 +150,12 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "show breakpoints, locals, globals, frame, stack or displays",
     },
     CmdSpec {
+        name: "ignore",
+        aliases: &["ig"],
+        args: "ID [COUNT]",
+        desc: "ignore the next COUNT hits of breakpoint ID (0 clears)",
+    },
+    CmdSpec {
         name: "backtrace",
         aliases: &["bt"],
         args: "",
@@ -168,8 +174,14 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "show source around LINE, continue listing, or go back with -",
     },
     CmdSpec {
+        name: "longlist",
+        aliases: &["ll"],
+        args: "[LINE]",
+        desc: "show a wider source window around LINE or the current line",
+    },
+    CmdSpec {
         name: "locals",
-        aliases: &["lo"],
+        aliases: &["lo", "ls"],
         args: "",
         desc: "show lexical variables of the selected frame",
     },
@@ -184,6 +196,12 @@ pub const COMMANDS: &[CmdSpec] = &[
         aliases: &["p"],
         args: "EXPR",
         desc: "evaluate EXPR in the selected frame and print the result",
+    },
+    CmdSpec {
+        name: "pp",
+        aliases: &["pretty-print"],
+        args: "EXPR",
+        desc: "evaluate EXPR and pretty-print the result",
     },
     CmdSpec {
         name: "eval",
@@ -235,7 +253,7 @@ fn is_command_name(name: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DebugCommand {
-    Help,
+    Help(Option<String>),
     Continue,
     Next,
     StepIn,
@@ -255,6 +273,10 @@ pub enum DebugCommand {
         id: i64,
         condition: Option<String>,
     },
+    Ignore {
+        id: i64,
+        count: u32,
+    },
     Enable(i64),
     Disable(i64),
     TBreak {
@@ -273,12 +295,14 @@ pub enum DebugCommand {
     Locals,
     Globals,
     Print(String),
+    PrettyPrint(String),
     Eval(String),
     Inspect(String),
     Display(String),
     Undisplay(Option<i64>),
     List(Option<u32>),
     ListPrev,
+    LongList(Option<u32>),
     Where,
     Run,
     Quit,
@@ -298,7 +322,11 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
     };
     let cmd = word.strip_prefix(':').unwrap_or(word).to_ascii_lowercase();
     match cmd.as_str() {
-        "h" | "help" | "?" => Ok(DebugCommand::Help),
+        "h" | "help" | "?" => Ok(DebugCommand::Help(if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_ascii_lowercase())
+        })),
         "c" | "continue" => Ok(DebugCommand::Continue),
         "n" | "next" => Ok(DebugCommand::Next),
         "s" | "step" => Ok(DebugCommand::StepIn),
@@ -358,6 +386,26 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 },
             })
         }
+        "ig" | "ignore" => {
+            if rest.is_empty() {
+                return Err("ignore: expected ID [COUNT]".into());
+            }
+            let (id_part, count_part) = match rest.split_once(char::is_whitespace) {
+                Some((id, c)) => (id, c.trim()),
+                None => (rest, ""),
+            };
+            let id: i64 = id_part
+                .parse()
+                .map_err(|_| format!("ignore: invalid breakpoint id: {}", id_part))?;
+            let count: u32 = if count_part.is_empty() {
+                0
+            } else {
+                count_part
+                    .parse()
+                    .map_err(|_| format!("ignore: invalid count: {}", count_part))?
+            };
+            Ok(DebugCommand::Ignore { id, count })
+        }
         "en" | "enable" => {
             let id: i64 = rest
                 .parse()
@@ -404,7 +452,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                     Ok(DebugCommand::InfoBreakpoints)
                 }
                 "display" | "displays" | "disp" => Ok(DebugCommand::InfoDisplay),
-                "locals" | "lo" | "local" => Ok(DebugCommand::Locals),
+                "locals" | "lo" | "ls" | "local" => Ok(DebugCommand::Locals),
                 "globals" | "g" | "global" => Ok(DebugCommand::Globals),
                 "frame" | "where" => Ok(DebugCommand::Where),
                 "stack" | "backtrace" | "bt" => Ok(DebugCommand::Backtrace),
@@ -418,13 +466,20 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 .map_err(|_| format!("frame: expected a frame number, got: {}", rest))?;
             Ok(DebugCommand::Frame(n))
         }
-        "lo" | "locals" => Ok(DebugCommand::Locals),
+        "lo" | "ls" | "locals" => Ok(DebugCommand::Locals),
         "g" | "globals" => Ok(DebugCommand::Globals),
         "p" | "print" => {
             if rest.is_empty() {
                 Err("print: expected an expression".into())
             } else {
                 Ok(DebugCommand::Print(rest.to_string()))
+            }
+        }
+        "pp" | "pretty-print" => {
+            if rest.is_empty() {
+                Err("pp: expected an expression".into())
+            } else {
+                Ok(DebugCommand::PrettyPrint(rest.to_string()))
             }
         }
         "e" | "eval" => {
@@ -468,6 +523,14 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                     .parse()
                     .map_err(|_| format!("list: invalid line number: {}", rest))?;
                 Ok(DebugCommand::List(Some(line_no)))
+            }
+        }
+        "ll" | "longlist" => {
+            if rest.is_empty() {
+                Ok(DebugCommand::LongList(None))
+            } else {
+                let line_no = parse_line_no("longlist", rest)?;
+                Ok(DebugCommand::LongList(Some(line_no)))
             }
         }
         "w" | "where" => Ok(DebugCommand::Where),
@@ -1168,6 +1231,7 @@ impl CliFrontend {
             log_message,
             enabled: true,
             hits: 0,
+            ignore: 0,
         });
         if temporary {
             self.temp_ids.insert(id);
@@ -1194,6 +1258,7 @@ impl CliFrontend {
                 log_message: None,
                 enabled: true,
                 hits: 0,
+                ignore: 0,
             });
         self.sync_breakpoints(ctx);
         id
@@ -1265,6 +1330,23 @@ impl CliFrontend {
         }
     }
 
+    fn print_command_help(&self, topic: &str) -> Result<(), String> {
+        let topic = topic.trim().to_ascii_lowercase();
+        let Some(spec) = COMMANDS
+            .iter()
+            .find(|c| c.names().any(|n| n == topic.as_str()))
+        else {
+            return Err(format!("help: unknown command: {}", topic));
+        };
+        let names: Vec<&str> = spec.names().collect();
+        println!("{}", self.colors.cyan(&names.join(", ")));
+        println!("  {}", spec.desc);
+        if !spec.args.is_empty() {
+            println!("  usage: {} {}", spec.name, spec.args);
+        }
+        Ok(())
+    }
+
     fn sync_breakpoints(&self, ctx: &StopContext) {
         ctx.session
             .set_breakpoints(self.breakpoints.borrow().clone());
@@ -1274,8 +1356,12 @@ impl CliFrontend {
 
     fn exec(&mut self, ctx: &mut StopContext, cmd: DebugCommand) -> Result<Flow, String> {
         match cmd {
-            DebugCommand::Help => {
-                self.print_help();
+            DebugCommand::Help(topic) => {
+                if let Some(topic) = topic {
+                    self.print_command_help(&topic)?;
+                } else {
+                    self.print_help();
+                }
                 Ok(Flow::Loop)
             }
             DebugCommand::Continue => {
@@ -1377,6 +1463,17 @@ impl CliFrontend {
                 match condition {
                     Some(c) => println!("Condition of breakpoint {} set to: {}", id, c),
                     None => println!("Condition of breakpoint {} cleared.", id),
+                }
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Ignore { id, count } => {
+                if !ctx.session.set_ignore(id, count) {
+                    return Err(format!("ignore: no breakpoint with id {}", id));
+                }
+                if count == 0 {
+                    println!("Ignore count of breakpoint {} cleared.", id);
+                } else {
+                    println!("Breakpoint {} will ignore the next {} hit(s).", id, count);
                 }
                 Ok(Flow::Loop)
             }
@@ -1505,12 +1602,17 @@ impl CliFrontend {
                             .as_deref()
                             .map(|m| format!(" log={:?}", m))
                             .unwrap_or_default();
+                        let ign = if b.ignore > 0 {
+                            format!(" ignore={}", b.ignore)
+                        } else {
+                            String::new()
+                        };
                         let off = if b.enabled { "" } else { " disabled" };
                         println!(
                             "{}: {}{}{} (hits: {})",
                             self.colors.yellow(&b.id.to_string()),
                             self.colors.cyan(&format!("{}:{}", b.file, b.line)),
-                            self.colors.dim(&format!("{}{}{}", cond, hit, tail)),
+                            self.colors.dim(&format!("{}{}{}{}", cond, hit, tail, ign)),
                             off,
                             self.colors.green(&b.hits.to_string())
                         );
@@ -1526,12 +1628,17 @@ impl CliFrontend {
                             .as_deref()
                             .map(|m| format!(" log={:?}", m))
                             .unwrap_or_default();
+                        let ign = if b.ignore > 0 {
+                            format!(" ignore={}", b.ignore)
+                        } else {
+                            String::new()
+                        };
                         let off = if b.enabled { "" } else { " disabled" };
                         println!(
                             "{}: {}{}{} (hits: {})",
                             self.colors.yellow(&b.id.to_string()),
                             self.colors.cyan(&format!("function {}", b.name)),
-                            self.colors.dim(&format!("{}{}", cond, tail)),
+                            self.colors.dim(&format!("{}{}{}", cond, tail, ign)),
                             off,
                             self.colors.green(&b.hits.to_string())
                         );
@@ -1621,6 +1728,11 @@ impl CliFrontend {
                 println!("{}", write_to_string(&v));
                 Ok(Flow::Loop)
             }
+            DebugCommand::PrettyPrint(e) => {
+                let v = ctx.evaluate_at(Some(self.selected), &e)?;
+                println!("{}", pretty_to_string(&v));
+                Ok(Flow::Loop)
+            }
             DebugCommand::Inspect(e) => {
                 let v = ctx.evaluate_at(Some(self.selected), &e)?;
                 println!("{}", self.format_inspect(&v));
@@ -1694,6 +1806,26 @@ impl CliFrontend {
                 };
                 self.list_last = Some((start, end));
                 self.print_source_range(ctx, start, end, marker);
+                Ok(Flow::Loop)
+            }
+            DebugCommand::LongList(line) => {
+                let total = self.source_lines.len() as u32;
+                let current_line = ctx
+                    .frame(self.selected)
+                    .and_then(|f| f.span.as_ref())
+                    .map(|s| s.start_line);
+                let Some(center) = line.or(current_line) else {
+                    return Err("longlist: no current line; give LINE".into());
+                };
+                if center == 0 || center > total {
+                    return Err(format!(
+                        "longlist: line {} out of range 1..={}",
+                        center, total
+                    ));
+                }
+                let start = center.saturating_sub(20).max(1);
+                let end = (center + 20).min(total);
+                self.print_source_range(ctx, start, end, Some(center));
                 Ok(Flow::Loop)
             }
             DebugCommand::ListPrev => {
@@ -2101,6 +2233,7 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
                 log_message: b.log_message.clone(),
                 enabled: b.enabled,
                 hits: 0,
+                ignore: 0,
             })
             .collect();
         let active_fn_bps: Vec<FunctionBreakpoint> = function_breakpoints
@@ -2114,6 +2247,7 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
                 log_message: b.log_message.clone(),
                 enabled: b.enabled,
                 hits: 0,
+                ignore: 0,
             })
             .collect();
         let frontend = CliFrontend::new(
@@ -2280,8 +2414,35 @@ mod tests {
         );
         assert_eq!(parse_command("enable 3").unwrap(), DebugCommand::Enable(3));
         assert_eq!(parse_command("list -").unwrap(), DebugCommand::ListPrev);
+        assert_eq!(parse_command("ll").unwrap(), DebugCommand::LongList(None));
+        assert_eq!(
+            parse_command("ll 10").unwrap(),
+            DebugCommand::LongList(Some(10))
+        );
+        assert_eq!(parse_command("ls").unwrap(), DebugCommand::Locals);
+        assert_eq!(
+            parse_command("pp '(1 2)").unwrap(),
+            DebugCommand::PrettyPrint("'(1 2)".into())
+        );
+        assert_eq!(
+            parse_command("ignore 3 5").unwrap(),
+            DebugCommand::Ignore { id: 3, count: 5 }
+        );
+        assert_eq!(
+            parse_command("ignore 3").unwrap(),
+            DebugCommand::Ignore { id: 3, count: 0 }
+        );
+        assert_eq!(
+            parse_command("help break").unwrap(),
+            DebugCommand::Help(Some("break".into()))
+        );
+        assert_eq!(parse_command("help").unwrap(), DebugCommand::Help(None));
         assert!(parse_command("b 12abc").is_err());
         assert!(parse_command("condition").is_err());
+        assert!(parse_command("ignore").is_err());
+        assert!(parse_command("ignore 1 x").is_err());
+        assert!(parse_command("pp").is_err());
+        assert!(parse_command("ll 0").is_err());
     }
 
     #[test]
@@ -2292,6 +2453,10 @@ mod tests {
         );
         assert_eq!(hint_for_input("con").as_deref(), Some("tinue"));
         assert_eq!(hint_for_input("l").as_deref(), Some("ist [LINE|-]"));
+        assert_eq!(
+            hint_for_input("i").as_deref(),
+            Some("nfo breakpoints|locals|globals|frame|stack|display")
+        );
         assert_eq!(hint_for_input("info b").as_deref(), Some("reakpoints"));
         assert_eq!(
             hint_for_input("quit").as_deref(),

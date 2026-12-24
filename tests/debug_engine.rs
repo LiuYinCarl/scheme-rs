@@ -79,6 +79,7 @@ fn run_program(
             log_message: None,
             enabled: true,
             hits: 0,
+            ignore: 0,
         })
         .collect();
     let stops = Rc::new(RefCell::new(Vec::new()));
@@ -178,6 +179,7 @@ fn conditional_breakpoint() {
         log_message: None,
         enabled: true,
         hits: 0,
+        ignore: 0,
     }];
     let stops = Rc::new(RefCell::new(Vec::new()));
     let fe = ScriptFrontend {

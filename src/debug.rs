@@ -176,6 +176,8 @@ pub struct Breakpoint {
     pub log_message: Option<String>,
     pub enabled: bool,
     pub hits: u32,
+    /// Number of upcoming hits to skip (pdb-style `ignore`).
+    pub ignore: u32,
 }
 
 #[derive(Clone)]
@@ -187,6 +189,8 @@ pub struct FunctionBreakpoint {
     pub log_message: Option<String>,
     pub enabled: bool,
     pub hits: u32,
+    /// Number of upcoming hits to skip (pdb-style `ignore`).
+    pub ignore: u32,
 }
 
 #[derive(Clone)]
@@ -282,6 +286,7 @@ impl DebugSession {
         for bp in &mut bps {
             if let Some(prev) = old.iter().find(|b| b.id == bp.id) {
                 bp.hits = prev.hits;
+                bp.ignore = prev.ignore;
             }
         }
         drop(old);
@@ -297,6 +302,7 @@ impl DebugSession {
         for bp in &mut bps {
             if let Some(prev) = old.iter().find(|b| b.id == bp.id) {
                 bp.hits = prev.hits;
+                bp.ignore = prev.ignore;
             }
         }
         drop(old);
@@ -305,6 +311,24 @@ impl DebugSession {
 
     pub fn function_breakpoints_snapshot(&self) -> Vec<FunctionBreakpoint> {
         self.function_breakpoints.borrow().clone()
+    }
+
+    /// Set the ignore count of a line or function breakpoint. Returns false
+    /// when no breakpoint with that id exists.
+    pub fn set_ignore(&self, id: i64, count: u32) -> bool {
+        {
+            let mut bps = self.breakpoints.borrow_mut();
+            if let Some(bp) = bps.iter_mut().find(|b| b.id == id) {
+                bp.ignore = count;
+                return true;
+            }
+        }
+        let mut bps = self.function_breakpoints.borrow_mut();
+        if let Some(bp) = bps.iter_mut().find(|b| b.id == id) {
+            bp.ignore = count;
+            return true;
+        }
+        false
     }
 
     pub fn set_exception_filters(&self, filters: Vec<String>) {
@@ -416,7 +440,12 @@ impl DebugSession {
                 let mut bps = self.breakpoints.borrow_mut();
                 if let Some(bp) = bps.iter_mut().find(|b| b.id == cand.id) {
                     bp.hits = bp.hits.saturating_add(1);
-                    fired = hit_condition_met(bp.hits, cand.hit_condition.as_deref());
+                    if bp.ignore > 0 {
+                        bp.ignore -= 1;
+                        fired = false;
+                    } else {
+                        fired = hit_condition_met(bp.hits, cand.hit_condition.as_deref());
+                    }
                 }
             }
             if !fired {
@@ -732,7 +761,12 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
             let mut bps = session.function_breakpoints.borrow_mut();
             if let Some(bp) = bps.iter_mut().find(|b| b.id == cand.id) {
                 bp.hits = bp.hits.saturating_add(1);
-                fired = hit_condition_met(bp.hits, cand.hit_condition.as_deref());
+                if bp.ignore > 0 {
+                    bp.ignore -= 1;
+                    fired = false;
+                } else {
+                    fired = hit_condition_met(bp.hits, cand.hit_condition.as_deref());
+                }
             }
         }
         if !fired {

@@ -93,8 +93,9 @@ The standalone `scheme-rs-dap` program has two modes:
   commands (`break LINE|NAME`, `tbreak`, `until`, `dprintf` logpoints,
   `condition`, `enable`/`disable`, `delete`, `info breakpoints|locals|globals|frame|stack|display`,
   `continue`, `next`, `step`, `finish`, `backtrace`, `frame`, `up`/`down`,
-  `locals`, `globals`, `print`/`eval`, structured `inspect`,
-  `display`/`undisplay`, `list`/`list -`, `where`, `run`, `quit`),
+  `locals`/`ls`, `globals`, `print`/`eval`, `pp` pretty-printing,
+  structured `inspect`, `ignore ID [COUNT]`, `display`/`undisplay`,
+  `list`/`longlist` (`l`/`ll`), `where`, `run`, `quit`, `help [COMMAND]`),
   conditional and function breakpoints, breakpoint line sliding to the next
   executable line, and a bare Scheme expression evaluated in the selected
   frame. It uses rustyline with command completion, inline hints,

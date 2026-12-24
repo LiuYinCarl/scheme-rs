@@ -614,6 +614,7 @@ impl ServerState {
                     log_message: b.log_message.clone(),
                     enabled: true,
                     hits: 0,
+                    ignore: 0,
                 })
             })
             .collect();
@@ -633,6 +634,7 @@ impl ServerState {
                 log_message: b.log_message.clone(),
                 enabled: true,
                 hits: 0,
+                ignore: 0,
             })
             .collect();
         bps.sort_by_key(|b| b.id);
