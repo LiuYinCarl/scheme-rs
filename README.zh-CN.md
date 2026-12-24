@@ -69,7 +69,8 @@ asciinema + agg；见 `scripts/demos/*.demo`）。如何重新录制或新增演
 ## 用法
 
 ```
-cargo build
+cargo build                     # 同时编译 scheme-rs 和 scheme-rs-dap（输出到 target/debug/）
+cargo build --release           # 同上，优化版（输出到 target/release/）
 cargo run -- path/to/file.scm   # 运行文件
 cargo run -- --r6rs file.sls    # R6RS 模式（.sls/.r6rs 自动启用；也可用 #!r6rs）
 cargo run                        # REPL（语法高亮默认开启，--no-highlight 关闭）
@@ -78,6 +79,7 @@ cargo test                       # 单元 + 集成测试（必须全绿）
 ./target/debug/scheme-rs-dap program.scm   # 独立交互式调试器
 ./target/debug/scheme-rs-dap               # DAP 适配器（stdio，编辑器/IDE 使用）
 
+make build-debugger                        # 编译 debug 版：target/debug/scheme-rs-dap
 make debugger                              # 编译 release 版：target/release/scheme-rs-dap
 make run-debug FILE=path/to/program.scm    # 交互式调试器（release）
 make dap                                   # DAP 适配器（stdio，release）

@@ -2,6 +2,15 @@
 name = "scheme-rs"
 version = "0.2.1"
 edition = "2021"
+default-run = "scheme-rs"
+
+[[bin]]
+name = "scheme-rs"
+path = "src/main.rs"
+
+[[bin]]
+name = "scheme-rs-dap"
+path = "src/bin/scheme-rs-dap.rs"
 
 [dependencies]
 num-bigint = "0.4"

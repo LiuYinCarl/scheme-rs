@@ -69,7 +69,8 @@ Details: [docs/testing.md](docs/testing.md) (test system and full results),
 ## Usage
 
 ```
-cargo build
+cargo build                     # builds both scheme-rs and scheme-rs-dap (target/debug/)
+cargo build --release           # same, optimized (target/release/)
 cargo run -- path/to/file.scm   # run a file
 cargo run -- --r6rs file.sls    # run in R6RS mode (.sls/.r6rs auto-detect; #!r6rs too)
 cargo run                        # REPL (syntax highlighting on by default, --no-highlight to disable)
@@ -78,6 +79,7 @@ cargo test                       # unit + integration tests (must be green)
 ./target/debug/scheme-rs-dap program.scm   # standalone interactive debugger
 ./target/debug/scheme-rs-dap               # DAP adapter on stdio (editors/IDEs)
 
+make build-debugger                        # debug build: target/debug/scheme-rs-dap
 make debugger                              # release build: target/release/scheme-rs-dap
 make run-debug FILE=path/to/program.scm    # interactive debugger (release)
 make dap                                   # DAP adapter on stdio (release)
