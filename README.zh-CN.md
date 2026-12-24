@@ -90,17 +90,22 @@ make dap                                   # DAP 适配器（stdio，release）
 独立程序 `scheme-rs-dap` 有两种模式：
 
 - **交互式终端调试器**（`scheme-rs-dap program.scm`）：常见命令
-  （`break`、`delete`、`info breakpoints`、`continue`、`next`、`step`、
-  `finish`、`backtrace`、`frame`、`locals`、`globals`、`print`/`eval`、
-  `inspect`、`list`、`where`、`run`、`quit`）、条件断点，以及在选中帧环境
-  中直接输入 Scheme 表达式求值。使用 rustyline 提供命令补全、行内提示、
-  语法高亮、多行输入和持久化历史（与 scheme-rs REPL 体验一致；
-  `--no-hint`/`--no-highlight` 可关闭装饰）。
+  （`break`、`tbreak`、`until`、`dprintf` 日志点、`delete`、
+  `info breakpoints|locals|globals|frame|stack|display`、`continue`、
+  `next`、`step`、`finish`、`backtrace`、`frame`、`up`/`down`、`locals`、
+  `globals`、`print`/`eval`、`inspect`、`display`/`undisplay`、`list`、
+  `where`、`run`、`quit`）、条件断点，以及在选中帧环境中直接输入 Scheme
+  表达式求值。使用 rustyline 提供命令补全、行内提示、语法高亮、多行输入
+  和持久化历史（与 scheme-rs REPL 体验一致；`--no-hint`/`--no-highlight`
+  可关闭装饰）。TTY 下栈帧、源码列表和变量输出带颜色（`--no-color` 或
+  `NO_COLOR` 关闭）。
 - **DAP 适配器**（`scheme-rs-dap` / `scheme-rs-dap --stdio`）：通过 stdio
   使用 Debug Adapter Protocol，供编辑器/IDE 接入。支持 launch、行断点/
-  条件断点/命中次数断点、异常断点、单步（`next`/`stepIn`/`stepOut`）、
-  pause、带源码位置的调用栈、scopes/locals/globals、值展开、帧内求值、
-  setVariable 与输出事件。单线程模型（thread id 为 `1`）。
+  条件断点/命中次数断点、日志点（`logMessage`，`{expr}` 插值）、异常断点
+  （`uncaught`；`all` 也会停在被 Scheme `guard` 捕获的错误上）、单步
+  （`next`/`stepIn`/`stepOut`）、pause、带源码位置的调用栈、scopes/
+  locals/globals、值展开（pair/vector/bytevector/record/hashtable）、
+  帧内求值、setVariable、补全与输出事件。单线程模型（thread id 为 `1`）。
 
 Lisp 系调试器调研与完整设计见 [docs/dap-debugger.md](docs/dap-debugger.md)。
 

@@ -160,15 +160,20 @@ scheme-rs-dap program.scm   # 交互式终端调试器：停住后可输入命�
 scheme-rs-dap               # DAP 适配器（stdio），供编辑器/IDE 接入
 ```
 
-终端命令：`break LINE [if EXPR]`、`delete [ID|LINE]`、
-`info breakpoints`、`continue`、`next`、`step`、`finish`、`backtrace`、
-`frame N`、`locals`、`globals`、`print EXPR`、`eval EXPR`、`inspect EXPR`、
-`list [LINE]`、`where`、`run`、`quit`、`help`。支持命令补全、行内提示、
-语法高亮、多行输入与历史（`--no-hint`/`--no-highlight` 关闭）。
+终端命令：`break LINE [if EXPR]`、`tbreak LINE [if EXPR]`（一次性临时断点）、
+`until [LINE]`、`dprintf LINE FMT`（不停止的日志点，`{EXPR}` 插值）、
+`delete [ID|LINE]`、`info breakpoints|locals|globals|frame|stack|display`、
+`continue`、`next`、`step`、`finish`、`backtrace`、`frame N`、`up`/`down`、
+`locals`、`globals`、`print EXPR`、`eval EXPR`、`inspect EXPR`、
+`display EXPR` / `undisplay [N]`（每次停住自动打印）、`list [LINE]`、
+`where`、`run`、`quit`、`help`。支持命令补全、行内提示、语法高亮、
+多行输入与历史（`--no-hint`/`--no-highlight` 关闭）；TTY 下输出（调用栈、
+源码、变量等）带颜色，`--no-color` 或环境变量 `NO_COLOR` 关闭。
 
-DAP 支持行/条件/命中次数断点、异常断点、单步、pause、stackTrace、
-scopes/variables、evaluate、setVariable 与 output 事件。完整调研、
-设计和协议映射见 [dap-debugger.md](dap-debugger.md)。
+DAP 支持行/条件/命中次数断点、日志点、异常断点（`uncaught`；`all` 含
+Scheme `guard` 捕获的错误）、单步、pause、stackTrace、scopes/variables
+（含 record/hashtable 展开）、evaluate、setVariable、completions 与
+output 事件。完整调研、设计和协议映射见 [dap-debugger.md](dap-debugger.md)。
 
 ## 杂项
 

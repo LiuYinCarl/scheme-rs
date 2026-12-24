@@ -110,3 +110,39 @@ fn cli_finish_and_exception() {
     );
     assert!(err.contains("Error:"), "err: {}", err);
 }
+
+#[test]
+fn cli_dprintf_logpoint_and_new_navigation() {
+    let path = temp_program(
+        "dprintf",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    // dprintf logs at every hit without stopping; program runs to completion.
+    let (code, out, err) = run_cli(&path, "dprintf 2 x={x} sum={(+ x 10)}\nc\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("[log] x=5 sum=15"), "out: {}", out);
+    assert!(out.contains("[log] x=6 sum=16"), "out: {}", out);
+    assert!(out.contains("Program exited normally."), "out: {}", out);
+
+    // tbreak is removed after its first hit.
+    let (code, out, err) = run_cli(&path, "tbreak 2\nc\ninfo b\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Temporary breakpoint 1 hit."), "out: {}", out);
+    assert!(out.contains("No breakpoints."), "out: {}", out);
+
+    // until LINE uses a temporary breakpoint and continues.
+    let (code, out, err) = run_cli(&path, "until 4\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Temporary breakpoint 1 hit."), "out: {}", out);
+
+    // display auto-prints at subsequent stops; up/down navigate; undisplay removes.
+    let (code, out, err) = run_cli(
+        &path,
+        "b 2\nc\nup\nwhere\ndown\ndisplay x\nc\nundisplay 1\nq\n",
+    );
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("1: x = 5"), "out: {}", out);
+    assert_eq!(out.matches("1: x = 6").count(), 1, "out: {}", out);
+    assert!(out.contains("#1 add1 at"), "out: {}", out);
+    assert!(out.contains("Deleted display 1."), "out: {}", out);
+}

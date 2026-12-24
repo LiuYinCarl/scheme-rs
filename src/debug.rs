@@ -29,7 +29,7 @@ use crate::eval::{Cont, Machine};
 use crate::printer::write_to_string;
 use crate::reader::{self, ReadOptions};
 use crate::source_map::{SourceMap, SourceSpan};
-use crate::value::{display_name, list_to_vec, Value};
+use crate::value::{display_name, list_to_vec, sym_str, Sym, Value};
 
 /// Sentinel error used to unwind evaluation when the debugger is asked to
 /// terminate (DAP disconnect/terminate, CLI quit).
@@ -149,6 +149,9 @@ pub enum ResumeAction {
 
 pub trait DebugFrontend {
     fn on_stop(&mut self, ctx: &mut StopContext, reason: StopReason) -> ResumeAction;
+    /// Optional textual output initiated by the engine (currently DAP/CLI
+    /// logpoints). Frontends decide how to present it; the default discards.
+    fn on_output(&mut self, _text: &str) {}
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +171,9 @@ pub struct Breakpoint {
     pub line: u32,
     pub condition: Option<String>,
     pub hit_condition: Option<String>,
+    /// DAP logpoint / GDB dprintf message. When set, a hit prints the
+    /// interpolated message instead of stopping.
+    pub log_message: Option<String>,
     pub hits: u32,
 }
 
@@ -343,30 +349,52 @@ impl DebugSession {
         }
         let line = span.start_line;
         let file: &str = &span.file;
-        let candidates: Vec<(i64, Option<String>, Option<String>)> = self
+        struct Candidate {
+            id: i64,
+            condition: Option<String>,
+            hit_condition: Option<String>,
+            log_message: Option<String>,
+        }
+        let candidates: Vec<Candidate> = self
             .breakpoints
             .borrow()
             .iter()
             .filter(|b| b.line == line && b.file == file)
-            .map(|b| (b.id, b.condition.clone(), b.hit_condition.clone()))
+            .map(|b| Candidate {
+                id: b.id,
+                condition: b.condition.clone(),
+                hit_condition: b.hit_condition.clone(),
+                log_message: b.log_message.clone(),
+            })
             .collect();
         if candidates.is_empty() {
             return None;
         }
         let mut hit_ids = Vec::new();
-        for (id, cond, hit_cond) in candidates {
-            if let Some(c) = cond {
+        for cand in candidates {
+            if let Some(c) = cand.condition {
                 match eval_condition(&c, env, self.dialect) {
                     Ok(v) if v.is_truthy() => {}
                     _ => continue,
                 }
             }
-            let mut bps = self.breakpoints.borrow_mut();
-            if let Some(bp) = bps.iter_mut().find(|b| b.id == id) {
-                bp.hits = bp.hits.saturating_add(1);
-                if hit_condition_met(bp.hits, hit_cond.as_deref()) {
-                    hit_ids.push(id);
+            let mut fired = false;
+            {
+                let mut bps = self.breakpoints.borrow_mut();
+                if let Some(bp) = bps.iter_mut().find(|b| b.id == cand.id) {
+                    bp.hits = bp.hits.saturating_add(1);
+                    fired = hit_condition_met(bp.hits, cand.hit_condition.as_deref());
                 }
+            }
+            if !fired {
+                continue;
+            }
+            match cand.log_message {
+                Some(msg) => {
+                    let rendered = interpolate_log_message(&msg, env, self.dialect);
+                    self.frontend.borrow_mut().on_output(&rendered);
+                }
+                None => hit_ids.push(cand.id),
             }
         }
         if hit_ids.is_empty() {
@@ -416,6 +444,45 @@ fn eval_condition(cond: &str, env: &Rc<Env>, dialect: Dialect) -> Result<Value, 
         return Err("empty condition".into());
     }
     with_suppressed(|| crate::eval::eval_program(forms, env))
+}
+
+/// Expand `{expr}` placeholders in a logpoint message (like VS Code
+/// logpoints / LLDB's `--auto-continue` with a printf). `{{`/`}}` escape
+/// literal braces.
+fn interpolate_log_message(msg: &str, env: &Rc<Env>, dialect: Dialect) -> String {
+    let chars: Vec<char> = msg.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '{' {
+            if i + 1 < chars.len() && chars[i + 1] == '{' {
+                out.push('{');
+                i += 2;
+                continue;
+            }
+            if let Some(off) = chars[i + 1..].iter().position(|&c| c == '}') {
+                let end = i + 1 + off;
+                let expr: String = chars[i + 1..end].iter().collect();
+                let text = match eval_condition(&expr, env, dialect) {
+                    Ok(v) => write_to_string(&v),
+                    Err(e) => format!("<error: {}>", e),
+                };
+                out.push_str(&text);
+                i = end + 1;
+                continue;
+            }
+        } else if chars[i] == '}' && i + 1 < chars.len() && chars[i + 1] == '}' {
+            out.push('}');
+            i += 2;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -600,7 +667,7 @@ pub fn on_closure_enter(m: &Machine) {
 
 /// Called on an uncaught evaluator error. Returns `true` if the frontend
 /// asked to abort (quit/terminate) instead of continuing to the error exit.
-pub fn on_exception(m: &Machine, err: &str) -> bool {
+pub fn on_exception(m: &Machine, err: &str, unhandled: bool) -> bool {
     let Some(session) = active_session() else {
         return false;
     };
@@ -609,7 +676,13 @@ pub fn on_exception(m: &Machine, err: &str) -> bool {
     }
     let want = {
         let filters = session.exception_filters.borrow();
-        filters.iter().any(|f| f == "uncaught" || f == "all")
+        if unhandled {
+            // "all" already had its chance before the condition handler ran;
+            // avoid stopping twice when both filters are selected.
+            filters.iter().any(|f| f == "uncaught") && !filters.iter().any(|f| f == "all")
+        } else {
+            filters.iter().any(|f| f == "all")
+        }
     };
     if !want {
         return false;
@@ -907,6 +980,31 @@ impl StopContext {
                     out.push(self.variable_from_value(format!("[{}]", i), &val));
                 }
             }
+            Value::Values(vals) => {
+                for (i, item) in vals.iter().take(1000).enumerate() {
+                    out.push(self.variable_from_value(format!("[{}]", i), item));
+                }
+            }
+            Value::Record(rec) => {
+                let rtd = rec.rtd.borrow().clone();
+                let mut names = Vec::new();
+                collect_field_names(&rtd, &mut names);
+                let fields: Vec<Value> = rec.fields.borrow().clone();
+                for (i, field) in fields.iter().enumerate() {
+                    let name = names
+                        .get(i)
+                        .map(|s| sym_str(*s))
+                        .unwrap_or_else(|| format!("[{}]", i));
+                    out.push(self.variable_from_value(name, field));
+                }
+            }
+            Value::Hashtable(ht) => {
+                let entries: Vec<(Value, Value)> = ht.entries.borrow().clone();
+                for (i, (k, v)) in entries.iter().enumerate().take(1000) {
+                    let key = preview(k);
+                    out.push(self.variable_from_value(format!("[{}] {}", i, key), v));
+                }
+            }
             _ => {}
         }
         out
@@ -963,6 +1061,35 @@ impl StopContext {
     pub fn value_ref(&self, v: Value) -> (String, Option<String>, i32) {
         let ref_id = self.alloc_value(v.clone());
         (preview(&v), Some(type_name(&v)), ref_id)
+    }
+
+    /// Completion candidates visible at `frame` (or the root environment)
+    /// whose name starts with `prefix`. Used by DAP `completions`.
+    pub fn completion_candidates(&self, frame: Option<usize>, prefix: &str) -> Vec<String> {
+        let env = frame
+            .and_then(|id| self.frame(id))
+            .map(|f| f.env.clone())
+            .unwrap_or_else(|| self.session.root_env.clone());
+        let mut out = HashSet::new();
+        let mut cur = Some(env);
+        while let Some(e) = cur {
+            for s in e.vars.borrow().keys() {
+                let name = display_name(*s);
+                if name.starts_with(prefix) {
+                    out.insert(name);
+                }
+            }
+            cur = e.parent.clone();
+        }
+        for kw in crate::env::KEYWORDS {
+            if kw.starts_with(prefix) {
+                out.insert((*kw).to_string());
+            }
+        }
+        let mut v: Vec<String> = out.into_iter().collect();
+        v.sort();
+        v.truncate(200);
+        v
     }
 }
 
@@ -1098,18 +1225,49 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
             b[i] = n;
             Ok(())
         }
+        Value::Record(rec) => {
+            let rtd = rec.rtd.borrow().clone();
+            let mut names = Vec::new();
+            collect_field_names(&rtd, &mut names);
+            let i = idx.or_else(|| names.iter().position(|s| sym_str(*s) == name));
+            let Some(i) = i else {
+                return Err(format!("unknown field: {}", name));
+            };
+            let mut fields = rec.fields.borrow_mut();
+            if i >= fields.len() {
+                return Err(format!("index out of range: {}", name));
+            }
+            fields[i] = new_val;
+            Ok(())
+        }
         _ => Err("value has no expandable children".into()),
     }
 }
 
 pub fn is_expandable(v: &Value) -> bool {
-    matches!(v, Value::Pair(_) | Value::Vector(_) | Value::Bytevector(_))
+    matches!(
+        v,
+        Value::Pair(_)
+            | Value::Vector(_)
+            | Value::Bytevector(_)
+            | Value::Values(_)
+            | Value::Record(_)
+            | Value::Hashtable(_)
+    )
+}
+
+fn collect_field_names(rtd: &Rc<crate::records::RecordType>, out: &mut Vec<Sym>) {
+    if let Some(parent) = &rtd.parent {
+        collect_field_names(parent, out);
+    }
+    out.extend(rtd.fields.iter().copied());
 }
 
 fn indexed_len(v: &Value) -> Option<usize> {
     match v {
         Value::Vector(vec) => Some(vec.borrow().len()),
         Value::Bytevector(b) => Some(b.borrow().len()),
+        Value::Values(vals) => Some(vals.len()),
         Value::Pair(_) => list_to_vec(v).map(|(items, tail)| {
             let extra = if tail.is_nil() { 0 } else { 1 };
             items.len() + extra

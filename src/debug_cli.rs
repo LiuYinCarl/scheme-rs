@@ -83,10 +83,40 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "continue until the current procedure returns to its caller",
     },
     CmdSpec {
+        name: "until",
+        aliases: &["adv"],
+        args: "[LINE]",
+        desc: "run until LINE (temporary breakpoint), or return from frame with no LINE",
+    },
+    CmdSpec {
+        name: "up",
+        aliases: &["u"],
+        args: "",
+        desc: "select the caller frame (frame N+1)",
+    },
+    CmdSpec {
+        name: "down",
+        aliases: &["dn"],
+        args: "",
+        desc: "select the callee frame (frame N-1)",
+    },
+    CmdSpec {
         name: "break",
         aliases: &["b"],
         args: "LINE [if EXPR]",
         desc: "set a (conditional) breakpoint at source line LINE",
+    },
+    CmdSpec {
+        name: "tbreak",
+        aliases: &["tb"],
+        args: "LINE [if EXPR]",
+        desc: "temporary breakpoint: removed after its first hit",
+    },
+    CmdSpec {
+        name: "dprintf",
+        aliases: &["dp"],
+        args: "LINE FMT",
+        desc: "print FMT at LINE without stopping ({EXPR} interpolation)",
     },
     CmdSpec {
         name: "delete",
@@ -97,8 +127,8 @@ pub const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "info",
         aliases: &["i"],
-        args: "breakpoints",
-        desc: "list breakpoints",
+        args: "breakpoints|locals|globals|frame|stack|display",
+        desc: "show breakpoints, locals, globals, frame, stack or displays",
     },
     CmdSpec {
         name: "backtrace",
@@ -143,6 +173,18 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "evaluate and display EXPR (same as print, explicit form)",
     },
     CmdSpec {
+        name: "display",
+        aliases: &["disp"],
+        args: "EXPR",
+        desc: "evaluate EXPR and show it at every stop",
+    },
+    CmdSpec {
+        name: "undisplay",
+        aliases: &["undisp"],
+        args: "[N]",
+        desc: "remove display expression N, or all with no argument",
+    },
+    CmdSpec {
         name: "list",
         aliases: &["li"],
         args: "[LINE]",
@@ -179,12 +221,24 @@ pub enum DebugCommand {
     Next,
     StepIn,
     Finish,
+    Until(Option<u32>),
+    Up,
+    Down,
     Break {
         line: u32,
         condition: Option<String>,
     },
+    TBreak {
+        line: u32,
+        condition: Option<String>,
+    },
+    Dprintf {
+        line: u32,
+        format: String,
+    },
     Delete(Option<String>),
     InfoBreakpoints,
+    InfoDisplay,
     Backtrace,
     Frame(usize),
     Locals,
@@ -192,6 +246,8 @@ pub enum DebugCommand {
     Print(String),
     Eval(String),
     Inspect(String),
+    Display(String),
+    Undisplay(Option<i64>),
     List(Option<u32>),
     Where,
     Run,
@@ -217,30 +273,52 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         "n" | "next" => Ok(DebugCommand::Next),
         "s" | "step" => Ok(DebugCommand::StepIn),
         "o" | "finish" => Ok(DebugCommand::Finish),
-        "b" | "break" => {
+        "adv" | "until" => {
             if rest.is_empty() {
-                return Err("break: expected LINE [if EXPR]".into());
+                Ok(DebugCommand::Until(None))
+            } else {
+                let line_no: u32 = rest
+                    .parse()
+                    .map_err(|_| format!("until: invalid line number: {}", rest))?;
+                Ok(DebugCommand::Until(Some(line_no)))
             }
-            // Split off a trailing `if EXPR` (case-insensitive keyword).
-            let lower = rest.to_ascii_lowercase();
-            let mut line_part = rest;
-            let mut condition = None;
-            if let Some(idx) = find_if_keyword(&lower) {
-                line_part = rest[..idx].trim();
-                condition = Some(rest[idx + 2..].trim().to_string());
-            }
-            let line_no: u32 = line_part
-                .parse()
-                .map_err(|_| format!("break: invalid line number: {}", line_part))?;
-            if line_no == 0 {
-                return Err("break: line numbers start at 1".into());
-            }
-            if condition.as_deref() == Some("") {
-                return Err("break: missing condition after if".into());
-            }
+        }
+        "u" | "up" => Ok(DebugCommand::Up),
+        "dn" | "down" => Ok(DebugCommand::Down),
+        "b" | "break" => {
+            let (line_no, condition) = parse_break_args("break", rest)?;
             Ok(DebugCommand::Break {
                 line: line_no,
                 condition,
+            })
+        }
+        "tb" | "tbreak" => {
+            let (line_no, condition) = parse_break_args("tbreak", rest)?;
+            Ok(DebugCommand::TBreak {
+                line: line_no,
+                condition,
+            })
+        }
+        "dp" | "dprintf" => {
+            if rest.is_empty() {
+                return Err("dprintf: expected LINE FMT".into());
+            }
+            let (line_part, fmt) = match rest.split_once(char::is_whitespace) {
+                Some((l, f)) => (l, f.trim()),
+                None => (rest, ""),
+            };
+            let line_no: u32 = line_part
+                .parse()
+                .map_err(|_| format!("dprintf: invalid line number: {}", line_part))?;
+            if line_no == 0 {
+                return Err("dprintf: line numbers start at 1".into());
+            }
+            if fmt.is_empty() {
+                return Err("dprintf: expected a format string".into());
+            }
+            Ok(DebugCommand::Dprintf {
+                line: line_no,
+                format: fmt.to_string(),
             })
         }
         "d" | "delete" => Ok(DebugCommand::Delete(if rest.is_empty() {
@@ -250,15 +328,16 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         })),
         "i" | "info" => {
             let sub = rest.to_ascii_lowercase();
-            if sub.is_empty()
-                || sub == "break"
-                || sub == "b"
-                || sub == "breakpoints"
-                || sub == "breakpoint"
-            {
-                Ok(DebugCommand::InfoBreakpoints)
-            } else {
-                Err(format!("info: unknown topic: {}", rest))
+            match sub.as_str() {
+                "" | "break" | "b" | "breakpoints" | "breakpoint" => {
+                    Ok(DebugCommand::InfoBreakpoints)
+                }
+                "display" | "displays" | "disp" => Ok(DebugCommand::InfoDisplay),
+                "locals" | "lo" | "local" => Ok(DebugCommand::Locals),
+                "globals" | "g" | "global" => Ok(DebugCommand::Globals),
+                "frame" | "where" => Ok(DebugCommand::Where),
+                "stack" | "backtrace" | "bt" => Ok(DebugCommand::Backtrace),
+                _ => Err(format!("info: unknown topic: {}", rest)),
             }
         }
         "bt" | "backtrace" => Ok(DebugCommand::Backtrace),
@@ -291,6 +370,23 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::Inspect(rest.to_string()))
             }
         }
+        "disp" | "display" => {
+            if rest.is_empty() {
+                Err("display: expected an expression".into())
+            } else {
+                Ok(DebugCommand::Display(rest.to_string()))
+            }
+        }
+        "undisp" | "undisplay" => {
+            if rest.is_empty() {
+                Ok(DebugCommand::Undisplay(None))
+            } else {
+                let id: i64 = rest
+                    .parse()
+                    .map_err(|_| format!("undisplay: invalid display number: {}", rest))?;
+                Ok(DebugCommand::Undisplay(Some(id)))
+            }
+        }
         "li" | "list" => {
             if rest.is_empty() {
                 Ok(DebugCommand::List(None))
@@ -306,6 +402,29 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         "q" | "quit" => Ok(DebugCommand::Quit),
         _ => Ok(DebugCommand::Expr(trimmed.to_string())),
     }
+}
+
+fn parse_break_args(cmd: &str, rest: &str) -> Result<(u32, Option<String>), String> {
+    if rest.is_empty() {
+        return Err(format!("{}: expected LINE [if EXPR]", cmd));
+    }
+    let lower = rest.to_ascii_lowercase();
+    let mut line_part = rest;
+    let mut condition = None;
+    if let Some(idx) = find_if_keyword(&lower) {
+        line_part = rest[..idx].trim();
+        condition = Some(rest[idx + 2..].trim().to_string());
+    }
+    let line_no: u32 = line_part
+        .parse()
+        .map_err(|_| format!("{}: invalid line number: {}", cmd, line_part))?;
+    if line_no == 0 {
+        return Err(format!("{}: line numbers start at 1", cmd));
+    }
+    if condition.as_deref() == Some("") {
+        return Err(format!("{}: missing condition after if", cmd));
+    }
+    Ok((line_no, condition))
 }
 
 /// Find whitespace-delimited `if` after the line number in a break command.
@@ -353,6 +472,15 @@ pub fn scheme_completion_words(env: Option<&Rc<Env>>) -> Vec<String> {
     v
 }
 
+const INFO_TOPICS: &[&str] = &[
+    "breakpoints",
+    "locals",
+    "globals",
+    "frame",
+    "stack",
+    "display",
+];
+
 pub fn hint_for_input(line: &str) -> Option<String> {
     if line.trim().is_empty() || line.contains('\n') {
         return None;
@@ -363,10 +491,15 @@ pub fn hint_for_input(line: &str) -> Option<String> {
         let rest_trim = rest.trim_start();
         if matches!(first.strip_prefix(':').unwrap_or(first), "info" | "i")
             && !rest_trim.contains(char::is_whitespace)
-            && "breakpoints".starts_with(rest_trim)
             && rest_trim != "breakpoints"
         {
-            return Some("breakpoints"[rest_trim.len()..].to_string());
+            for topic in INFO_TOPICS {
+                if let Some(rem) = topic.strip_prefix(rest_trim) {
+                    if !rem.is_empty() {
+                        return Some(rem.to_string());
+                    }
+                }
+            }
         }
         return None;
     }
@@ -417,9 +550,10 @@ pub fn completions_for(line: &str, pos: usize, env: Option<&Rc<Env>>) -> (usize,
             }
         }
     } else if matches!(first_word.as_str(), "info" | "i") && before.trim() == first_word {
-        let word = "breakpoints";
-        if word.starts_with(prefix) && word != prefix {
-            out.push(word.to_string());
+        for word in INFO_TOPICS {
+            if word.starts_with(prefix) && *word != prefix {
+                out.push((*word).to_string());
+            }
         }
     }
     for w in scheme_completion_words(env) {
@@ -634,6 +768,37 @@ impl Helper for DebugHelper {}
 // ---------------------------------------------------------------------------
 // Frontend
 
+#[derive(Clone, Copy)]
+struct Colors(bool);
+
+impl Colors {
+    fn paint(&self, code: &str, s: &str) -> String {
+        if self.0 {
+            format!("\x1b[{}m{}\x1b[0m", code, s)
+        } else {
+            s.to_string()
+        }
+    }
+    fn cyan(&self, s: &str) -> String {
+        self.paint("36", s)
+    }
+    fn green(&self, s: &str) -> String {
+        self.paint("32", s)
+    }
+    fn yellow(&self, s: &str) -> String {
+        self.paint("33", s)
+    }
+    fn red(&self, s: &str) -> String {
+        self.paint("31", s)
+    }
+    fn dim(&self, s: &str) -> String {
+        self.paint("90", s)
+    }
+    fn bold_cyan(&self, s: &str) -> String {
+        self.paint("1;36", s)
+    }
+}
+
 struct CliFrontend {
     file: String,
     source_lines: Vec<String>,
@@ -645,6 +810,10 @@ struct CliFrontend {
     editor: Option<Editor<DebugHelper, DefaultHistory>>,
     env_slot: Rc<RefCell<Option<Rc<Env>>>>,
     stop_no: usize,
+    colors: Colors,
+    temp_ids: HashSet<i64>,
+    displays: Vec<(i64, String)>,
+    next_display_id: i64,
 }
 
 enum Flow {
@@ -664,9 +833,13 @@ impl CliFrontend {
         restart: Rc<Cell<bool>>,
         highlight: bool,
         hint: bool,
+        color: bool,
     ) -> CliFrontend {
         let source_lines: Vec<String> = source.lines().map(|l| l.to_string()).collect();
         let env_slot: Rc<RefCell<Option<Rc<Env>>>> = Rc::new(RefCell::new(None));
+        let colors = Colors(
+            color && std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none(),
+        );
         let interactive = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let editor = if interactive {
             let mut ed: Editor<DebugHelper, DefaultHistory> = match Editor::new() {
@@ -680,6 +853,7 @@ impl CliFrontend {
                         next_id,
                         restart,
                         env_slot,
+                        colors,
                     )
                 }
             };
@@ -710,6 +884,10 @@ impl CliFrontend {
             editor,
             env_slot,
             stop_no: 0,
+            colors,
+            temp_ids: HashSet::new(),
+            displays: Vec::new(),
+            next_display_id: 1,
         }
     }
 
@@ -722,6 +900,7 @@ impl CliFrontend {
         next_id: Rc<Cell<i64>>,
         restart: Rc<Cell<bool>>,
         env_slot: Rc<RefCell<Option<Rc<Env>>>>,
+        colors: Colors,
     ) -> CliFrontend {
         CliFrontend {
             file,
@@ -734,6 +913,10 @@ impl CliFrontend {
             editor: None,
             env_slot,
             stop_no: 0,
+            colors,
+            temp_ids: HashSet::new(),
+            displays: Vec::new(),
+            next_display_id: 1,
         }
     }
 
@@ -749,7 +932,15 @@ impl CliFrontend {
             .map(|f| f.env.clone())
             .or_else(|| ctx.frames().first().map(|f| f.env.clone()));
         *self.env_slot.borrow_mut() = env;
-        let prompt = format!("(dbg {}) ", self.stop_no);
+        let prompt = if self.colors.0 {
+            format!(
+                "{} ",
+                self.colors
+                    .paint("1;32", &format!("(dbg {})", self.stop_no))
+            )
+        } else {
+            format!("(dbg {}) ", self.stop_no)
+        };
         if let Some(ed) = self.editor.as_mut() {
             match ed.readline(&prompt) {
                 Ok(line) => {
@@ -793,30 +984,115 @@ impl CliFrontend {
         };
         let span = frame.span.as_ref();
         let line = span.map(|s| s.start_line).unwrap_or(0);
-        println!("  {}", self.location_text(span));
+        println!("  {}", self.colors.cyan(&self.location_text(span)));
         if line > 0 {
             if let Some(text) = self.source_lines.get((line - 1) as usize) {
-                println!("  {}: {}", line, text);
+                let shown = if self.colors.0 {
+                    highlight_debug_line(text, None)
+                } else {
+                    text.to_string()
+                };
+                println!("  {}: {}", self.colors.green(&line.to_string()), shown);
             }
         }
         let expr = write_to_string(&ctx.current_expr);
         let short: String = expr.chars().take(160).collect();
-        println!("  current: {}", short);
+        println!("  {} {}", self.colors.dim("current:"), short);
+    }
+
+    fn print_display_value(&self, ctx: &StopContext, id: i64, expr: &str, frame: usize) {
+        let id_s = self.colors.yellow(&id.to_string());
+        let expr_s = self.colors.cyan(expr);
+        match ctx.evaluate_at(Some(frame), expr) {
+            Ok(v) => println!("{}: {} = {}", id_s, expr_s, write_to_string(&v)),
+            Err(e) => println!(
+                "{}: {} = {}",
+                id_s,
+                expr_s,
+                self.colors.red(&format!("<error: {}>", e))
+            ),
+        }
+    }
+
+    fn print_displays(&self, ctx: &StopContext) {
+        for (id, expr) in &self.displays {
+            self.print_display_value(ctx, *id, expr, self.selected);
+        }
+    }
+
+    fn add_breakpoint(
+        &mut self,
+        ctx: &StopContext,
+        line: u32,
+        condition: Option<String>,
+        log_message: Option<String>,
+        temporary: bool,
+    ) -> i64 {
+        if !self.line_starts.contains(&line) {
+            println!(
+                "{}",
+                self.colors.yellow(&format!(
+                    "warning: no expression starts at line {} (breakpoint may not be hit)",
+                    line
+                ))
+            );
+        }
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        self.breakpoints.borrow_mut().push(Breakpoint {
+            id,
+            file: self.file.clone(),
+            line,
+            condition,
+            hit_condition: None,
+            log_message,
+            hits: 0,
+        });
+        if temporary {
+            self.temp_ids.insert(id);
+        }
+        self.sync_breakpoints(ctx);
+        id
     }
 
     fn print_stop(&mut self, ctx: &StopContext, reason: &StopReason) {
         self.stop_no += 1;
         match reason {
-            StopReason::Entry => println!("Stopped at entry."),
+            StopReason::Entry => println!("{}", self.colors.bold_cyan("Stopped at entry.")),
             StopReason::Breakpoint(ids) => {
-                let ids: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
-                println!("Breakpoint {} hit.", ids.join(", "));
+                let temp_hit: Vec<i64> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| self.temp_ids.contains(id))
+                    .collect();
+                let text = if !temp_hit.is_empty() {
+                    let list: Vec<String> = temp_hit.iter().map(|i| i.to_string()).collect();
+                    format!("Temporary breakpoint {} hit.", list.join(", "))
+                } else {
+                    let list: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+                    format!("Breakpoint {} hit.", list.join(", "))
+                };
+                println!("{}", self.colors.yellow(&text));
+                if !temp_hit.is_empty() {
+                    for id in &temp_hit {
+                        self.temp_ids.remove(id);
+                    }
+                    self.breakpoints
+                        .borrow_mut()
+                        .retain(|b| !temp_hit.contains(&b.id));
+                    self.sync_breakpoints(ctx);
+                }
             }
-            StopReason::Step => println!("Stopped."),
-            StopReason::Pause => println!("Paused."),
-            StopReason::Exception(msg) => println!("Stopped on uncaught exception: {}", msg),
+            StopReason::Step => println!("{}", self.colors.bold_cyan("Stopped.")),
+            StopReason::Pause => println!("{}", self.colors.bold_cyan("Paused.")),
+            StopReason::Exception(msg) => println!(
+                "{}",
+                self.colors
+                    .red(&format!("Stopped on uncaught exception: {}", msg))
+            ),
         }
         self.show_current(ctx);
+        self.print_displays(ctx);
     }
 
     fn print_help(&self) {
@@ -834,8 +1110,8 @@ impl CliFrontend {
             };
             println!(
                 "  {:<18} {:<24} {}",
-                names,
-                format!("{}{}", spec.name, args),
+                self.colors.cyan(&names),
+                self.colors.dim(&format!("{}{}", spec.name, args)),
                 spec.desc
             );
         }
@@ -853,31 +1129,94 @@ impl CliFrontend {
                 Ok(Flow::Loop)
             }
             DebugCommand::Continue => {
-                println!("Continuing.");
+                println!("{}", self.colors.cyan("Continuing."));
                 Ok(Flow::Resume(ResumeAction::Continue))
             }
             DebugCommand::Next => Ok(Flow::Resume(ResumeAction::Next)),
             DebugCommand::StepIn => Ok(Flow::Resume(ResumeAction::StepIn)),
             DebugCommand::Finish => Ok(Flow::Resume(ResumeAction::StepOut)),
-            DebugCommand::Break { line, condition } => {
-                if !self.line_starts.contains(&line) {
+            DebugCommand::Until(line) => match line {
+                None => Ok(Flow::Resume(ResumeAction::StepOut)),
+                Some(line) => {
+                    let cur_line = ctx
+                        .frame(self.selected)
+                        .and_then(|f| f.span.as_ref())
+                        .map(|s| s.start_line);
+                    if cur_line == Some(line) {
+                        return Ok(Flow::Resume(ResumeAction::Next));
+                    }
+                    let id = self.add_breakpoint(ctx, line, None, None, true);
                     println!(
-                        "warning: no expression starts at line {} (breakpoint may not be hit)",
-                        line
+                        "{}",
+                        self.colors.yellow(&format!(
+                            "Temporary breakpoint {} at {}:{}",
+                            id, self.file, line
+                        ))
                     );
+                    Ok(Flow::Resume(ResumeAction::Continue))
                 }
-                let id = self.next_id.get();
-                self.next_id.set(id + 1);
-                self.breakpoints.borrow_mut().push(Breakpoint {
-                    id,
-                    file: self.file.clone(),
-                    line,
-                    condition,
-                    hit_condition: None,
-                    hits: 0,
-                });
-                self.sync_breakpoints(ctx);
-                println!("Breakpoint {} at {}:{}", id, self.file, line);
+            },
+            DebugCommand::Up => {
+                if self.selected + 1 >= ctx.frames().len() {
+                    println!("Already at outermost frame.");
+                } else {
+                    self.selected += 1;
+                    if let Some(f) = ctx.frame(self.selected) {
+                        println!(
+                            "Selected frame #{} ({})",
+                            self.selected,
+                            self.colors.cyan(&f.name)
+                        );
+                    }
+                    self.show_current(ctx);
+                }
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Down => {
+                if self.selected == 0 {
+                    println!("Already at innermost frame.");
+                } else {
+                    self.selected -= 1;
+                    if let Some(f) = ctx.frame(self.selected) {
+                        println!(
+                            "Selected frame #{} ({})",
+                            self.selected,
+                            self.colors.cyan(&f.name)
+                        );
+                    }
+                    self.show_current(ctx);
+                }
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Break { line, condition } => {
+                let id = self.add_breakpoint(ctx, line, condition, None, false);
+                println!(
+                    "{}",
+                    self.colors
+                        .yellow(&format!("Breakpoint {} at {}:{}", id, self.file, line))
+                );
+                Ok(Flow::Loop)
+            }
+            DebugCommand::TBreak { line, condition } => {
+                let id = self.add_breakpoint(ctx, line, condition, None, true);
+                println!(
+                    "{}",
+                    self.colors.yellow(&format!(
+                        "Temporary breakpoint {} at {}:{}",
+                        id, self.file, line
+                    ))
+                );
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Dprintf { line, format } => {
+                let id = self.add_breakpoint(ctx, line, None, Some(format.clone()), false);
+                println!(
+                    "{}",
+                    self.colors.yellow(&format!(
+                        "Logpoint {} at {}:{}: {}",
+                        id, self.file, line, format
+                    ))
+                );
                 Ok(Flow::Loop)
             }
             DebugCommand::Delete(arg) => {
@@ -887,6 +1226,7 @@ impl CliFrontend {
                         let n = bps.len();
                         bps.clear();
                         drop(bps);
+                        self.temp_ids.clear();
                         self.sync_breakpoints(ctx);
                         println!("Deleted {} breakpoint(s).", n);
                     }
@@ -906,6 +1246,8 @@ impl CliFrontend {
                             return Err(format!("delete: expected id or line, got: {}", s));
                         }
                         let removed = before - bps.len();
+                        let kept: HashSet<i64> = bps.iter().map(|b| b.id).collect();
+                        self.temp_ids.retain(|id| kept.contains(id));
                         drop(bps);
                         if removed > 0 {
                             self.sync_breakpoints(ctx);
@@ -933,29 +1275,81 @@ impl CliFrontend {
                             .as_deref()
                             .map(|h| format!(" hit{}", h))
                             .unwrap_or_default();
+                        let tail = b
+                            .log_message
+                            .as_deref()
+                            .map(|m| format!(" log={:?}", m))
+                            .unwrap_or_default();
                         println!(
-                            "{}: {}:{}{}{} (hits: {})",
-                            b.id, b.file, b.line, cond, hit, b.hits
+                            "{}: {}{} (hits: {})",
+                            self.colors.yellow(&b.id.to_string()),
+                            self.colors.cyan(&format!("{}:{}", b.file, b.line)),
+                            self.colors.dim(&format!("{}{}{}", cond, hit, tail)),
+                            self.colors.green(&b.hits.to_string())
                         );
+                    }
+                }
+                Ok(Flow::Loop)
+            }
+            DebugCommand::InfoDisplay => {
+                if self.displays.is_empty() {
+                    println!("No display expressions.");
+                } else {
+                    let items: Vec<String> = self
+                        .displays
+                        .iter()
+                        .map(|(id, expr)| {
+                            format!("{}: {}", self.colors.yellow(&id.to_string()), expr)
+                        })
+                        .collect();
+                    for item in items {
+                        println!("{}", item);
                     }
                 }
                 Ok(Flow::Loop)
             }
             DebugCommand::Backtrace => {
                 for (i, f) in ctx.frames().iter().enumerate() {
-                    let mark = if i == self.selected { "*" } else { " " };
+                    let selected = i == self.selected;
+                    let mark = if selected { "*" } else { " " };
+                    let idx = format!("#{:<2}", i);
+                    let name = if selected {
+                        self.colors.paint("1;36", &f.name)
+                    } else {
+                        self.colors.cyan(&f.name)
+                    };
                     let loc = match &f.span {
                         Some(s) => format!(" at {}:{}:{}", s.file, s.start_line, s.start_col),
                         None => String::new(),
                     };
-                    println!("{} #{:<2} {}{}", mark, i, f.name, loc);
+                    if selected {
+                        println!(
+                            "{} {} {}{}",
+                            self.colors.yellow(mark),
+                            self.colors.dim(&idx),
+                            name,
+                            self.colors.dim(&loc)
+                        );
+                    } else {
+                        println!(
+                            "{} {} {}{}",
+                            mark,
+                            self.colors.dim(&idx),
+                            name,
+                            self.colors.dim(&loc)
+                        );
+                    }
                 }
                 Ok(Flow::Loop)
             }
             DebugCommand::Frame(n) => {
                 if n < ctx.frames().len() {
                     self.selected = n;
-                    println!("Selected frame #{} ({})", n, ctx.frames()[n].name);
+                    println!(
+                        "Selected frame #{} ({})",
+                        n,
+                        self.colors.cyan(&ctx.frames()[n].name)
+                    );
                     self.show_current(ctx);
                 } else {
                     return Err(format!(
@@ -979,6 +1373,37 @@ impl CliFrontend {
                 println!("{}", write_to_string(&v));
                 Ok(Flow::Loop)
             }
+            DebugCommand::Display(expr) => {
+                let id = self.next_display_id;
+                self.next_display_id += 1;
+                self.displays.push((id, expr.clone()));
+                println!(
+                    "Display {}: {}",
+                    self.colors.yellow(&id.to_string()),
+                    self.colors.cyan(&expr)
+                );
+                self.print_display_value(ctx, id, &expr, self.selected);
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Undisplay(arg) => {
+                match arg {
+                    None => {
+                        let n = self.displays.len();
+                        self.displays.clear();
+                        println!("Deleted {} display expression(s).", n);
+                    }
+                    Some(id) => {
+                        let before = self.displays.len();
+                        self.displays.retain(|(i, _)| *i != id);
+                        if self.displays.len() < before {
+                            println!("Deleted display {}.", id);
+                        } else {
+                            println!("No matching display.");
+                        }
+                    }
+                }
+                Ok(Flow::Loop)
+            }
             DebugCommand::List(line) => {
                 let current_line = line.or_else(|| {
                     ctx.frame(self.selected)
@@ -989,6 +1414,9 @@ impl CliFrontend {
                     return Err("list: no current line; give LINE".into());
                 };
                 let total = self.source_lines.len() as u32;
+                if center == 0 || center > total {
+                    return Err(format!("list: line {} out of range 1..={}", center, total));
+                }
                 let start = center.saturating_sub(5).max(1);
                 let end = (center + 5).min(total);
                 for n in start..=end {
@@ -998,7 +1426,21 @@ impl CliFrontend {
                         .map(|s| s.as_str())
                         .unwrap_or("");
                     let mark = if n == center { ">" } else { " " };
-                    println!("{} {:4}: {}", mark, n, text);
+                    let shown = if self.colors.0 {
+                        highlight_debug_line(text, None)
+                    } else {
+                        text.to_string()
+                    };
+                    println!(
+                        "{} {}: {}",
+                        if n == center {
+                            self.colors.yellow(mark)
+                        } else {
+                            mark.to_string()
+                        },
+                        self.colors.green(&format!("{:4}", n)),
+                        shown
+                    );
                 }
                 Ok(Flow::Loop)
             }
@@ -1007,15 +1449,15 @@ impl CliFrontend {
                     println!(
                         "#{} {} at {}",
                         self.selected,
-                        f.name,
-                        self.location_text(f.span.as_ref())
+                        self.colors.cyan(&f.name),
+                        self.colors.cyan(&self.location_text(f.span.as_ref()))
                     );
                 }
                 Ok(Flow::Loop)
             }
             DebugCommand::Run => {
                 self.restart.set(true);
-                println!("Restarting program...");
+                println!("{}", self.colors.cyan("Restarting program..."));
                 Ok(Flow::Resume(ResumeAction::Abort))
             }
             DebugCommand::Quit => {
@@ -1052,17 +1494,34 @@ impl CliFrontend {
             return Ok(());
         }
         for v in vars {
-            println!("{} = {}", v.name, v.value);
+            println!(
+                "{} {} {}",
+                self.colors.cyan(&v.name),
+                self.colors.dim("="),
+                v.value
+            );
         }
         Ok(())
     }
 }
 
 impl DebugFrontend for CliFrontend {
+    fn on_output(&mut self, text: &str) {
+        print!("{}{}", self.colors.dim("[log] "), text);
+        if !text.ends_with('\n') {
+            println!();
+        }
+        let _ = std::io::stdout().flush();
+    }
+
     fn on_stop(&mut self, ctx: &mut StopContext, reason: StopReason) -> ResumeAction {
         self.selected = 0;
         self.print_stop(ctx, &reason);
-        println!("Type `help` for commands, `continue` to run, `quit` to exit.");
+        println!(
+            "{}",
+            self.colors
+                .dim("Type `help` for commands, `continue` to run, `quit` to exit.")
+        );
         loop {
             let Some(line) = self.readline(ctx) else {
                 self.save_history();
@@ -1094,7 +1553,7 @@ impl DebugFrontend for CliFrontend {
 // Entry point
 
 /// Run the interactive CLI debugger on `path`. Returns the process exit code.
-pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool) -> i32 {
+pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color: bool) -> i32 {
     let canonical = std::fs::canonicalize(path)
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| path.to_string());
@@ -1138,6 +1597,7 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool) -> i32
                 line: b.line,
                 condition: b.condition.clone(),
                 hit_condition: b.hit_condition.clone(),
+                log_message: b.log_message.clone(),
                 hits: 0,
             })
             .collect();
@@ -1151,6 +1611,7 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool) -> i32
             restart.clone(),
             highlight,
             hint,
+            color,
         );
         let session = Rc::new(DebugSession::new(
             spans,
@@ -1222,6 +1683,48 @@ mod tests {
         );
         assert!(parse_command("b").is_err());
         assert!(parse_command("f x").is_err());
+        assert_eq!(
+            parse_command("tb 4 if (> x 1)").unwrap(),
+            DebugCommand::TBreak {
+                line: 4,
+                condition: Some("(> x 1)".into())
+            }
+        );
+        assert_eq!(parse_command("up").unwrap(), DebugCommand::Up);
+        assert_eq!(parse_command("dn").unwrap(), DebugCommand::Down);
+        assert_eq!(
+            parse_command("until 9").unwrap(),
+            DebugCommand::Until(Some(9))
+        );
+        assert_eq!(parse_command("until").unwrap(), DebugCommand::Until(None));
+        assert_eq!(
+            parse_command("display (+ x 1)").unwrap(),
+            DebugCommand::Display("(+ x 1)".into())
+        );
+        assert_eq!(
+            parse_command("undisplay 2").unwrap(),
+            DebugCommand::Undisplay(Some(2))
+        );
+        assert_eq!(
+            parse_command("undisplay").unwrap(),
+            DebugCommand::Undisplay(None)
+        );
+        assert_eq!(
+            parse_command("dp 7 x={x}").unwrap(),
+            DebugCommand::Dprintf {
+                line: 7,
+                format: "x={x}".into()
+            }
+        );
+        assert_eq!(
+            parse_command("info display").unwrap(),
+            DebugCommand::InfoDisplay
+        );
+        assert_eq!(parse_command("info locals").unwrap(), DebugCommand::Locals);
+        assert_eq!(
+            parse_command("info stack").unwrap(),
+            DebugCommand::Backtrace
+        );
         // Arbitrary Unicode in a malformed break argument must not panic.
         assert!(parse_command("b 2 \u{00fc}").is_err());
         assert_eq!(
@@ -1275,5 +1778,15 @@ mod tests {
         assert!(s.contains("\x1b[90m; hi\x1b[0m"), "s: {:?}", s);
         let s = highlight_debug_line("\"abc\"", Some(&env));
         assert!(s.contains("\x1b[32m\"abc\"\x1b[0m"), "s: {:?}", s);
+    }
+
+    #[test]
+    fn colors_respect_toggle() {
+        let on = Colors(true);
+        assert!(on.cyan("x").contains("\x1b[36mx\x1b[0m"));
+        let off = Colors(false);
+        assert_eq!(off.cyan("x"), "x");
+        assert_eq!(off.yellow("y"), "y");
+        assert_eq!(off.dim("z"), "z");
     }
 }

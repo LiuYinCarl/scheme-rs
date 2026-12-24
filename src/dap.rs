@@ -118,6 +118,10 @@ enum InspectRequest {
         breakpoints: Vec<Breakpoint>,
         filters: Option<Vec<String>>,
     },
+    Completions {
+        prefix: String,
+        frame_id: Option<usize>,
+    },
 }
 
 enum WorkerCommand {
@@ -159,6 +163,13 @@ impl DebugFrontend for DapFrontend {
                 Err(_) => return ResumeAction::Abort,
             }
         }
+    }
+
+    fn on_output(&mut self, text: &str) {
+        let _ = self.event_tx.send(Event::Worker(WorkerEvent::Output {
+            category: "console".into(),
+            text: text.to_string(),
+        }));
     }
 }
 
@@ -277,6 +288,14 @@ fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String
             }
             ctx.session.set_breakpoints(breakpoints);
             Ok(Json::Null)
+        }
+        InspectRequest::Completions { prefix, frame_id } => {
+            let targets: Vec<Json> = ctx
+                .completion_candidates(frame_id, &prefix)
+                .into_iter()
+                .map(|w| json!({"label": w, "text": w, "type": "variable"}))
+                .collect();
+            Ok(json!({"targets": targets}))
         }
     }
 }
@@ -400,6 +419,7 @@ struct DapBp {
     line: u32,
     condition: Option<String>,
     hit_condition: Option<String>,
+    log_message: Option<String>,
 }
 
 struct ServerState {
@@ -539,6 +559,7 @@ impl ServerState {
                     line: b.line,
                     condition: b.condition.clone(),
                     hit_condition: b.hit_condition.clone(),
+                    log_message: b.log_message.clone(),
                     hits: 0,
                 })
             })
@@ -696,6 +717,7 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 "supportsTerminateRequest": true,
                 "supportsSetVariable": true,
                 "supportsExceptionInfoRequest": true,
+                "supportsCompletionsRequest": true,
                 "supportsRestartRequest": false,
                 "supportsStepBack": false,
                 "supportsFunctionBreakpoints": false,
@@ -825,6 +847,11 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                     .and_then(Json::as_str)
                     .filter(|s| !s.trim().is_empty())
                     .map(|s| s.to_string());
+                let log_message = bp
+                    .get("logMessage")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
                 let id = state.next_bp_id;
                 state.next_bp_id += 1;
                 let verified = line > 0 && lines.contains(&line);
@@ -833,6 +860,7 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                     line,
                     condition,
                     hit_condition,
+                    log_message,
                 });
                 response.push(json!({
                     "id": id,
@@ -942,6 +970,27 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                     value,
                 },
             );
+        }
+        "completions" => {
+            let text = args.get("text").and_then(Json::as_str).unwrap_or("");
+            let col = args
+                .get("column")
+                .and_then(Json::as_u64)
+                .map(|c| c.saturating_sub(1) as usize)
+                .unwrap_or_else(|| text.chars().count());
+            let upto: String = text.chars().take(col).collect();
+            let start = upto
+                .rfind(|c: char| {
+                    c.is_whitespace() || matches!(c, '(' | ')' | '\'' | '`' | ',' | '"')
+                })
+                .map(|i| i + 1)
+                .unwrap_or(0);
+            let prefix = upto[start..].to_string();
+            let frame_id = args
+                .get("frameId")
+                .and_then(Json::as_u64)
+                .map(|n| n as usize);
+            state.forward_inspect(&msg, InspectRequest::Completions { prefix, frame_id });
         }
         "continue" => {
             state.resume(

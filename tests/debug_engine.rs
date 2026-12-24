@@ -76,6 +76,7 @@ fn run_program(
             line,
             condition: None,
             hit_condition: None,
+            log_message: None,
             hits: 0,
         })
         .collect();
@@ -173,6 +174,7 @@ fn conditional_breakpoint() {
         line: 2,
         condition: Some("(= x 6)".into()),
         hit_condition: None,
+        log_message: None,
         hits: 0,
     }];
     let stops = Rc::new(RefCell::new(Vec::new()));

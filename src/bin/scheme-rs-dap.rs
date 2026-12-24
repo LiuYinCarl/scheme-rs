@@ -15,7 +15,7 @@ fn usage() {
     println!(
         "      Run as a Debug Adapter Protocol server on stdin/stdout (default with no program)."
     );
-    println!("  scheme-rs-dap [--r6rs] [--no-highlight] [--no-hint] program.scm");
+    println!("  scheme-rs-dap [--r6rs] [--no-highlight] [--no-hint] [--no-color] program.scm");
     println!("      Run the interactive terminal debugger on program.scm.");
     println!("  -h, --help   show this help");
 }
@@ -23,6 +23,7 @@ fn usage() {
 fn main() -> ExitCode {
     let mut highlight = true;
     let mut hint = true;
+    let mut color = true;
     let mut r6rs = false;
     let mut force_dap = false;
     let mut program: Option<String> = None;
@@ -33,6 +34,7 @@ fn main() -> ExitCode {
             "--r6rs" => r6rs = true,
             "--no-highlight" => highlight = false,
             "--no-hint" => hint = false,
+            "--no-color" => color = false,
             "-h" | "--help" => {
                 usage();
                 return ExitCode::SUCCESS;
@@ -54,7 +56,7 @@ fn main() -> ExitCode {
 
     if !force_dap {
         if let Some(prog) = program {
-            let code = debug_cli::run_cli(&prog, r6rs, highlight, hint);
+            let code = debug_cli::run_cli(&prog, r6rs, highlight, hint, color);
             return ExitCode::from(code as u8);
         }
     }

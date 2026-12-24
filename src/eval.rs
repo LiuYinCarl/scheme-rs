@@ -460,6 +460,11 @@ pub fn run(state: State) -> Result<Value, String> {
                 if crate::debug::is_abort(&e) {
                     return Err(e);
                 }
+                // Exception breakpoints with filter `all` stop before the
+                // Scheme condition handler runs, so caught errors are visible.
+                if crate::debug::on_exception(&m, &e, false) {
+                    return Err(crate::debug::abort_error());
+                }
                 // Route the error to the innermost Scheme exception handler,
                 // if any. A `guard` handler always escapes through its
                 // continuation, so the nested evaluation returns the value of
@@ -467,7 +472,7 @@ pub fn run(state: State) -> Result<Value, String> {
                 if let Some(result) = crate::conditions::handle_runtime_error(&e) {
                     return result;
                 }
-                if crate::debug::on_exception(&m, &e) {
+                if crate::debug::on_exception(&m, &e, true) {
                     return Err(crate::debug::abort_error());
                 }
                 if !crate::debug::is_active() {

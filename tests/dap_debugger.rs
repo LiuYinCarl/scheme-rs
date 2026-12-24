@@ -455,3 +455,171 @@ fn dap_disconnect_race_while_stopping() {
     let ev = c.wait_event("terminated");
     assert_eq!(ev["event"], json!("terminated"));
 }
+
+#[test]
+fn dap_logpoint_prints_and_does_not_stop() {
+    let path = temp_program(
+        "logpoint",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    let r = c.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": path},
+            "breakpoints": [{"line": 2, "logMessage": "x={x} next={(+ x 10)}"}]
+        }),
+    );
+    assert_eq!(r["success"], json!(true), "setBreakpoints failed: {}", r);
+    assert_eq!(r["body"]["breakpoints"][0]["verified"], json!(true));
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let terminated = c.wait_event("terminated");
+    assert_eq!(terminated["event"], json!("terminated"));
+    assert!(
+        !c.pending
+            .iter()
+            .any(|m| m.get("event").and_then(Json::as_str) == Some("stopped")),
+        "logpoint should not stop: {:?}",
+        c.pending
+    );
+    let out = c.drain_outputs();
+    assert!(out.contains("x=5 next=15"), "out: {:?}", out);
+    assert!(out.contains("x=6 next=16"), "out: {:?}", out);
+    assert!(out.contains("7\n"), "out: {:?}", out);
+}
+
+#[test]
+fn dap_exception_all_stops_on_caught_error() {
+    let path = temp_program(
+        "guard",
+        "(guard (e (#t (display \"caught\\n\")))\n  (+ 1 'oops))\n(display \"after\\n\")\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": ["all"]}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("exception"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert!(!st["body"]["stackFrames"].as_array().unwrap().is_empty());
+    c.request("continue", json!({"threadId": 1}));
+    let terminated = c.wait_event("terminated");
+    assert_eq!(terminated["event"], json!("terminated"));
+    let out = c.drain_outputs();
+    assert!(out.contains("caught\n"), "out: {:?}", out);
+    assert!(out.contains("after\n"), "out: {:?}", out);
+    let exited = c.pending.iter().find(|m| m["event"] == json!("exited"));
+    assert_eq!(
+        exited.map(|m| m["body"]["exitCode"].clone()),
+        Some(json!(0)),
+        "pending: {:?}",
+        c.pending
+    );
+}
+
+#[test]
+fn dap_completions() {
+    let path = temp_program(
+        "complete",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 5))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    c.wait_event("stopped");
+    let r = c.request("completions", json!({"text": "(dis", "column": 5}));
+    assert_eq!(r["success"], json!(true), "completions failed: {}", r);
+    let labels: Vec<&str> = r["body"]["targets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["label"].as_str())
+        .collect();
+    assert!(labels.contains(&"display"), "labels: {:?}", labels);
+    c.disconnect();
+    let _ = c.wait_event("terminated");
+}
+
+#[test]
+fn dap_record_and_hashtable_expansion() {
+    let path = temp_program(
+        "records",
+        "#!r6rs\n(define-record-type (point make-point point?)\n  (fields x y))\n(define p (make-point 1 2))\n(define h (make-eq-hashtable))\n(hashtable-set! h 'a 42)\n(display \"ready\\n\")\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    let r = c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 7}]}),
+    );
+    assert_eq!(
+        r["body"]["breakpoints"][0]["verified"],
+        json!(true),
+        "{}",
+        r
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let sc = c.request("scopes", json!({"frameId": fid}));
+    let scopes = sc["body"]["scopes"].as_array().unwrap();
+    let globals_ref = scopes
+        .iter()
+        .find(|s| s["name"] == json!("Globals"))
+        .unwrap()["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let vars = c.request("variables", json!({"variablesReference": globals_ref}));
+    let var_list = vars["body"]["variables"].as_array().unwrap();
+    let p_ref = var_list
+        .iter()
+        .find(|v| v["name"] == json!("p"))
+        .expect("p missing")["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let p_fields = c.request("variables", json!({"variablesReference": p_ref}));
+    let fields = p_fields["body"]["variables"].as_array().unwrap();
+    assert_eq!(fields.len(), 2, "record fields: {:?}", fields);
+    assert_eq!(fields[0]["name"], json!("x"));
+    assert_eq!(fields[0]["value"], json!("1"));
+    assert_eq!(fields[1]["name"], json!("y"));
+    assert_eq!(fields[1]["value"], json!("2"));
+    let sv = c.request(
+        "setVariable",
+        json!({"variablesReference": p_ref, "name": "x", "value": "9"}),
+    );
+    assert_eq!(sv["success"], json!(true), "setVariable failed: {}", sv);
+    let h_ref = var_list
+        .iter()
+        .find(|v| v["name"] == json!("h"))
+        .expect("h missing")["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let entries = c.request("variables", json!({"variablesReference": h_ref}));
+    let entries = entries["body"]["variables"].as_array().unwrap();
+    assert_eq!(entries.len(), 1, "hashtable entries: {:?}", entries);
+    assert!(entries[0]["name"].as_str().unwrap().contains('a'));
+    assert_eq!(entries[0]["value"], json!("42"));
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("terminated");
+    assert!(c.drain_outputs().contains("ready\n"));
+    c.disconnect();
+}

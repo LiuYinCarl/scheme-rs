@@ -90,19 +90,25 @@ make dap                                   # DAP adapter on stdio (release)
 The standalone `scheme-rs-dap` program has two modes:
 
 - **Interactive terminal debugger** (`scheme-rs-dap program.scm`): common
-  commands (`break`, `delete`, `info breakpoints`, `continue`, `next`, `step`,
-  `finish`, `backtrace`, `frame`, `locals`, `globals`, `print`/`eval`,
-  `inspect`, `list`, `where`, `run`, `quit`), conditional breakpoints, and a
-  bare Scheme expression evaluated in the selected frame. It uses rustyline
-  with command completion, inline hints, syntax colours, multi-line input and
-  persistent history (like the scheme-rs REPL; `--no-hint`/`--no-highlight`
-  disable the decorations).
+  commands (`break`, `tbreak`, `until`, `dprintf` logpoints, `delete`,
+  `info breakpoints|locals|globals|frame|stack|display`, `continue`, `next`,
+  `step`, `finish`, `backtrace`, `frame`, `up`/`down`, `locals`, `globals`,
+  `print`/`eval`, `inspect`, `display`/`undisplay`, `list`, `where`, `run`,
+  `quit`), conditional breakpoints, and a bare Scheme expression evaluated in
+  the selected frame. It uses rustyline with command completion, inline hints,
+  syntax colours, multi-line input and persistent history (like the scheme-rs
+  REPL; `--no-hint`/`--no-highlight` disable the decorations). Stack traces,
+  source listings and variable output are colourised on a TTY (`--no-color`
+  or `NO_COLOR` disables output colours).
 - **DAP adapter** (`scheme-rs-dap` / `scheme-rs-dap --stdio`): speaks the
   Debug Adapter Protocol over stdio for editors and IDEs. Supports launch,
-  line/conditional/hit-count breakpoints, exception breakpoints, stepping
+  line/conditional/hit-count breakpoints, logpoints (`logMessage` with
+  `{expr}` interpolation), exception breakpoints (`uncaught`; `all` also
+  stops on errors caught by a Scheme `guard`), stepping
   (`next`/`stepIn`/`stepOut`), pause, stack traces with source locations,
-  scopes/locals/globals, value expansion, evaluate-in-frame, setVariable and
-  output events. Single-threaded model (thread id `1`).
+  scopes/locals/globals, value expansion (pairs/vectors/bytevectors/records/
+  hashtables), evaluate-in-frame, setVariable, completions and output events.
+  Single-threaded model (thread id `1`).
 
 The Lisp debugger survey and the full design are in
 [docs/dap-debugger.md](docs/dap-debugger.md).

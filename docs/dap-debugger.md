@@ -177,9 +177,11 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
   `Globals`（根 env），变量名用 `display_name` 呈现，重名时内层优先。
 - **变量展开**：`variablesReference > 0` 对应一个 `Value` 的延迟展开记录，
   仅在本次停顿时有效。pair 展开为 `car`/`cdr`（或列表索引 0..n，带
-  `indexedVariables` 提示）；vector 展开下标；string 长度有限；其余原子
-  无子项。循环结构用访问过的 `Rc` 地址集合截断（显示 `<cycle>`）。
-  展开不复制 Scheme 值到跨线程，DAP 侧只回传 JSON 文本。
+  `indexedVariables` 提示）；vector/bytevector/Values 展开下标；R6RS
+  record 按字段名展开（支持 setVariable 改字段）；hashtable 按条目展开；
+  string 长度有限；其余原子无子项。循环结构用访问过的 `Rc` 地址集合
+  截断（显示 `<cycle>`）。展开不复制 Scheme 值到跨线程，DAP 侧只回传
+  JSON 文本。
 - **帧内求值**：在选中 frame 的 `env` 下用 `eval::eval_program`（单 form）
   求值；求值期间临时抑制调试 hook（避免重入断点），结果用 `printer`
   渲染；可返回 `variablesReference` 以便展开结果。全局 REPL 求值使用根 env。
@@ -201,13 +203,16 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 ### 3.5 错误与异常
 
 - 异常断点过滤器：`uncaught`（默认开启）与 `all`（所有 Scheme 错误）。
-  Scheme 层 `guard` 可捕获的错误在 `run` 内部会被 conditions 拦截；v1 在
-  `run` 的错误分支停住（对 `uncaught` 是真正未处理错误；`all` 仅覆盖
-  逃出 `run` 的错误——`guard` 的捕获发生在 `run` 外侧，因此要完整支持
-  `all` 需在 conditions 捕获点加 hook，留作后续）。
+  `run` 错误分支先以 `unhandled=false` 调 hook：仅 `all` 停住（此时尚未
+  运行 `guard` 处理器，所以被捕获的错误也能检查）；处理器返回 `None`
+  后再以 `unhandled=true` 调 hook：仅 `uncaught` 且未同时选择 `all` 时
+  停住，避免重复停。继续后错误照常交给 `guard` 或按未捕获退出。
 - 停住后发送 `stopped`（reason=`exception`），可用 `evaluate`/`bt` 检查；
   `continue` 后按原路径打印 trace 并退出（DAP 发 `output` + `terminated`）。
 - 未捕获错误在非调试运行路径不变。
+- **日志点（logpoint）**：断点带 `log_message` 时命中只做 `{EXPR}` 插值
+  并通过 `output` 发送，不进入 stopped；支持 condition/hitCondition 与
+  CLI `dprintf`。
 
 ## 4. DAP 映射
 
@@ -228,24 +233,25 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 
 | DAP 请求 | 支持 | 说明 |
 |---|---|---|
-| `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`exceptionBreakpointFilters` |
+| `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`supportsCompletionsRequest`、`exceptionBreakpointFilters`；遵循 `linesStartAt1`/`columnsStartAt1` |
 | `launch` | ✅ | `program`、`args`（作为 `(command-line)` 之后可忽略/传入参数环境）、`stopOnEntry`、`cwd`；`program` 必填 |
 | `attach` | 最小 | 不支持（返回错误）；后续可做远程 |
 | `configurationDone` | ✅ | 开始执行 |
-| `setBreakpoints` | ✅ | 按 source path 整文件替换；返回每个断点的 verified（文件存在且行号落在有表达式的行）、实际 line、id |
-| `setExceptionBreakpoints` | ✅ | filters: `uncaught` / `all` |
+| `setBreakpoints` | ✅ | 按 source path 整文件替换；支持 `condition`、`hitCondition`（`N`/`==N`/`>=N`/`%N`）、`logMessage`（`{expr}` 插值）；返回每个断点的 verified（文件存在且行号落在有表达式的行）、实际 line、id |
+| `setExceptionBreakpoints` | ✅ | filters: `uncaught`（unhandled）/ `all`（含 guard 捕获，在处理器前停） |
 | `threads` | ✅ | 单线程：`{id:1, name:"main"}` |
 | `stackTrace` | ✅ | 从停住帧沿续延栈；`totalFrames` 完整；支持 `startFrame`/`levels` |
 | `scopes` | ✅ | `Locals`、`Globals` |
-| `variables` | ✅ | 按 `variablesReference` 展开 pair/vector/string/list |
+| `variables` | ✅ | 按 `variablesReference` 展开 pair/vector/bytevector/Values/record/hashtable |
 | `evaluate` | ✅ | 支持 `frameId`、`context`（watch/repl/hover 均按表达式求值）；结果可带 `variablesReference` |
-| `setVariable` | 基础 | 在选中 frame 的 env 中按名字 `set!`/更新 location；DAP 变量引用需能定位到 `Rc<RefCell<Value>>` |
+| `setVariable` | 基础 | 在选中 frame 的 env 中按名字更新 location，或改 record 字段/列表/向量元素 |
 | `continue` | ✅ | 清除单步状态，运行至下一断点/异常/结束 |
 | `next` / `stepIn` / `stepOut` | ✅ | 行级步进，见 3.4 |
 | `pause` | ✅ | `allThreadsStopped` 语义；设置原子标志 |
 | `disconnect` / `terminate` | ✅ | 终止 worker/会话 |
 | `source` | 可选 | 返回源码文本（便于客户端显示没有本地文件的源码）；基础实现 |
 | `exceptionInfo` | 基础 | 返回异常消息与类型 |
+| `completions` | ✅ | 在选中帧/全局环境按前缀补全 Scheme 符号与关键字 |
 | `setFunctionBreakpoints` | 非目标 | 空成功 |
 | `modules`/`loadedSources` | 非目标 | 空成功 |
 
@@ -256,7 +262,7 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 | `initialized` | `initialize` 响应之后 |
 | `stopped` | 断点/步进/入口/暂停/异常；带 `reason`, `threadId:1`, `allThreadsStopped:true`, `hitBreakpointIds` |
 | `continued` | `continue`/`next`/`stepIn`/`stepOut` 响应后 |
-| `output` | 被调试程序的 stdout/stderr（调试会话把 `current-output-port`/`current-error-port` 换为转发端口，`category:"stdout"/"stderr"`），以及适配器自己的提示 |
+| `output` | 被调试程序的 stdout/stderr（`category:"stdout"/"stderr"`）、日志点（`category:"console"`） |
 | `breakpoint` | 条件/命中次数导致断点状态变化时可选（v1 在 verified 变化时发） |
 | `terminated` / `exited` | 程序结束/被终止；`exited` 带 `exitCode` |
 | `thread` | 启动时发 `thread` started/退出时 exited（按 DAP 惯例） |
@@ -274,27 +280,36 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `next` / `n` | 单步跳过 |
 | `step` / `s` | 单步进入 |
 | `finish` / `o` | 运行到当前调用返回 |
+| `until [LINE]` / `adv` | 无参数同 finish；有 LINE 设一次性临时断点并继续 |
+| `up` / `u`、`down` / `dn` | 在调用栈中选外层/内层帧 |
 | `break LINE [if EXPR]` / `b` | 在 launch 文件 LINE 行设断点；可带条件表达式 |
+| `tbreak LINE [if EXPR]` / `tb` | 一次性临时断点，首次命中后删除 |
+| `dprintf LINE FMT` / `dp` | 日志点：命中时插值 `{EXPR}` 打印，不停止 |
 | `delete [ID\|LINE]` / `d` | 删除断点（无参数显示/清空） |
 | `info breakpoints` / `i b` | 列出断点 |
-| `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行） |
+| `info locals\|globals\|frame\|stack\|display` | `info` 子命令别名 |
+| `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行；当前帧高亮） |
 | `frame N` / `f N` | 选择当前检查帧 |
 | `locals` | 显示选中帧词法变量 |
 | `globals` | 显示全局绑定（可截断） |
 | `print EXPR` / `p` | 在选中帧环境求值并打印 |
 | `eval EXPR` / `e` | 同上（Gambit/SLDB 风格直接输入表达式也可） |
 | `inspect EXPR` | 求值并显示值结构（复用 `write`） |
-| `list [LINE]` / `l` | 显示源码片段（±5 行，带当前行标记） |
+| `display EXPR` / `disp`、`undisplay [N]` / `undisp` | 每次停住自动求值并打印；按编号删除或清空 |
+| `list [LINE]` / `li` | 显示源码片段（±5 行，带当前行标记） |
 | `where` | 显示当前位置 |
 | `run` / `r` | 从头重跑程序（重置断点/环境，保留断点） |
 | `quit` / `q` | 退出调试器 |
 | 其他文本 | 当作 Scheme 表达式在选中帧环境中求值（嵌套 REPL 语义） |
 
 行内提示（Hinter）：按当前输入前缀给出下一条命令的剩余部分/参数形式，
-例如输入 `b` 提示 `reak <line> [if <expr>]`，输入 `info b` 提示
+例如输入 `b` 提示 `reak LINE [if EXPR]`，输入 `info b` 提示
 `reakpoints`；Tab 补全命令、`info` 子命令与当前环境中的 Scheme 符号。
 非 TTY 或 `--no-hint` / `--no-highlight` 时自动关闭交互装饰，行为与
-scheme-rs REPL 一致。
+scheme-rs REPL 一致。TTY 下输出带颜色：当前帧/位置青色、断点与临时断点
+黄色、错误红色、停住原因加粗青色、源码行/调用栈/变量名按语法配色；
+`--no-color` 或 `NO_COLOR` 关闭输出颜色，`--no-highlight` 只关闭输入行
+语法高亮。
 
 ## 5. 实现规划（对应 GitHub issues）
 
