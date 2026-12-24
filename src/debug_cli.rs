@@ -205,7 +205,7 @@ pub const COMMANDS: &[CmdSpec] = &[
     },
     CmdSpec {
         name: "list",
-        aliases: &["li"],
+        aliases: &["l", "li"],
         args: "[LINE|-]",
         desc: "show source around LINE, continue listing, or go back with -",
     },
@@ -458,7 +458,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::Undisplay(Some(id)))
             }
         }
-        "li" | "list" => {
+        "l" | "li" | "list" => {
             if rest.is_empty() {
                 Ok(DebugCommand::List(None))
             } else if rest == "-" || rest == "prev" {
@@ -2184,6 +2184,7 @@ mod tests {
             }
         );
         assert_eq!(parse_command("f 2").unwrap(), DebugCommand::Frame(2));
+        assert_eq!(parse_command("l").unwrap(), DebugCommand::List(None));
         assert_eq!(
             parse_command("li 10").unwrap(),
             DebugCommand::List(Some(10))

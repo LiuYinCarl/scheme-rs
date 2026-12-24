@@ -312,7 +312,7 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `eval EXPR` / `e` | 同上（Gambit/SLDB 风格直接输入表达式也可） |
 | `inspect EXPR` | 递归美化打印嵌套 list/vector/record/hashtable/values（深度/条数限制、环检测、颜色） |
 | `display EXPR` / `disp`、`undisplay [N]` / `undisp` | 每次停住自动求值并打印；按编号删除或清空 |
-| `list [LINE\|-]` / `li` | 显示源码片段；无参数连续翻页，`-` 回退，带当前行标记 |
+| `list [LINE\|-]` / `l` / `li` | 显示源码片段；无参数连续翻页，`-` 回退，带当前行标记 |
 | `where` | 显示当前位置 |
 | `run` / `r` | 从头重跑程序（重置断点/环境，保留断点） |
 | `quit` / `q` | 退出调试器 |

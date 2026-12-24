@@ -193,7 +193,7 @@ fn cli_list_scrolling_and_rich_inspect() {
         src.push_str(&format!("(define a{:<2} {})\n", i, i));
     }
     let path = temp_program("listing", &src);
-    let (code, out, err) = run_cli(&path, "list\nlist\nlist -\nq\n");
+    let (code, out, err) = run_cli(&path, "l\nlist\nlist -\nq\n");
     assert_eq!(code, 0, "stderr: {}", err);
     assert!(out.contains("(define a7  7)"), "out: {}", out);
     assert_eq!(out.matches("(define a7  7)").count(), 1, "out: {}", out);
