@@ -45,14 +45,29 @@ pub fn is_abort(e: &str) -> bool {
 
 thread_local! {
     static ACTIVE: RefCell<Option<Rc<DebugSession>>> = const { RefCell::new(None) };
+    /// Cheap fast-path flag mirroring `ACTIVE.is_some()`. Checked on every
+    /// push/eval hook when no debugger is attached.
+    static ACTIVE_FLAG: Cell<bool> = const { Cell::new(false) };
     static SUPPRESS: Cell<u32> = const { Cell::new(0) };
+    static NEXT_TAG: Cell<u64> = const { Cell::new(1) };
+}
+
+fn next_tag() -> u64 {
+    NEXT_TAG.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    })
 }
 
 pub fn is_active() -> bool {
-    ACTIVE.with(|c| c.borrow().is_some())
+    ACTIVE_FLAG.with(|c| c.get())
 }
 
 fn active_session() -> Option<Rc<DebugSession>> {
+    if !is_active() {
+        return None;
+    }
     ACTIVE.with(|c| c.borrow().clone())
 }
 
@@ -74,12 +89,22 @@ pub fn with_suppressed<T>(f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// Install a session for the duration of `f` on this thread.
+/// Install a session for the duration of `f` on this thread. Restores the
+/// previous session even if `f` panics.
 pub fn with_session<T>(session: Rc<DebugSession>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Rc<DebugSession>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let prev = self.0.take();
+            let active = prev.is_some();
+            ACTIVE.with(|c| *c.borrow_mut() = prev);
+            ACTIVE_FLAG.with(|f| f.set(active));
+        }
+    }
     let prev = ACTIVE.with(|c| c.borrow_mut().replace(session));
-    let out = f();
-    ACTIVE.with(|c| *c.borrow_mut() = prev);
-    out
+    ACTIVE_FLAG.with(|f| f.set(true));
+    let _guard = Restore(prev);
+    f()
 }
 
 // ---------------------------------------------------------------------------
@@ -152,6 +177,10 @@ struct CallEntry {
     /// continuation). Used to prune frames and to detect tail-call
     /// replacement.
     return_cont: usize,
+    /// Machine/run that created this entry. Only meaningful for top-level
+    /// calls (return_cont == 0), which have no continuation frame to key
+    /// their lifetime.
+    run_tag: u64,
     caller_env: Option<Rc<Env>>,
     call_span: Option<SourceSpan>,
     name: String,
@@ -284,7 +313,7 @@ impl DebugSession {
         }
     }
 
-    fn prune_calls(&self, cont: &Cont) {
+    fn prune_calls(&self, cont: &Cont, run_tag: u64) {
         let mut chain = HashSet::new();
         let mut cur = cont;
         while let Some(f) = cur {
@@ -292,7 +321,9 @@ impl DebugSession {
             cur = &f.parent;
         }
         let mut calls = self.calls.borrow_mut();
-        calls.retain(|c| c.return_cont == 0 || chain.contains(&c.return_cont));
+        calls.retain(|c| {
+            (c.return_cont == 0 && c.run_tag == run_tag) || chain.contains(&c.return_cont)
+        });
     }
 
     fn check_breakpoints(&self, m: &Machine, env: &Rc<Env>) -> Option<Vec<i64>> {
@@ -458,11 +489,14 @@ pub fn before_eval(m: &mut Machine, expr: &Value, env: &Rc<Env>) -> Result<(), S
     }
     m.cur_env = Some(env.clone());
     m.cur_expr = Some(expr.clone());
+    if m.debug_tag == 0 {
+        m.debug_tag = next_tag();
+    }
 
     if session.abort_flag.load(Ordering::Relaxed) {
         return Err(abort_error());
     }
-    session.prune_calls(&m.cont);
+    session.prune_calls(&m.cont, m.debug_tag);
     let depth = session.calls.borrow().len();
     let cur_loc: Option<(Rc<str>, u32)> =
         m.cur_span.as_ref().map(|s| (s.file.clone(), s.start_line));
@@ -543,7 +577,7 @@ pub fn on_closure_enter(m: &Machine) {
     // A new function invocation can re-enter a breakpoint line that was
     // suppressed while finishing the previous expression on that line.
     session.bp_suppress.replace(None);
-    session.prune_calls(&m.cont);
+    session.prune_calls(&m.cont, m.debug_tag);
     let cur = cont_ptr(&m.cont);
     let name = m
         .cur_expr
@@ -552,11 +586,12 @@ pub fn on_closure_enter(m: &Machine) {
         .filter(|n| n != "eval")
         .unwrap_or_else(|| "#<procedure>".into());
     let mut calls = session.calls.borrow_mut();
-    if calls.last().is_some_and(|c| c.return_cont == cur) {
+    while calls.last().is_some_and(|c| c.return_cont == cur) {
         calls.pop();
     }
     calls.push(CallEntry {
         return_cont: cur,
+        run_tag: m.debug_tag,
         caller_env: m.cur_env.clone(),
         call_span: m.cur_span.clone(),
         name,
@@ -579,7 +614,7 @@ pub fn on_exception(m: &Machine, err: &str) -> bool {
     if !want {
         return false;
     }
-    session.prune_calls(&m.cont);
+    session.prune_calls(&m.cont, m.debug_tag);
     let expr = m.cur_expr.clone().unwrap_or(Value::Unspecified);
     let msg = crate::error::strip(err).to_string();
     let mut ctx = StopContext::new(session.clone(), build_frames(&session, m, &expr), expr);
@@ -898,7 +933,7 @@ impl StopContext {
         };
         match node {
             VarNode::Locals { env, .. } => {
-                let loc = find_location(&env, name, true)
+                let loc = find_local_location(&env, name, &self.session.root_env)
                     .ok_or_else(|| format!("no such local variable: {}", name))?;
                 *loc.borrow_mut() = new_val.clone();
                 Ok(self.variable_from_value(name.to_string(), &new_val))
@@ -929,6 +964,25 @@ impl StopContext {
         let ref_id = self.alloc_value(v.clone());
         (preview(&v), Some(type_name(&v)), ref_id)
     }
+}
+
+fn find_local_location(env: &Rc<Env>, name: &str, root: &Rc<Env>) -> Option<Rc<RefCell<Value>>> {
+    let mut cur = Some(env.clone());
+    while let Some(e) = cur {
+        if Rc::ptr_eq(&e, root) {
+            break;
+        }
+        {
+            let vars = e.vars.borrow();
+            for (s, loc) in vars.iter() {
+                if display_name(*s) == name {
+                    return Some(loc.clone());
+                }
+            }
+        }
+        cur = e.parent.clone();
+    }
+    None
 }
 
 fn find_location(env: &Rc<Env>, name: &str, chain: bool) -> Option<Rc<RefCell<Value>>> {
@@ -973,9 +1027,13 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
             if let Some(i) = idx {
                 let mut cur = root.clone();
                 let mut n = 0;
+                let mut seen = HashSet::new();
                 loop {
                     match cur {
                         Value::Pair(ref p) => {
+                            if !seen.insert(Rc::as_ptr(p) as *const () as usize) {
+                                return Err("cannot assign into a cyclic list".into());
+                            }
                             let next = {
                                 let mut b = p.borrow_mut();
                                 if n == i {
@@ -993,9 +1051,13 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
             } else if name == ".tail" {
                 // Walk to the last pair of the spine and replace its cdr.
                 let mut cur = root.clone();
+                let mut seen = HashSet::new();
                 loop {
                     match cur {
                         Value::Pair(ref p) => {
+                            if !seen.insert(Rc::as_ptr(p) as *const () as usize) {
+                                return Err("cannot assign into a cyclic list".into());
+                            }
                             let next = p.borrow().1.clone();
                             if !matches!(next, Value::Pair(_)) {
                                 p.borrow_mut().1 = new_val;

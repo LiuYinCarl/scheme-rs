@@ -96,6 +96,8 @@ enum InspectRequest {
     StackTrace {
         start_frame: usize,
         levels: Option<usize>,
+        one_based_lines: bool,
+        one_based_columns: bool,
     },
     Scopes {
         frame_id: usize,
@@ -179,18 +181,17 @@ fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String
         InspectRequest::StackTrace {
             start_frame,
             levels,
+            one_based_lines,
+            one_based_columns,
         } => {
             let frames = ctx.frames();
             let total = frames.len();
             let end = match levels {
-                Some(n) => (start_frame + n).min(total),
+                Some(n) => start_frame.saturating_add(n).min(total),
                 None => total,
             };
-            let slice = if start_frame < total {
-                &frames[start_frame.min(total)..end.max(start_frame.min(total))]
-            } else {
-                &[][..]
-            };
+            let start = start_frame.min(total);
+            let slice = &frames[start..end.max(start)];
             let arr: Vec<Json> = slice
                 .iter()
                 .map(|f| {
@@ -198,8 +199,18 @@ fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String
                     o.insert("id".into(), json!(f.id));
                     o.insert("name".into(), json!(f.name));
                     if let Some(s) = &f.span {
-                        o.insert("line".into(), json!(s.start_line));
-                        o.insert("column".into(), json!(s.start_col));
+                        let line = if one_based_lines {
+                            s.start_line
+                        } else {
+                            s.start_line.saturating_sub(1)
+                        };
+                        let col = if one_based_columns {
+                            s.start_col
+                        } else {
+                            s.start_col.saturating_sub(1)
+                        };
+                        o.insert("line".into(), json!(line));
+                        o.insert("column".into(), json!(col));
                         let path = s.file.to_string();
                         let name = Path::new(&path)
                             .file_name()
@@ -399,6 +410,8 @@ struct ServerState {
     content: Option<String>,
     default_dialect: Dialect,
     stop_on_entry: bool,
+    one_based_lines: bool,
+    one_based_columns: bool,
     breakpoints: HashMap<String, Vec<DapBp>>,
     exception_filters: Vec<String>,
     source_lines: HashMap<String, HashSet<u32>>,
@@ -429,6 +442,8 @@ impl ServerState {
                 Dialect::R5rs
             },
             stop_on_entry: false,
+            one_based_lines: true,
+            one_based_columns: true,
             breakpoints: HashMap::new(),
             exception_filters: Vec::new(),
             source_lines: HashMap::new(),
@@ -608,10 +623,13 @@ impl ServerState {
 
     fn abort_worker(&mut self) {
         self.abort.store(true, Ordering::SeqCst);
-        if self.stopped {
-            if let Some(cmd_tx) = &self.cmd_tx {
-                let _ = cmd_tx.send(WorkerCommand::Quit);
-            }
+        // Send Quit unconditionally: the worker may already be entering (or
+        // blocked in) the stopped-command loop even if the main loop has not
+        // processed its `stopped` event yet. If it is still running, the
+        // abort flag unwinds at the next safe point and the queued Quit is
+        // simply never read.
+        if let Some(cmd_tx) = &self.cmd_tx {
+            let _ = cmd_tx.send(WorkerCommand::Quit);
         }
     }
 }
@@ -662,6 +680,14 @@ fn handle_client(state: &mut ServerState, msg: Json) {
 
     match command.as_str() {
         "initialize" => {
+            state.one_based_lines = args
+                .get("linesStartAt1")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
+            state.one_based_columns = args
+                .get("columnsStartAt1")
+                .and_then(Json::as_bool)
+                .unwrap_or(true);
             let caps = json!({
                 "supportsConfigurationDoneRequest": true,
                 "supportsConditionalBreakpoints": true,
@@ -778,7 +804,17 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             let mut stored = Vec::new();
             let mut response = Vec::new();
             for bp in requested {
-                let line = bp.get("line").and_then(Json::as_u64).unwrap_or(0) as u32;
+                let raw_line = bp.get("line").and_then(Json::as_u64).unwrap_or(0) as u32;
+                let line = if state.one_based_lines {
+                    raw_line
+                } else {
+                    raw_line.saturating_add(1)
+                };
+                let out_line = if state.one_based_lines {
+                    line
+                } else {
+                    line.saturating_sub(1)
+                };
                 let condition = bp
                     .get("condition")
                     .and_then(Json::as_str)
@@ -801,7 +837,7 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 response.push(json!({
                     "id": id,
                     "verified": verified,
-                    "line": line,
+                    "line": out_line,
                     "source": {"path": file, "name": Path::new(&file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()}
                 }));
             }
@@ -849,6 +885,8 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 InspectRequest::StackTrace {
                     start_frame,
                     levels,
+                    one_based_lines: state.one_based_lines,
+                    one_based_columns: state.one_based_columns,
                 },
             );
         }
@@ -1069,12 +1107,7 @@ pub fn run_stdio(force_r6rs: bool) -> i32 {
             Event::Client(msg) => handle_client(&mut state, msg),
             Event::Worker(we) => handle_worker_event(&mut state, we),
             Event::Eof => {
-                state.abort.store(true, Ordering::SeqCst);
-                if state.stopped {
-                    if let Some(cmd_tx) = &state.cmd_tx {
-                        let _ = cmd_tx.send(WorkerCommand::Quit);
-                    }
-                }
+                state.abort_worker();
                 break;
             }
         }

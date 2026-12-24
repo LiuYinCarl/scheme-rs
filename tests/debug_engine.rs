@@ -294,3 +294,20 @@ fn breakpoint_survives_continuation_reentry() {
     assert!(out.stops.iter().all(|s| s.line == 4));
     assert_eq!(out.stops[0].frames[0].0, "display");
 }
+
+#[test]
+fn top_level_call_frames_cleared_between_forms() {
+    let src = "(define (f)\n  1)\n(f)\n(+ 1 'x)\n";
+    let out = run_program(src, vec![(1, 4)], vec![ResumeAction::Continue], false);
+    assert!(out.value.is_err());
+    assert_eq!(out.stops.len(), 1, "stops: {:?}", out.stops);
+    let stop = &out.stops[0];
+    assert_eq!(stop.line, 4);
+    assert_eq!(
+        stop.frames.len(),
+        1,
+        "stale frame leaked: {:?}",
+        stop.frames
+    );
+    assert!(!stop.frames.iter().any(|(n, _)| n == "f"));
+}

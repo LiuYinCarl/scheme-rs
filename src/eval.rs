@@ -364,6 +364,9 @@ pub struct Machine {
     pub cur_span: Option<crate::source_map::SourceSpan>,
     pub cur_env: Option<Rc<Env>>,
     pub cur_expr: Option<Value>,
+    /// Identifies this Machine/run for the debugger's shadow call stack
+    /// (top-level forms use a fresh Machine).
+    pub debug_tag: u64,
 }
 
 impl Default for Machine {
@@ -380,6 +383,7 @@ impl Machine {
             cur_span: None,
             cur_env: None,
             cur_expr: None,
+            debug_tag: 0,
         }
     }
 

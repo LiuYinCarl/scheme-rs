@@ -397,3 +397,61 @@ fn dap_pause_stops_infinite_loop() {
     c.disconnect();
     let _ = c.wait_event("terminated");
 }
+
+#[test]
+fn dap_zero_based_positions() {
+    let path = temp_program(
+        "zero",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 5))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    let r = c.request(
+        "initialize",
+        json!({"adapterID": "scheme-rs", "linesStartAt1": false, "columnsStartAt1": false}),
+    );
+    assert_eq!(r["success"], json!(true));
+    c.wait_event("initialized");
+    c.request("launch", json!({"program": path}));
+    // 0-based line 1 means source line 2: (  + x 1))
+    let r = c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 1}]}),
+    );
+    assert_eq!(r["success"], json!(true), "setBreakpoints failed: {}", r);
+    assert_eq!(r["body"]["breakpoints"][0]["verified"], json!(true));
+    assert_eq!(r["body"]["breakpoints"][0]["line"], json!(1));
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["success"], json!(true), "stackTrace failed: {}", st);
+    let f = &st["body"]["stackFrames"][0];
+    assert_eq!(f["line"], json!(1));
+    assert_eq!(f["column"], json!(2));
+    c.disconnect();
+    let _ = c.wait_event("terminated");
+}
+
+#[test]
+fn dap_disconnect_race_while_stopping() {
+    let path = temp_program(
+        "race",
+        "(define (f x)\n  (+ x 1))\n(display (f 5))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    // Do not wait for `stopped`: the worker may be entering its stop loop
+    // concurrently with this disconnect request.
+    let r = c.request("disconnect", json!({}));
+    assert_eq!(r["success"], json!(true), "disconnect failed: {}", r);
+    let ev = c.wait_event("terminated");
+    assert_eq!(ev["event"], json!("terminated"));
+}

@@ -310,24 +310,21 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
 
 /// Find whitespace-delimited `if` after the line number in a break command.
 fn find_if_keyword(lower_rest: &str) -> Option<usize> {
-    // rest starts with the line number; scan for " if " boundary.
+    // rest starts with the line number; scan for a whitespace-delimited
+    // ASCII "if" keyword. Work on bytes so arbitrary Unicode in a malformed
+    // break argument cannot make a byte slice land inside a multi-byte
+    // character.
     let bytes = lower_rest.as_bytes();
     let mut i = 0;
-    while i + 2 <= bytes.len() {
-        if &lower_rest[i..i + 2] == "if" {
+    while i + 1 < bytes.len() {
+        if bytes[i] == b'i' && bytes[i + 1] == b'f' {
             let before_ok = i == 0 || bytes[i - 1].is_ascii_whitespace();
             let after_ok = i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace();
             if before_ok && after_ok {
                 return Some(i);
             }
         }
-        // ASCII whitespace/keyword scan is safe at char boundaries for these
-        // ASCII characters; advance by one char to be robust.
-        i += lower_rest[i..]
-            .chars()
-            .next()
-            .map(|c| c.len_utf8())
-            .unwrap_or(1);
+        i += 1;
     }
     None
 }
@@ -1147,17 +1144,19 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool) -> i32
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
         ));
-        let res = debug::with_session(session, || eval::eval_program(forms, &env));
+        let res = debug::with_session(session, || {
+            crate::repl::catch_internal(|| eval::eval_program(forms, &env))
+        });
         if restart.get() {
             continue;
         }
         return match res {
-            Ok(_) => {
+            Ok(Ok(_)) => {
                 println!("Program exited normally.");
                 0
             }
-            Err(e) if debug::is_abort(&e) => 0,
-            Err(e) => {
+            Ok(Err(e)) if debug::is_abort(&e) => 0,
+            Ok(Err(e)) | Err(e) => {
                 eprintln!("Error: {}", e);
                 1
             }
@@ -1204,6 +1203,15 @@ mod tests {
         );
         assert!(parse_command("b").is_err());
         assert!(parse_command("f x").is_err());
+        // Arbitrary Unicode in a malformed break argument must not panic.
+        assert!(parse_command("b 2 \u{00fc}").is_err());
+        assert_eq!(
+            parse_command("b 3 if (string=? s \"\u{00fc}\")").unwrap(),
+            DebugCommand::Break {
+                line: 3,
+                condition: Some("(string=? s \"\u{00fc}\")".into())
+            }
+        );
     }
 
     #[test]

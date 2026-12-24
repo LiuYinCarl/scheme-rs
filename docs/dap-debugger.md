@@ -215,7 +215,8 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 
 - stdio 上使用 DAP 标准 `Content-Length: N\r\n\r\n` + UTF-8 JSON。
 - 请求/响应/事件带 `seq`；未知请求回 `success:false` + message（或空响应
-  视协议惯例）。
+  视协议惯例）。遵循 `initialize` 里的 `linesStartAt1` /
+  `columnsStartAt1`（断点与栈帧坐标双向转换，支持 0 基客户端）。
 - 启动顺序：`initialize` →（响应 capabilities）→ `launch`（记录 program，
   读取源码并生成 SourceMap；暂不执行）→ `setBreakpoints` /
   `setExceptionBreakpoints`（可多次，更新表）→ `configurationDone` →

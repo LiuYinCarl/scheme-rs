@@ -1525,14 +1525,13 @@ pub fn set_output_hook(hook: Option<OutputHook>) {
 }
 
 fn emit_output(s: &str, is_err: bool) -> bool {
-    OUTPUT_HOOK.with(|h| {
-        if let Some(f) = h.borrow().as_ref() {
-            f(s, is_err);
-            true
-        } else {
-            false
-        }
-    })
+    let hook = OUTPUT_HOOK.with(|h| h.borrow().clone());
+    if let Some(f) = hook {
+        f(s, is_err);
+        true
+    } else {
+        false
+    }
 }
 
 pub fn current_input() -> Rc<Port> {
