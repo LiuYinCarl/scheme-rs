@@ -77,6 +77,10 @@ cargo test                       # 单元 + 集成测试（必须全绿）
 
 ./target/debug/scheme-rs-dap program.scm   # 独立交互式调试器
 ./target/debug/scheme-rs-dap               # DAP 适配器（stdio，编辑器/IDE 使用）
+
+make debugger                              # 编译 release 版：target/release/scheme-rs-dap
+make run-debug FILE=path/to/program.scm    # 交互式调试器（release）
+make dap                                   # DAP 适配器（stdio，release）
 ```
 
 ## 调试器

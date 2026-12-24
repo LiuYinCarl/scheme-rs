@@ -1,14 +1,27 @@
 # 常用命令的一键入口。完整测试逻辑在 scripts/test.sh（本地与 CI 共用），
 # 这里只做薄封装，避免两份逻辑漂移。
 
-.PHONY: help build repl test quick coverage bench fmt clippy clean
+.PHONY: help build release debugger run-debug dap repl test quick coverage bench fmt clippy clean
 
 help: ## 列出全部指令
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
 		awk 'BEGIN {FS = ":.*?## "}; {printf "  make %-10s %s\n", $$1, $$2}'
 
-build: ## 编译 debug 版
+build: ## 编译 debug 版（scheme-rs + scheme-rs-dap）
 	cargo build
+
+release: ## 编译 release 版（scheme-rs + scheme-rs-dap）
+	cargo build --release
+
+debugger: ## 编译 release 版调试器（target/release/scheme-rs-dap）
+	cargo build --release --bin scheme-rs-dap
+
+run-debug: debugger ## 交互式调试：make run-debug FILE=path/to/program.scm
+	@test -n "$(FILE)" || (echo "usage: make run-debug FILE=path/to/program.scm" >&2; exit 2)
+	./target/release/scheme-rs-dap "$(FILE)"
+
+dap: debugger ## 启动 DAP 适配器（stdio）
+	./target/release/scheme-rs-dap --stdio
 
 repl: ## 进入 REPL
 	cargo run

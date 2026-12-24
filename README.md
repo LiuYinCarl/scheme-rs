@@ -77,6 +77,10 @@ cargo test                       # unit + integration tests (must be green)
 
 ./target/debug/scheme-rs-dap program.scm   # standalone interactive debugger
 ./target/debug/scheme-rs-dap               # DAP adapter on stdio (editors/IDEs)
+
+make debugger                              # release build: target/release/scheme-rs-dap
+make run-debug FILE=path/to/program.scm    # interactive debugger (release)
+make dap                                   # DAP adapter on stdio (release)
 ```
 
 ## Debugger
