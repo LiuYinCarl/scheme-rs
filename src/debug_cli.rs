@@ -162,6 +162,12 @@ pub const COMMANDS: &[CmdSpec] = &[
         desc: "select frame N (0 = innermost) for evaluation/locals",
     },
     CmdSpec {
+        name: "list",
+        aliases: &["l", "li"],
+        args: "[LINE|-]",
+        desc: "show source around LINE, continue listing, or go back with -",
+    },
+    CmdSpec {
         name: "locals",
         aliases: &["lo"],
         args: "",
@@ -202,12 +208,6 @@ pub const COMMANDS: &[CmdSpec] = &[
         aliases: &["undisp"],
         args: "[N]",
         desc: "remove display expression N, or all with no argument",
-    },
-    CmdSpec {
-        name: "list",
-        aliases: &["l", "li"],
-        args: "[LINE|-]",
-        desc: "show source around LINE, continue listing, or go back with -",
     },
     CmdSpec {
         name: "where",
@@ -1024,11 +1024,14 @@ impl CliFrontend {
         }
     }
 
-    fn readline(&mut self, ctx: &StopContext) -> Option<String> {
-        let env = ctx
-            .frame(self.selected)
+    fn selected_env(&self, ctx: &StopContext) -> Option<Rc<Env>> {
+        ctx.frame(self.selected)
             .map(|f| f.env.clone())
-            .or_else(|| ctx.frames().first().map(|f| f.env.clone()));
+            .or_else(|| ctx.frames().first().map(|f| f.env.clone()))
+    }
+
+    fn readline(&mut self, ctx: &StopContext) -> Option<String> {
+        let env = self.selected_env(ctx);
         *self.env_slot.borrow_mut() = env;
         let prompt = if self.colors.0 {
             format!(
@@ -1086,7 +1089,7 @@ impl CliFrontend {
         if line > 0 {
             if let Some(text) = self.source_lines.get((line - 1) as usize) {
                 let shown = if self.colors.0 {
-                    highlight_debug_line(text, None)
+                    highlight_debug_line(text, Some(&frame.env))
                 } else {
                     text.to_string()
                 };
@@ -1690,7 +1693,7 @@ impl CliFrontend {
                     )
                 };
                 self.list_last = Some((start, end));
-                self.print_source_range(start, end, marker);
+                self.print_source_range(ctx, start, end, marker);
                 Ok(Flow::Loop)
             }
             DebugCommand::ListPrev => {
@@ -1708,7 +1711,7 @@ impl CliFrontend {
                     .frame(self.selected)
                     .and_then(|f| f.span.as_ref())
                     .map(|s| s.start_line);
-                self.print_source_range(start, end, current_line);
+                self.print_source_range(ctx, start, end, current_line);
                 Ok(Flow::Loop)
             }
             DebugCommand::Where => {
@@ -1742,7 +1745,8 @@ impl CliFrontend {
         }
     }
 
-    fn print_source_range(&self, start: u32, end: u32, marker: Option<u32>) {
+    fn print_source_range(&self, ctx: &StopContext, start: u32, end: u32, marker: Option<u32>) {
+        let env = self.selected_env(ctx);
         for n in start..=end {
             let text = self
                 .source_lines
@@ -1751,7 +1755,7 @@ impl CliFrontend {
                 .unwrap_or("");
             let is_mark = marker == Some(n);
             let shown = if self.colors.0 {
-                highlight_debug_line(text, None)
+                highlight_debug_line(text, env.as_ref())
             } else {
                 text.to_string()
             };
@@ -2010,11 +2014,13 @@ impl DebugFrontend for CliFrontend {
     fn on_stop(&mut self, ctx: &mut StopContext, reason: StopReason) -> ResumeAction {
         self.selected = 0;
         self.print_stop(ctx, &reason);
-        println!(
-            "{}",
-            self.colors
-                .dim("Type `help` for commands, `continue` to run, `quit` to exit.")
-        );
+        if matches!(reason, StopReason::Entry) {
+            println!(
+                "{}",
+                self.colors
+                    .dim("Type `help` for commands, `continue` to run, `quit` to exit.")
+            );
+        }
         loop {
             let Some(line) = self.readline(ctx) else {
                 self.save_history();
@@ -2285,6 +2291,7 @@ mod tests {
             Some("reak LINE|NAME [if EXPR]")
         );
         assert_eq!(hint_for_input("con").as_deref(), Some("tinue"));
+        assert_eq!(hint_for_input("l").as_deref(), Some("ist [LINE|-]"));
         assert_eq!(hint_for_input("info b").as_deref(), Some("reakpoints"));
         assert_eq!(
             hint_for_input("quit").as_deref(),

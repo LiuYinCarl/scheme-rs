@@ -286,7 +286,8 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 CLI 调试器在停住时显示位置、当前表达式与源码行，然后进入带提示符的命令
 循环（rustyline；支持历史 `~/.scheme-rs-dap_history`、命令 Tab 补全、行内
 提示、语法高亮可复用/简化 repl.rs 的 helper）。步进停住采用 GDB 风格，
-只显示新位置与当前表达式，不额外打印通用的 `Stopped.` 横幅：
+只显示新位置与当前表达式，不额外打印通用的 `Stopped.` 横幅；帮助提示仅在
+入口停住时显示一次：
 
 | 命令（别名） | 行为 |
 |---|---|
@@ -324,9 +325,9 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 `reakpoints`；Tab 补全命令、`info` 子命令与当前环境中的 Scheme 符号。
 非 TTY 或 `--no-hint` / `--no-highlight` 时自动关闭交互装饰，行为与
 scheme-rs REPL 一致。TTY 下输出带颜色：当前帧/位置青色、断点与临时断点
-黄色、错误红色、停住原因加粗青色、源码行/调用栈/变量名按语法配色；
-`--no-color` 或 `NO_COLOR` 关闭输出颜色，`--no-highlight` 只关闭输入行
-语法高亮。
+黄色、错误红色、停住原因加粗青色、源码行/调用栈/变量名按语法配色（`list`
+与停住行使用当前选中帧环境，绑定名青色、宏/关键字紫色）；`--no-color` 或
+`NO_COLOR` 关闭输出颜色，`--no-highlight` 只关闭输入行语法高亮。
 
 ## 5. 实现规划（对应 GitHub issues）
 

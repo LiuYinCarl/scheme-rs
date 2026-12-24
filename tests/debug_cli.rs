@@ -42,6 +42,7 @@ fn cli_break_backtrace_locals_print_quit() {
     let (code, out, err) = run_cli(&path, "b 2\nc\nbt\nlocals\np (+ x 10)\nlist\nq\n");
     assert_eq!(code, 0, "stderr: {}", err);
     assert!(out.contains("Stopped at entry."), "out: {}", out);
+    assert_eq!(out.matches("Type `help`").count(), 1, "out: {}", out);
     assert!(out.contains("Breakpoint 1 at"), "out: {}", out);
     assert!(out.contains("hello"), "out: {}", out);
     assert!(out.contains("Breakpoint 1 hit."), "out: {}", out);
