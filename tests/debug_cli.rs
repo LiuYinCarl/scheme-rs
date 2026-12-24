@@ -80,6 +80,8 @@ fn cli_next_and_delete_and_restart() {
     assert!(out.contains("Deleted 1 breakpoint(s)."), "out: {}", out);
     assert!(out.contains("No breakpoints."), "out: {}", out);
     assert!(out.contains("Program exited normally."), "out: {}", out);
+    // Stepping shows the new location without a generic "Stopped." banner.
+    assert!(!out.contains("\nStopped.\n"), "out: {}", out);
 
     let (code, out, err) = run_cli(&path, "r\nq\n");
     assert_eq!(code, 0, "stderr: {}", err);

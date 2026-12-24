@@ -285,7 +285,8 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 
 CLI 调试器在停住时显示位置、当前表达式与源码行，然后进入带提示符的命令
 循环（rustyline；支持历史 `~/.scheme-rs-dap_history`、命令 Tab 补全、行内
-提示、语法高亮可复用/简化 repl.rs 的 helper）：
+提示、语法高亮可复用/简化 repl.rs 的 helper）。步进停住采用 GDB 风格，
+只显示新位置与当前表达式，不额外打印通用的 `Stopped.` 横幅：
 
 | 命令（别名） | 行为 |
 |---|---|

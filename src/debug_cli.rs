@@ -1227,7 +1227,8 @@ impl CliFrontend {
                     self.sync_breakpoints(ctx);
                 }
             }
-            StopReason::Step => println!("{}", self.colors.bold_cyan("Stopped.")),
+            // GDB-style: stepping only shows the new location/expression.
+            StopReason::Step => {}
             StopReason::Pause => println!("{}", self.colors.bold_cyan("Paused.")),
             StopReason::Exception(msg) => println!(
                 "{}",
