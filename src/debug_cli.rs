@@ -26,14 +26,15 @@ use rustyline::{Context, Editor, Helper};
 
 use crate::builtins;
 use crate::debug::{
-    self, Breakpoint, DebugFrontend, DebugSession, ResumeAction, StopContext, StopReason,
+    self, Breakpoint, DebugFrontend, DebugSession, FunctionBreakpoint, ResumeAction, StopContext,
+    StopReason,
 };
 use crate::dialect::Dialect;
 use crate::env::{resolve, Env, Meaning, KEYWORDS};
 use crate::eval;
 use crate::printer::write_to_string;
 use crate::reader;
-use crate::value::display_name;
+use crate::value::{display_name, sym_str, Value};
 
 // ---------------------------------------------------------------------------
 // Command table and pure parsing (unit-testable without a terminal)
@@ -103,8 +104,8 @@ pub const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "break",
         aliases: &["b"],
-        args: "LINE [if EXPR]",
-        desc: "set a (conditional) breakpoint at source line LINE",
+        args: "LINE|NAME [if EXPR]",
+        desc: "set a (conditional) line or function breakpoint",
     },
     CmdSpec {
         name: "tbreak",
@@ -117,6 +118,24 @@ pub const COMMANDS: &[CmdSpec] = &[
         aliases: &["dp"],
         args: "LINE FMT",
         desc: "print FMT at LINE without stopping ({EXPR} interpolation)",
+    },
+    CmdSpec {
+        name: "condition",
+        aliases: &["cond"],
+        args: "ID [EXPR]",
+        desc: "set or clear the condition of breakpoint ID",
+    },
+    CmdSpec {
+        name: "enable",
+        aliases: &["en"],
+        args: "ID",
+        desc: "enable breakpoint ID",
+    },
+    CmdSpec {
+        name: "disable",
+        aliases: &["dis"],
+        args: "ID",
+        desc: "disable breakpoint ID",
     },
     CmdSpec {
         name: "delete",
@@ -170,7 +189,7 @@ pub const COMMANDS: &[CmdSpec] = &[
         name: "inspect",
         aliases: &["ins"],
         args: "EXPR",
-        desc: "evaluate and display EXPR (same as print, explicit form)",
+        desc: "evaluate EXPR and pretty-print its nested structure",
     },
     CmdSpec {
         name: "display",
@@ -187,8 +206,8 @@ pub const COMMANDS: &[CmdSpec] = &[
     CmdSpec {
         name: "list",
         aliases: &["li"],
-        args: "[LINE]",
-        desc: "show source around LINE or the current line",
+        args: "[LINE|-]",
+        desc: "show source around LINE, continue listing, or go back with -",
     },
     CmdSpec {
         name: "where",
@@ -228,6 +247,16 @@ pub enum DebugCommand {
         line: u32,
         condition: Option<String>,
     },
+    FuncBreak {
+        name: String,
+        condition: Option<String>,
+    },
+    Condition {
+        id: i64,
+        condition: Option<String>,
+    },
+    Enable(i64),
+    Disable(i64),
     TBreak {
         line: u32,
         condition: Option<String>,
@@ -249,6 +278,7 @@ pub enum DebugCommand {
     Display(String),
     Undisplay(Option<i64>),
     List(Option<u32>),
+    ListPrev,
     Where,
     Run,
     Quit,
@@ -286,18 +316,59 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         "u" | "up" => Ok(DebugCommand::Up),
         "dn" | "down" => Ok(DebugCommand::Down),
         "b" | "break" => {
-            let (line_no, condition) = parse_break_args("break", rest)?;
-            Ok(DebugCommand::Break {
-                line: line_no,
-                condition,
-            })
+            let (target, condition) = parse_break_target("break", rest)?;
+            if target.starts_with(|c: char| c.is_ascii_digit()) {
+                let line_no = parse_line_no("break", &target)?;
+                Ok(DebugCommand::Break {
+                    line: line_no,
+                    condition,
+                })
+            } else {
+                Ok(DebugCommand::FuncBreak {
+                    name: target,
+                    condition,
+                })
+            }
         }
         "tb" | "tbreak" => {
-            let (line_no, condition) = parse_break_args("tbreak", rest)?;
+            let (target, condition) = parse_break_target("tbreak", rest)?;
+            let line_no = parse_line_no("tbreak", &target)?;
             Ok(DebugCommand::TBreak {
                 line: line_no,
                 condition,
             })
+        }
+        "cond" | "condition" => {
+            if rest.is_empty() {
+                return Err("condition: expected ID [EXPR]".into());
+            }
+            let (id_part, expr) = match rest.split_once(char::is_whitespace) {
+                Some((id, e)) => (id, e.trim()),
+                None => (rest, ""),
+            };
+            let id: i64 = id_part
+                .parse()
+                .map_err(|_| format!("condition: invalid breakpoint id: {}", id_part))?;
+            Ok(DebugCommand::Condition {
+                id,
+                condition: if expr.is_empty() {
+                    None
+                } else {
+                    Some(expr.to_string())
+                },
+            })
+        }
+        "en" | "enable" => {
+            let id: i64 = rest
+                .parse()
+                .map_err(|_| format!("enable: invalid breakpoint id: {}", rest))?;
+            Ok(DebugCommand::Enable(id))
+        }
+        "dis" | "disable" => {
+            let id: i64 = rest
+                .parse()
+                .map_err(|_| format!("disable: invalid breakpoint id: {}", rest))?;
+            Ok(DebugCommand::Disable(id))
         }
         "dp" | "dprintf" => {
             if rest.is_empty() {
@@ -390,6 +461,8 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         "li" | "list" => {
             if rest.is_empty() {
                 Ok(DebugCommand::List(None))
+            } else if rest == "-" || rest == "prev" {
+                Ok(DebugCommand::ListPrev)
             } else {
                 let line_no: u32 = rest
                     .parse()
@@ -404,27 +477,34 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
     }
 }
 
-fn parse_break_args(cmd: &str, rest: &str) -> Result<(u32, Option<String>), String> {
+fn parse_break_target(cmd: &str, rest: &str) -> Result<(String, Option<String>), String> {
     if rest.is_empty() {
-        return Err(format!("{}: expected LINE [if EXPR]", cmd));
+        return Err(format!("{}: expected LINE|NAME [if EXPR]", cmd));
     }
     let lower = rest.to_ascii_lowercase();
-    let mut line_part = rest;
+    let mut target = rest.trim();
     let mut condition = None;
     if let Some(idx) = find_if_keyword(&lower) {
-        line_part = rest[..idx].trim();
+        target = rest[..idx].trim();
         condition = Some(rest[idx + 2..].trim().to_string());
     }
-    let line_no: u32 = line_part
-        .parse()
-        .map_err(|_| format!("{}: invalid line number: {}", cmd, line_part))?;
-    if line_no == 0 {
-        return Err(format!("{}: line numbers start at 1", cmd));
+    if target.is_empty() || target.contains(char::is_whitespace) {
+        return Err(format!("{}: invalid breakpoint target: {}", cmd, target));
     }
     if condition.as_deref() == Some("") {
         return Err(format!("{}: missing condition after if", cmd));
     }
-    Ok((line_no, condition))
+    Ok((target.to_string(), condition))
+}
+
+fn parse_line_no(cmd: &str, target: &str) -> Result<u32, String> {
+    let line_no: u32 = target
+        .parse()
+        .map_err(|_| format!("{}: invalid line number: {}", cmd, target))?;
+    if line_no == 0 {
+        return Err(format!("{}: line numbers start at 1", cmd));
+    }
+    Ok(line_no)
 }
 
 /// Find whitespace-delimited `if` after the line number in a break command.
@@ -799,11 +879,21 @@ impl Colors {
     }
 }
 
+fn collect_cli_field_names(rtd: &Rc<crate::records::RecordType>, out: &mut Vec<String>) {
+    if let Some(parent) = &rtd.parent {
+        collect_cli_field_names(parent, out);
+    }
+    for s in &rtd.fields {
+        out.push(sym_str(*s));
+    }
+}
+
 struct CliFrontend {
     file: String,
     source_lines: Vec<String>,
     line_starts: Rc<HashSet<u32>>,
     breakpoints: Rc<RefCell<Vec<Breakpoint>>>,
+    function_breakpoints: Rc<RefCell<Vec<FunctionBreakpoint>>>,
     next_id: Rc<Cell<i64>>,
     restart: Rc<Cell<bool>>,
     selected: usize,
@@ -814,6 +904,7 @@ struct CliFrontend {
     temp_ids: HashSet<i64>,
     displays: Vec<(i64, String)>,
     next_display_id: i64,
+    list_last: Option<(u32, u32)>,
 }
 
 enum Flow {
@@ -829,6 +920,7 @@ impl CliFrontend {
         line_starts: HashSet<u32>,
         dialect: Dialect,
         breakpoints: Rc<RefCell<Vec<Breakpoint>>>,
+        function_breakpoints: Rc<RefCell<Vec<FunctionBreakpoint>>>,
         next_id: Rc<Cell<i64>>,
         restart: Rc<Cell<bool>>,
         highlight: bool,
@@ -850,6 +942,7 @@ impl CliFrontend {
                         source_lines,
                         line_starts,
                         breakpoints,
+                        function_breakpoints,
                         next_id,
                         restart,
                         env_slot,
@@ -878,6 +971,7 @@ impl CliFrontend {
             source_lines,
             line_starts: Rc::new(line_starts),
             breakpoints,
+            function_breakpoints,
             next_id,
             restart,
             selected: 0,
@@ -888,6 +982,7 @@ impl CliFrontend {
             temp_ids: HashSet::new(),
             displays: Vec::new(),
             next_display_id: 1,
+            list_last: None,
         }
     }
 
@@ -897,6 +992,7 @@ impl CliFrontend {
         source_lines: Vec<String>,
         line_starts: HashSet<u32>,
         breakpoints: Rc<RefCell<Vec<Breakpoint>>>,
+        function_breakpoints: Rc<RefCell<Vec<FunctionBreakpoint>>>,
         next_id: Rc<Cell<i64>>,
         restart: Rc<Cell<bool>>,
         env_slot: Rc<RefCell<Option<Rc<Env>>>>,
@@ -907,6 +1003,7 @@ impl CliFrontend {
             source_lines,
             line_starts: Rc::new(line_starts),
             breakpoints,
+            function_breakpoints,
             next_id,
             restart,
             selected: 0,
@@ -917,6 +1014,7 @@ impl CliFrontend {
             temp_ids: HashSet::new(),
             displays: Vec::new(),
             next_display_id: 1,
+            list_last: None,
         }
     }
 
@@ -1020,6 +1118,33 @@ impl CliFrontend {
         }
     }
 
+    fn resolve_break_line(&self, line: u32) -> u32 {
+        match crate::source_map::resolve_line_from_starts(&self.line_starts, line) {
+            Some(resolved) => {
+                if resolved != line {
+                    println!(
+                        "{}",
+                        self.colors.dim(&format!(
+                            "no expression starts at line {}; using line {}",
+                            line, resolved
+                        ))
+                    );
+                }
+                resolved
+            }
+            None => {
+                println!(
+                    "{}",
+                    self.colors.yellow(&format!(
+                        "warning: no expression at or after line {} (breakpoint may not be hit)",
+                        line
+                    ))
+                );
+                line
+            }
+        }
+    }
+
     fn add_breakpoint(
         &mut self,
         ctx: &StopContext,
@@ -1027,30 +1152,46 @@ impl CliFrontend {
         condition: Option<String>,
         log_message: Option<String>,
         temporary: bool,
-    ) -> i64 {
-        if !self.line_starts.contains(&line) {
-            println!(
-                "{}",
-                self.colors.yellow(&format!(
-                    "warning: no expression starts at line {} (breakpoint may not be hit)",
-                    line
-                ))
-            );
-        }
+    ) -> (i64, u32) {
+        let resolved = self.resolve_break_line(line);
         let id = self.next_id.get();
         self.next_id.set(id + 1);
         self.breakpoints.borrow_mut().push(Breakpoint {
             id,
             file: self.file.clone(),
-            line,
+            line: resolved,
             condition,
             hit_condition: None,
             log_message,
+            enabled: true,
             hits: 0,
         });
         if temporary {
             self.temp_ids.insert(id);
         }
+        self.sync_breakpoints(ctx);
+        (id, resolved)
+    }
+
+    fn add_function_breakpoint(
+        &mut self,
+        ctx: &StopContext,
+        name: String,
+        condition: Option<String>,
+    ) -> i64 {
+        let id = self.next_id.get();
+        self.next_id.set(id + 1);
+        self.function_breakpoints
+            .borrow_mut()
+            .push(FunctionBreakpoint {
+                id,
+                name,
+                condition,
+                hit_condition: None,
+                log_message: None,
+                enabled: true,
+                hits: 0,
+            });
         self.sync_breakpoints(ctx);
         id
     }
@@ -1078,6 +1219,9 @@ impl CliFrontend {
                         self.temp_ids.remove(id);
                     }
                     self.breakpoints
+                        .borrow_mut()
+                        .retain(|b| !temp_hit.contains(&b.id));
+                    self.function_breakpoints
                         .borrow_mut()
                         .retain(|b| !temp_hit.contains(&b.id));
                     self.sync_breakpoints(ctx);
@@ -1120,6 +1264,8 @@ impl CliFrontend {
     fn sync_breakpoints(&self, ctx: &StopContext) {
         ctx.session
             .set_breakpoints(self.breakpoints.borrow().clone());
+        ctx.session
+            .set_function_breakpoints(self.function_breakpoints.borrow().clone());
     }
 
     fn exec(&mut self, ctx: &mut StopContext, cmd: DebugCommand) -> Result<Flow, String> {
@@ -1145,12 +1291,12 @@ impl CliFrontend {
                     if cur_line == Some(line) {
                         return Ok(Flow::Resume(ResumeAction::Next));
                     }
-                    let id = self.add_breakpoint(ctx, line, None, None, true);
+                    let (id, actual) = self.add_breakpoint(ctx, line, None, None, true);
                     println!(
                         "{}",
                         self.colors.yellow(&format!(
                             "Temporary breakpoint {} at {}:{}",
-                            id, self.file, line
+                            id, self.file, actual
                         ))
                     );
                     Ok(Flow::Resume(ResumeAction::Continue))
@@ -1189,32 +1335,96 @@ impl CliFrontend {
                 Ok(Flow::Loop)
             }
             DebugCommand::Break { line, condition } => {
-                let id = self.add_breakpoint(ctx, line, condition, None, false);
+                let (id, actual) = self.add_breakpoint(ctx, line, condition, None, false);
                 println!(
                     "{}",
                     self.colors
-                        .yellow(&format!("Breakpoint {} at {}:{}", id, self.file, line))
+                        .yellow(&format!("Breakpoint {} at {}:{}", id, self.file, actual))
+                );
+                Ok(Flow::Loop)
+            }
+            DebugCommand::FuncBreak { name, condition } => {
+                let id = self.add_function_breakpoint(ctx, name.clone(), condition);
+                println!(
+                    "{}",
+                    self.colors
+                        .yellow(&format!("Breakpoint {} at function {}", id, name))
+                );
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Condition { id, condition } => {
+                let mut changed = false;
+                for bp in self.breakpoints.borrow_mut().iter_mut() {
+                    if bp.id == id {
+                        bp.condition = condition.clone();
+                        changed = true;
+                    }
+                }
+                for bp in self.function_breakpoints.borrow_mut().iter_mut() {
+                    if bp.id == id {
+                        bp.condition = condition.clone();
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Err(format!("condition: no breakpoint with id {}", id));
+                }
+                self.sync_breakpoints(ctx);
+                match condition {
+                    Some(c) => println!("Condition of breakpoint {} set to: {}", id, c),
+                    None => println!("Condition of breakpoint {} cleared.", id),
+                }
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Enable(id) | DebugCommand::Disable(id) => {
+                let enable = matches!(cmd, DebugCommand::Enable(_));
+                let mut changed = false;
+                for bp in self.breakpoints.borrow_mut().iter_mut() {
+                    if bp.id == id {
+                        bp.enabled = enable;
+                        changed = true;
+                    }
+                }
+                for bp in self.function_breakpoints.borrow_mut().iter_mut() {
+                    if bp.id == id {
+                        bp.enabled = enable;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    return Err(format!(
+                        "{}: no breakpoint with id {}",
+                        if enable { "enable" } else { "disable" },
+                        id
+                    ));
+                }
+                self.sync_breakpoints(ctx);
+                println!(
+                    "Breakpoint {} {}.",
+                    id,
+                    if enable { "enabled" } else { "disabled" }
                 );
                 Ok(Flow::Loop)
             }
             DebugCommand::TBreak { line, condition } => {
-                let id = self.add_breakpoint(ctx, line, condition, None, true);
+                let (id, actual) = self.add_breakpoint(ctx, line, condition, None, true);
                 println!(
                     "{}",
                     self.colors.yellow(&format!(
                         "Temporary breakpoint {} at {}:{}",
-                        id, self.file, line
+                        id, self.file, actual
                     ))
                 );
                 Ok(Flow::Loop)
             }
             DebugCommand::Dprintf { line, format } => {
-                let id = self.add_breakpoint(ctx, line, None, Some(format.clone()), false);
+                let (id, actual) =
+                    self.add_breakpoint(ctx, line, None, Some(format.clone()), false);
                 println!(
                     "{}",
                     self.colors.yellow(&format!(
                         "Logpoint {} at {}:{}: {}",
-                        id, self.file, line, format
+                        id, self.file, actual, format
                     ))
                 );
                 Ok(Flow::Loop)
@@ -1223,8 +1433,9 @@ impl CliFrontend {
                 let mut bps = self.breakpoints.borrow_mut();
                 match arg {
                     None => {
-                        let n = bps.len();
+                        let n = bps.len() + self.function_breakpoints.borrow().len();
                         bps.clear();
+                        self.function_breakpoints.borrow_mut().clear();
                         drop(bps);
                         self.temp_ids.clear();
                         self.sync_breakpoints(ctx);
@@ -1232,21 +1443,30 @@ impl CliFrontend {
                     }
                     Some(s) => {
                         let before = bps.len();
+                        let mut removed = 0usize;
                         if let Ok(id) = s.parse::<i64>() {
                             bps.retain(|b| b.id != id);
-                            if bps.len() == before {
+                            removed += before - bps.len();
+                            let fbefore = self.function_breakpoints.borrow().len();
+                            self.function_breakpoints
+                                .borrow_mut()
+                                .retain(|b| b.id != id);
+                            removed += fbefore - self.function_breakpoints.borrow().len();
+                            if removed == 0 {
                                 // Fall back to treating a numeric argument as a line.
                                 if let Ok(line) = s.parse::<u32>() {
                                     bps.retain(|b| b.line != line);
+                                    removed = before - bps.len();
                                 }
                             }
                         } else if let Ok(line) = s.parse::<u32>() {
                             bps.retain(|b| b.line != line);
+                            removed = before - bps.len();
                         } else {
                             return Err(format!("delete: expected id or line, got: {}", s));
                         }
-                        let removed = before - bps.len();
-                        let kept: HashSet<i64> = bps.iter().map(|b| b.id).collect();
+                        let mut kept: HashSet<i64> = bps.iter().map(|b| b.id).collect();
+                        kept.extend(self.function_breakpoints.borrow().iter().map(|b| b.id));
                         self.temp_ids.retain(|id| kept.contains(id));
                         drop(bps);
                         if removed > 0 {
@@ -1261,7 +1481,8 @@ impl CliFrontend {
             }
             DebugCommand::InfoBreakpoints => {
                 let bps = ctx.session.breakpoints_snapshot();
-                if bps.is_empty() {
+                let fn_bps = ctx.session.function_breakpoints_snapshot();
+                if bps.is_empty() && fn_bps.is_empty() {
                     println!("No breakpoints.");
                 } else {
                     for b in bps {
@@ -1280,11 +1501,34 @@ impl CliFrontend {
                             .as_deref()
                             .map(|m| format!(" log={:?}", m))
                             .unwrap_or_default();
+                        let off = if b.enabled { "" } else { " disabled" };
                         println!(
-                            "{}: {}{} (hits: {})",
+                            "{}: {}{}{} (hits: {})",
                             self.colors.yellow(&b.id.to_string()),
                             self.colors.cyan(&format!("{}:{}", b.file, b.line)),
                             self.colors.dim(&format!("{}{}{}", cond, hit, tail)),
+                            off,
+                            self.colors.green(&b.hits.to_string())
+                        );
+                    }
+                    for b in fn_bps {
+                        let cond = b
+                            .condition
+                            .as_deref()
+                            .map(|c| format!(" if {}", c))
+                            .unwrap_or_default();
+                        let tail = b
+                            .log_message
+                            .as_deref()
+                            .map(|m| format!(" log={:?}", m))
+                            .unwrap_or_default();
+                        let off = if b.enabled { "" } else { " disabled" };
+                        println!(
+                            "{}: {}{}{} (hits: {})",
+                            self.colors.yellow(&b.id.to_string()),
+                            self.colors.cyan(&format!("function {}", b.name)),
+                            self.colors.dim(&format!("{}{}", cond, tail)),
+                            off,
                             self.colors.green(&b.hits.to_string())
                         );
                     }
@@ -1368,9 +1612,14 @@ impl CliFrontend {
                 self.show_scope(ctx, "Globals")?;
                 Ok(Flow::Loop)
             }
-            DebugCommand::Print(e) | DebugCommand::Eval(e) | DebugCommand::Inspect(e) => {
+            DebugCommand::Print(e) | DebugCommand::Eval(e) => {
                 let v = ctx.evaluate_at(Some(self.selected), &e)?;
                 println!("{}", write_to_string(&v));
+                Ok(Flow::Loop)
+            }
+            DebugCommand::Inspect(e) => {
+                let v = ctx.evaluate_at(Some(self.selected), &e)?;
+                println!("{}", self.format_inspect(&v));
                 Ok(Flow::Loop)
             }
             DebugCommand::Display(expr) => {
@@ -1405,43 +1654,60 @@ impl CliFrontend {
                 Ok(Flow::Loop)
             }
             DebugCommand::List(line) => {
-                let current_line = line.or_else(|| {
-                    ctx.frame(self.selected)
-                        .and_then(|f| f.span.as_ref())
-                        .map(|s| s.start_line)
-                });
-                let Some(center) = current_line else {
-                    return Err("list: no current line; give LINE".into());
-                };
                 let total = self.source_lines.len() as u32;
-                if center == 0 || center > total {
-                    return Err(format!("list: line {} out of range 1..={}", center, total));
-                }
-                let start = center.saturating_sub(5).max(1);
-                let end = (center + 5).min(total);
-                for n in start..=end {
-                    let text = self
-                        .source_lines
-                        .get((n - 1) as usize)
-                        .map(|s| s.as_str())
-                        .unwrap_or("");
-                    let mark = if n == center { ">" } else { " " };
-                    let shown = if self.colors.0 {
-                        highlight_debug_line(text, None)
-                    } else {
-                        text.to_string()
+                let current_line = ctx
+                    .frame(self.selected)
+                    .and_then(|f| f.span.as_ref())
+                    .map(|s| s.start_line);
+                let (start, end, marker) = if let Some(center) = line {
+                    if center == 0 || center > total {
+                        return Err(format!("list: line {} out of range 1..={}", center, total));
+                    }
+                    (
+                        center.saturating_sub(5).max(1),
+                        (center + 5).min(total),
+                        Some(center),
+                    )
+                } else if let Some((_, prev_end)) = self.list_last {
+                    let start = prev_end + 1;
+                    if start > total {
+                        println!("(end of file)");
+                        return Ok(Flow::Loop);
+                    }
+                    (start, (start + 9).min(total), current_line)
+                } else {
+                    let Some(center) = current_line else {
+                        return Err("list: no current line; give LINE".into());
                     };
-                    println!(
-                        "{} {}: {}",
-                        if n == center {
-                            self.colors.yellow(mark)
-                        } else {
-                            mark.to_string()
-                        },
-                        self.colors.green(&format!("{:4}", n)),
-                        shown
-                    );
+                    if center == 0 || center > total {
+                        return Err(format!("list: line {} out of range 1..={}", center, total));
+                    }
+                    (
+                        center.saturating_sub(5).max(1),
+                        (center + 5).min(total),
+                        Some(center),
+                    )
+                };
+                self.list_last = Some((start, end));
+                self.print_source_range(start, end, marker);
+                Ok(Flow::Loop)
+            }
+            DebugCommand::ListPrev => {
+                let Some((prev_start, _)) = self.list_last else {
+                    return Err("list: no previous listing".into());
+                };
+                let end = prev_start.saturating_sub(1);
+                if end == 0 {
+                    println!("(beginning of file)");
+                    return Ok(Flow::Loop);
                 }
+                let start = end.saturating_sub(9).max(1);
+                self.list_last = Some((start, end));
+                let current_line = ctx
+                    .frame(self.selected)
+                    .and_then(|f| f.span.as_ref())
+                    .map(|s| s.start_line);
+                self.print_source_range(start, end, current_line);
                 Ok(Flow::Loop)
             }
             DebugCommand::Where => {
@@ -1472,6 +1738,232 @@ impl CliFrontend {
                 println!("{}", write_to_string(&v));
                 Ok(Flow::Loop)
             }
+        }
+    }
+
+    fn print_source_range(&self, start: u32, end: u32, marker: Option<u32>) {
+        for n in start..=end {
+            let text = self
+                .source_lines
+                .get((n - 1) as usize)
+                .map(|s| s.as_str())
+                .unwrap_or("");
+            let is_mark = marker == Some(n);
+            let shown = if self.colors.0 {
+                highlight_debug_line(text, None)
+            } else {
+                text.to_string()
+            };
+            println!(
+                "{} {}: {}",
+                if is_mark {
+                    self.colors.yellow(">")
+                } else {
+                    " ".to_string()
+                },
+                self.colors.green(&format!("{:4}", n)),
+                shown
+            );
+        }
+    }
+
+    fn inspect_atom(&self, v: &Value) -> String {
+        let s = write_to_string(v);
+        match v {
+            Value::Int(_) | Value::Rational(_) | Value::Real(_) | Value::Complex(_) => {
+                self.colors.yellow(&s)
+            }
+            Value::Str(_) | Value::Char(_) => self.colors.green(&s),
+            Value::Symbol(_) => self.colors.cyan(&s),
+            Value::Bool(_) => self.colors.paint("35", &s),
+            _ => self.colors.dim(&s),
+        }
+    }
+
+    fn format_inspect(&self, v: &Value) -> String {
+        let mut out = String::new();
+        let mut seen = HashSet::new();
+        self.write_inspect(v, 0, &mut out, &mut seen);
+        out
+    }
+
+    fn write_inspect(&self, v: &Value, depth: usize, out: &mut String, seen: &mut HashSet<usize>) {
+        const MAX_DEPTH: usize = 6;
+        const MAX_ITEMS: usize = 100;
+        let indent = "  ".repeat(depth);
+        let child_indent = "  ".repeat(depth + 1);
+        match v {
+            Value::Pair(p) => {
+                let ptr = Rc::as_ptr(p) as *const () as usize;
+                if seen.contains(&ptr) {
+                    out.push_str(&self.colors.dim("<cycle>"));
+                    return;
+                }
+                if depth >= MAX_DEPTH {
+                    out.push_str(&self.colors.dim("(…)"));
+                    return;
+                }
+                seen.insert(ptr);
+                let mut inserted = vec![ptr];
+                out.push_str(&self.colors.dim("(\n"));
+                let mut cur = v.clone();
+                let mut idx = 0usize;
+                while let Value::Pair(ref q) = cur {
+                    let qptr = Rc::as_ptr(q) as *const () as usize;
+                    if qptr != ptr && seen.contains(&qptr) {
+                        out.push_str(&child_indent);
+                        out.push_str(&self.colors.dim(". <cycle>\n"));
+                        break;
+                    }
+                    if qptr != ptr {
+                        seen.insert(qptr);
+                        inserted.push(qptr);
+                    }
+                    let (head, tail) = {
+                        let b = q.borrow();
+                        (b.0.clone(), b.1.clone())
+                    };
+                    out.push_str(&child_indent);
+                    out.push_str(&self.colors.dim(&format!("[{}] ", idx)));
+                    self.write_inspect(&head, depth + 1, out, seen);
+                    out.push('\n');
+                    idx += 1;
+                    if idx >= MAX_ITEMS {
+                        out.push_str(&child_indent);
+                        out.push_str(&self.colors.dim("…\n"));
+                        break;
+                    }
+                    if matches!(tail, Value::Pair(_)) {
+                        cur = tail;
+                    } else if tail.is_nil() {
+                        break;
+                    } else {
+                        out.push_str(&child_indent);
+                        out.push_str(&self.colors.dim(". "));
+                        self.write_inspect(&tail, depth + 1, out, seen);
+                        out.push('\n');
+                        break;
+                    }
+                }
+                for p in inserted {
+                    seen.remove(&p);
+                }
+                out.push_str(&indent);
+                out.push(')');
+            }
+            Value::Vector(vec) => {
+                let ptr = Rc::as_ptr(vec) as *const () as usize;
+                if seen.contains(&ptr) {
+                    out.push_str(&self.colors.dim("<cycle>"));
+                    return;
+                }
+                if depth >= MAX_DEPTH {
+                    out.push_str(&self.colors.dim("#(…)"));
+                    return;
+                }
+                seen.insert(ptr);
+                let items = vec.borrow().clone();
+                out.push_str(&self.colors.dim("#(\n"));
+                for (i, item) in items.iter().take(MAX_ITEMS).enumerate() {
+                    out.push_str(&child_indent);
+                    out.push_str(&self.colors.dim(&format!("[{}] ", i)));
+                    self.write_inspect(item, depth + 1, out, seen);
+                    out.push('\n');
+                }
+                if items.len() > MAX_ITEMS {
+                    out.push_str(&child_indent);
+                    out.push_str(&self.colors.dim("…\n"));
+                }
+                seen.remove(&ptr);
+                out.push_str(&indent);
+                out.push(')');
+            }
+            Value::Values(vals) => {
+                let ptr = Rc::as_ptr(vals) as *const () as usize;
+                if seen.contains(&ptr) {
+                    out.push_str(&self.colors.dim("<cycle>"));
+                    return;
+                }
+                if depth >= MAX_DEPTH {
+                    out.push_str(&self.colors.dim("#<values …>"));
+                    return;
+                }
+                seen.insert(ptr);
+                out.push_str(&self.colors.dim("#<values\n"));
+                for (i, item) in vals.iter().take(MAX_ITEMS).enumerate() {
+                    out.push_str(&child_indent);
+                    out.push_str(&self.colors.dim(&format!("[{}] ", i)));
+                    self.write_inspect(item, depth + 1, out, seen);
+                    out.push('\n');
+                }
+                seen.remove(&ptr);
+                out.push_str(&indent);
+                out.push('>');
+            }
+            Value::Record(rec) => {
+                let ptr = Rc::as_ptr(rec) as *const () as usize;
+                if seen.contains(&ptr) {
+                    out.push_str(&self.colors.dim("<cycle>"));
+                    return;
+                }
+                if depth >= MAX_DEPTH {
+                    out.push_str(&self.colors.dim("#<record …>"));
+                    return;
+                }
+                seen.insert(ptr);
+                let rtd = rec.rtd.borrow().clone();
+                let mut names = Vec::new();
+                collect_cli_field_names(&rtd, &mut names);
+                out.push_str(
+                    &self
+                        .colors
+                        .cyan(&format!("#<record {}>\n", sym_str(rtd.name))),
+                );
+                let fields = rec.fields.borrow().clone();
+                for (i, field) in fields.iter().enumerate() {
+                    out.push_str(&child_indent);
+                    let name = names.get(i).cloned().unwrap_or_else(|| format!("[{}]", i));
+                    out.push_str(&self.colors.cyan(&format!("{} = ", name)));
+                    self.write_inspect(field, depth + 1, out, seen);
+                    out.push('\n');
+                }
+                seen.remove(&ptr);
+                out.push_str(&indent);
+                out.push('>');
+            }
+            Value::Hashtable(ht) => {
+                let ptr = Rc::as_ptr(ht) as *const () as usize;
+                if seen.contains(&ptr) {
+                    out.push_str(&self.colors.dim("<cycle>"));
+                    return;
+                }
+                if depth >= MAX_DEPTH {
+                    out.push_str(&self.colors.dim("#<hashtable …>"));
+                    return;
+                }
+                seen.insert(ptr);
+                let entries = ht.entries.borrow().clone();
+                out.push_str(
+                    &self
+                        .colors
+                        .cyan(&format!("#<hashtable {} entries>\n", entries.len())),
+                );
+                for (k, val) in entries.iter().take(MAX_ITEMS) {
+                    out.push_str(&child_indent);
+                    out.push_str(&self.inspect_atom(k));
+                    out.push_str(&self.colors.dim(" => "));
+                    self.write_inspect(val, depth + 1, out, seen);
+                    out.push('\n');
+                }
+                if entries.len() > MAX_ITEMS {
+                    out.push_str(&child_indent);
+                    out.push_str(&self.colors.dim("…\n"));
+                }
+                seen.remove(&ptr);
+                out.push_str(&indent);
+                out.push('>');
+            }
+            _ => out.push_str(&self.inspect_atom(v)),
         }
     }
 
@@ -1570,6 +2062,8 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
         Dialect::R5rs
     };
     let breakpoints: Rc<RefCell<Vec<Breakpoint>>> = Rc::new(RefCell::new(Vec::new()));
+    let function_breakpoints: Rc<RefCell<Vec<FunctionBreakpoint>>> =
+        Rc::new(RefCell::new(Vec::new()));
     let next_id = Rc::new(Cell::new(1i64));
     loop {
         let (dialect, forms, spans) =
@@ -1598,6 +2092,20 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
                 condition: b.condition.clone(),
                 hit_condition: b.hit_condition.clone(),
                 log_message: b.log_message.clone(),
+                enabled: b.enabled,
+                hits: 0,
+            })
+            .collect();
+        let active_fn_bps: Vec<FunctionBreakpoint> = function_breakpoints
+            .borrow()
+            .iter()
+            .map(|b| FunctionBreakpoint {
+                id: b.id,
+                name: b.name.clone(),
+                condition: b.condition.clone(),
+                hit_condition: b.hit_condition.clone(),
+                log_message: b.log_message.clone(),
+                enabled: b.enabled,
                 hits: 0,
             })
             .collect();
@@ -1607,13 +2115,14 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
             line_starts,
             dialect,
             breakpoints.clone(),
+            function_breakpoints.clone(),
             next_id.clone(),
             restart.clone(),
             highlight,
             hint,
             color,
         );
-        let session = Rc::new(DebugSession::new(
+        let session = DebugSession::new(
             spans,
             env.clone(),
             dialect,
@@ -1623,7 +2132,9 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
             Box::new(frontend),
             Arc::new(AtomicBool::new(false)),
             Arc::new(AtomicBool::new(false)),
-        ));
+        );
+        session.set_function_breakpoints(active_fn_bps);
+        let session = Rc::new(session);
         let res = debug::with_session(session, || {
             crate::repl::catch_internal(|| eval::eval_program(forms, &env))
         });
@@ -1734,11 +2245,43 @@ mod tests {
                 condition: Some("(string=? s \"\u{00fc}\")".into())
             }
         );
+        assert_eq!(
+            parse_command("b add1 if (> x 3)").unwrap(),
+            DebugCommand::FuncBreak {
+                name: "add1".into(),
+                condition: Some("(> x 3)".into())
+            }
+        );
+        assert_eq!(
+            parse_command("condition 2 (= x 1)").unwrap(),
+            DebugCommand::Condition {
+                id: 2,
+                condition: Some("(= x 1)".into())
+            }
+        );
+        assert_eq!(
+            parse_command("condition 2").unwrap(),
+            DebugCommand::Condition {
+                id: 2,
+                condition: None
+            }
+        );
+        assert_eq!(
+            parse_command("disable 3").unwrap(),
+            DebugCommand::Disable(3)
+        );
+        assert_eq!(parse_command("enable 3").unwrap(), DebugCommand::Enable(3));
+        assert_eq!(parse_command("list -").unwrap(), DebugCommand::ListPrev);
+        assert!(parse_command("b 12abc").is_err());
+        assert!(parse_command("condition").is_err());
     }
 
     #[test]
     fn command_hints() {
-        assert_eq!(hint_for_input("b").as_deref(), Some("reak LINE [if EXPR]"));
+        assert_eq!(
+            hint_for_input("b").as_deref(),
+            Some("reak LINE|NAME [if EXPR]")
+        );
         assert_eq!(hint_for_input("con").as_deref(), Some("tinue"));
         assert_eq!(hint_for_input("info b").as_deref(), Some("reakpoints"));
         assert_eq!(

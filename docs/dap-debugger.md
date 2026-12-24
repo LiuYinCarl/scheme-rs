@@ -57,7 +57,7 @@ Lisp 调试器的共同前提是**程序与调试器活在同一个镜像/REPL �
   - 默认/`--stdio`：DAP 适配器，读写带 `Content-Length` 头的 JSON-RPC。
   - 带程序文件参数：交互式 CLI 调试器（rustyline 提示符、命令补全、行内提示、
     历史记录；停住时可直接输入 Scheme 表达式求值）。
-- 源码行断点（含条件断点、命中次数）、异常断点、单步（stepIn/next/stepOut）、
+- 源码行断点（含条件断点、命中次数，行号自动对齐）、函数断点、日志点、异常断点、单步（stepIn/next/stepOut）、
   continue、pause、stackTrace、scopes、variables、evaluate、setVariable（基础）、
   output 事件、terminate/disconnect。
 - 单线程模型（DAP thread id 1），与 scheme-rs 当前单线程求值一致。
@@ -200,7 +200,19 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 - **pause**：DAP 主线程设置原子标志；worker 在下一个 `Eval` 安全点停住。
 - 若停住位置无 span（纯合成代码），沿用最近一个已知 span 的位置。
 
-### 3.5 错误与异常
+### 3.5 断点行号对齐与函数断点
+
+- **行号对齐**（参考 GDB/LLDB）：请求行若没有表达式起始，解析到文件中
+  下一条有表达式的行（`resolve_line_from_starts`）；DAP `setBreakpoints`
+  返回实际对齐后的 line 并 verified=true；CLI 打印 note 并使用对齐行。
+- **函数断点**（参考 GDB `break func` / pdb / dlv）：`on_closure_enter`
+  在参数绑定后拿到 callee 的 `env2` 与调用表达式头符号名；匹配名称的
+  函数断点在此求值条件/hitCondition/日志点，并在函数体首个 `Eval` 停住
+  （reason=breakpoint，hitBreakpointIds 为函数断点 id）；支持 enabled、
+  condition、hitCondition、logMessage。直接调用 `(f ...)` 才能得到正确
+  函数名（高阶过程/匿名 lambda 目前显示 `#<procedure>`）。
+
+### 3.6 错误与异常
 
 - 异常断点过滤器：`uncaught`（默认开启）与 `all`（所有 Scheme 错误）。
   `run` 错误分支先以 `unhandled=false` 调 hook：仅 `all` 停住（此时尚未
@@ -236,8 +248,10 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 | `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`supportsCompletionsRequest`、`exceptionBreakpointFilters`；遵循 `linesStartAt1`/`columnsStartAt1` |
 | `launch` | ✅ | `program`、`args`（作为 `(command-line)` 之后可忽略/传入参数环境）、`stopOnEntry`、`cwd`；`program` 必填 |
 | `attach` | 最小 | 不支持（返回错误）；后续可做远程 |
+| `restart` | ✅ | 终止旧 worker（旧事件按 worker id 丢弃），以相同程序/断点/stopOnEntry 启动新 worker |
 | `configurationDone` | ✅ | 开始执行 |
-| `setBreakpoints` | ✅ | 按 source path 整文件替换；支持 `condition`、`hitCondition`（`N`/`==N`/`>=N`/`%N`）、`logMessage`（`{expr}` 插值）；返回每个断点的 verified（文件存在且行号落在有表达式的行）、实际 line、id |
+| `setBreakpoints` | ✅ | 按 source path 整文件替换；支持 `condition`、`hitCondition`（`N`/`==N`/`>=N`/`%N`）、`logMessage`（`{expr}` 插值）；无表达式的行自动对齐到下一条可执行行；返回 verified/实际 line/id |
+| `setFunctionBreakpoints` | ✅ | 按函数名设断点，支持 condition/hitCondition/logMessage；在函数体入口停住并返回 hitBreakpointIds |
 | `setExceptionBreakpoints` | ✅ | filters: `uncaught`（unhandled）/ `all`（含 guard 捕获，在处理器前停） |
 | `threads` | ✅ | 单线程：`{id:1, name:"main"}` |
 | `stackTrace` | ✅ | 从停住帧沿续延栈；`totalFrames` 完整；支持 `startFrame`/`levels` |
@@ -250,10 +264,10 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 | `pause` | ✅ | `allThreadsStopped` 语义；设置原子标志 |
 | `disconnect` / `terminate` | ✅ | 终止 worker/会话 |
 | `source` | 可选 | 返回源码文本（便于客户端显示没有本地文件的源码）；基础实现 |
-| `exceptionInfo` | 基础 | 返回异常消息与类型 |
+| `exceptionInfo` | ✅ | 返回异常描述、breakMode（unhandled/always）与 `details`（message/typeName/fullTypeName） |
 | `completions` | ✅ | 在选中帧/全局环境按前缀补全 Scheme 符号与关键字 |
-| `setFunctionBreakpoints` | 非目标 | 空成功 |
-| `modules`/`loadedSources` | 非目标 | 空成功 |
+| `loadedSources` | ✅ | 返回已加载的主程序 source（name/path） |
+| `modules` | 非目标 | 空成功 |
 
 ### 4.3 事件
 
@@ -282,11 +296,13 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `finish` / `o` | 运行到当前调用返回 |
 | `until [LINE]` / `adv` | 无参数同 finish；有 LINE 设一次性临时断点并继续 |
 | `up` / `u`、`down` / `dn` | 在调用栈中选外层/内层帧 |
-| `break LINE [if EXPR]` / `b` | 在 launch 文件 LINE 行设断点；可带条件表达式 |
+| `break LINE\|NAME [if EXPR]` / `b` | 行断点（行号自动对齐到下一条可执行行）或函数断点；可带条件表达式 |
 | `tbreak LINE [if EXPR]` / `tb` | 一次性临时断点，首次命中后删除 |
+| `condition ID [EXPR]` / `cond` | 设置或清除断点 ID 的条件（行/函数断点均可） |
+| `enable ID` / `disable ID` | 启用/禁用断点 ID |
 | `dprintf LINE FMT` / `dp` | 日志点：命中时插值 `{EXPR}` 打印，不停止 |
 | `delete [ID\|LINE]` / `d` | 删除断点（无参数显示/清空） |
-| `info breakpoints` / `i b` | 列出断点 |
+| `info breakpoints` / `i b` | 列出断点（含启用/禁用、条件、命中次数、日志点） |
 | `info locals\|globals\|frame\|stack\|display` | `info` 子命令别名 |
 | `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行；当前帧高亮） |
 | `frame N` / `f N` | 选择当前检查帧 |
@@ -294,9 +310,9 @@ CLI 调试器在停住时显示位置、当前表达式与源码行，然后进�
 | `globals` | 显示全局绑定（可截断） |
 | `print EXPR` / `p` | 在选中帧环境求值并打印 |
 | `eval EXPR` / `e` | 同上（Gambit/SLDB 风格直接输入表达式也可） |
-| `inspect EXPR` | 求值并显示值结构（复用 `write`） |
+| `inspect EXPR` | 递归美化打印嵌套 list/vector/record/hashtable/values（深度/条数限制、环检测、颜色） |
 | `display EXPR` / `disp`、`undisplay [N]` / `undisp` | 每次停住自动求值并打印；按编号删除或清空 |
-| `list [LINE]` / `li` | 显示源码片段（±5 行，带当前行标记） |
+| `list [LINE\|-]` / `li` | 显示源码片段；无参数连续翻页，`-` 回退，带当前行标记 |
 | `where` | 显示当前位置 |
 | `run` / `r` | 从头重跑程序（重置断点/环境，保留断点） |
 | `quit` / `q` | 退出调试器 |

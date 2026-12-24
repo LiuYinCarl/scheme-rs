@@ -1293,7 +1293,7 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
             if let Some(r) = c.rest {
                 env2.define_loc(r, list_from_vec(args[c.fixed.len()..].to_vec()));
             }
-            crate::debug::on_closure_enter(m);
+            crate::debug::on_closure_enter(m, &env2);
             let prep = prepare_body(&c.body, &env2)?;
             Ok(kick_body(m, prep))
         }

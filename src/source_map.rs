@@ -97,6 +97,22 @@ impl SourceMap {
             .map(|e| e.span.start_line)
             .collect()
     }
+
+    /// Resolve a requested breakpoint line to the requested line if it has
+    /// an expression start, otherwise the next executable start line (GDB/
+    /// LLDB style line sliding).
+    pub fn resolve_line(&self, line: u32) -> Option<u32> {
+        resolve_line_from_starts(&self.line_starts(), line)
+    }
+}
+
+/// Pick `line` if present in `starts`, else the smallest start line after it.
+pub fn resolve_line_from_starts(starts: &std::collections::HashSet<u32>, line: u32) -> Option<u32> {
+    if starts.contains(&line) {
+        Some(line)
+    } else {
+        starts.iter().copied().filter(|&l| l > line).min()
+    }
 }
 
 #[cfg(test)]

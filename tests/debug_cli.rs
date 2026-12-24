@@ -146,3 +146,62 @@ fn cli_dprintf_logpoint_and_new_navigation() {
     assert!(out.contains("#1 add1 at"), "out: {}", out);
     assert!(out.contains("Deleted display 1."), "out: {}", out);
 }
+
+#[test]
+fn cli_function_breakpoints_condition_disable_and_line_slide() {
+    // Function breakpoint + condition edit + enable/disable.
+    let path = temp_program(
+        "funcbp",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let script =
+        "b add1\nc\np x\ncondition 1 (= x 6)\nc\np x\ndisable 1\ninfo b\nenable 1\ndisable 1\nc\n";
+    let (code, out, err) = run_cli(&path, script);
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(
+        out.contains("Breakpoint 1 at function add1"),
+        "out: {}",
+        out
+    );
+    assert!(
+        out.contains("Condition of breakpoint 1 set to: (= x 6)"),
+        "out: {}",
+        out
+    );
+    assert!(out.matches("5").count() >= 1, "out: {}", out);
+    assert!(out.contains("6"), "out: {}", out);
+    assert!(out.contains("disabled"), "out: {}", out);
+    assert!(out.contains("enabled"), "out: {}", out);
+    assert!(out.contains("Program exited normally."), "out: {}", out);
+
+    // Breakpoint on a comment-only line slides to the next expression line.
+    let slide = temp_program(
+        "slide",
+        "(define (f x)\n  ; comment\n  (+ x 1))\n(display (f 5))\n(newline)\n",
+    );
+    let (code, out, err) = run_cli(&slide, "b 2\nc\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("using line 3"), "out: {}", out);
+    assert!(out.contains("Breakpoint 1 hit."), "out: {}", out);
+    assert!(out.contains(":3:"), "out: {}", out);
+}
+
+#[test]
+fn cli_list_scrolling_and_rich_inspect() {
+    let mut src = String::new();
+    for i in 1..=12 {
+        src.push_str(&format!("(define a{:<2} {})\n", i, i));
+    }
+    let path = temp_program("listing", &src);
+    let (code, out, err) = run_cli(&path, "list\nlist\nlist -\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("(define a7  7)"), "out: {}", out);
+    assert_eq!(out.matches("(define a7  7)").count(), 1, "out: {}", out);
+    assert!(out.contains("(define a12 12)"), "out: {}", out);
+
+    let (code, out, err) = run_cli(&path, "inspect '(1 (2 3))\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("[0] 1"), "out: {}", out);
+    assert!(out.contains("[0] 2"), "out: {}", out);
+    assert!(out.contains("[1] 3"), "out: {}", out);
+}

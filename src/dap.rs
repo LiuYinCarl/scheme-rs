@@ -18,7 +18,8 @@ use serde_json::{json, Value as Json};
 
 use crate::builtins;
 use crate::debug::{
-    self, Breakpoint, DebugFrontend, DebugSession, ResumeAction, StopContext, StopReason,
+    self, Breakpoint, DebugFrontend, DebugSession, FunctionBreakpoint, ResumeAction, StopContext,
+    StopReason,
 };
 use crate::dialect::Dialect;
 use crate::eval;
@@ -70,9 +71,14 @@ pub fn write_message<W: Write>(w: &mut W, msg: &Json) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // Channels
 
+struct WorkerMessage {
+    id: u64,
+    event: WorkerEvent,
+}
+
 enum Event {
     Client(Json),
-    Worker(WorkerEvent),
+    Worker(WorkerMessage),
     Eof,
 }
 
@@ -116,6 +122,7 @@ enum InspectRequest {
     },
     UpdateConfig {
         breakpoints: Vec<Breakpoint>,
+        function_breakpoints: Vec<FunctionBreakpoint>,
         filters: Option<Vec<String>>,
     },
     Completions {
@@ -137,6 +144,7 @@ enum WorkerCommand {
 // Worker-side frontend
 
 struct DapFrontend {
+    worker_id: u64,
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<Event>,
 }
@@ -147,10 +155,13 @@ impl DebugFrontend for DapFrontend {
             StopReason::Exception(msg) => Some(msg.clone()),
             _ => None,
         };
-        let _ = self.event_tx.send(Event::Worker(WorkerEvent::Stopped {
-            reason: reason.dap_reason().to_string(),
-            hit_ids: reason.hit_breakpoint_ids(),
-            description,
+        let _ = self.event_tx.send(Event::Worker(WorkerMessage {
+            id: self.worker_id,
+            event: WorkerEvent::Stopped {
+                reason: reason.dap_reason().to_string(),
+                hit_ids: reason.hit_breakpoint_ids(),
+                description,
+            },
         }));
         loop {
             match self.cmd_rx.recv() {
@@ -166,9 +177,12 @@ impl DebugFrontend for DapFrontend {
     }
 
     fn on_output(&mut self, text: &str) {
-        let _ = self.event_tx.send(Event::Worker(WorkerEvent::Output {
-            category: "console".into(),
-            text: text.to_string(),
+        let _ = self.event_tx.send(Event::Worker(WorkerMessage {
+            id: self.worker_id,
+            event: WorkerEvent::Output {
+                category: "console".into(),
+                text: text.to_string(),
+            },
         }));
     }
 }
@@ -281,12 +295,14 @@ fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String
         }
         InspectRequest::UpdateConfig {
             breakpoints,
+            function_breakpoints,
             filters,
         } => {
             if let Some(f) = filters {
                 ctx.session.set_exception_filters(f);
             }
             ctx.session.set_breakpoints(breakpoints);
+            ctx.session.set_function_breakpoints(function_breakpoints);
             Ok(Json::Null)
         }
         InspectRequest::Completions { prefix, frame_id } => {
@@ -304,10 +320,12 @@ fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String
 // Worker thread
 
 struct WorkerConfig {
+    worker_id: u64,
     program: String,
     content: String,
     default_dialect: Dialect,
     breakpoints: Vec<Breakpoint>,
+    function_breakpoints: Vec<FunctionBreakpoint>,
     filters: Vec<String>,
     stop_on_entry: bool,
     event_tx: Sender<Event>,
@@ -319,10 +337,12 @@ struct WorkerConfig {
 fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
     thread::spawn(move || {
         let WorkerConfig {
+            worker_id,
             program,
             content,
             default_dialect,
             breakpoints,
+            function_breakpoints,
             filters,
             stop_on_entry,
             event_tx,
@@ -334,16 +354,22 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
         let (dialect, forms, spans) = match parsed {
             Ok(x) => x,
             Err(reader::ReadError::Eof) => {
-                let _ = event_tx.send(Event::Worker(WorkerEvent::Terminated {
-                    exit_code: 2,
-                    error: Some("unexpected end of input".into()),
+                let _ = event_tx.send(Event::Worker(WorkerMessage {
+                    id: worker_id,
+                    event: WorkerEvent::Terminated {
+                        exit_code: 2,
+                        error: Some("unexpected end of input".into()),
+                    },
                 }));
                 return;
             }
             Err(reader::ReadError::Msg(m)) => {
-                let _ = event_tx.send(Event::Worker(WorkerEvent::Terminated {
-                    exit_code: 2,
-                    error: Some(m),
+                let _ = event_tx.send(Event::Worker(WorkerMessage {
+                    id: worker_id,
+                    event: WorkerEvent::Terminated {
+                        exit_code: 2,
+                        error: Some(m),
+                    },
                 }));
                 return;
             }
@@ -353,19 +379,23 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
         // debuggee from stealing the DAP protocol stream on stdin.
         let sink_tx = event_tx.clone();
         crate::port::set_output_hook(Some(StdRc::new(move |text: &str, is_err: bool| {
-            let _ = sink_tx.send(Event::Worker(WorkerEvent::Output {
-                category: if is_err { "stderr" } else { "stdout" }.into(),
-                text: text.to_string(),
+            let _ = sink_tx.send(Event::Worker(WorkerMessage {
+                id: worker_id,
+                event: WorkerEvent::Output {
+                    category: if is_err { "stderr" } else { "stdout" }.into(),
+                    text: text.to_string(),
+                },
             }));
         })));
         let prev_in = crate::port::current_input();
         crate::port::set_current_input(crate::port::Port::open_input_string(""));
 
         let frontend = DapFrontend {
+            worker_id,
             cmd_rx,
             event_tx: event_tx.clone(),
         };
-        let session = StdRc::new(DebugSession::new(
+        let session = DebugSession::new(
             spans,
             env.clone(),
             dialect,
@@ -375,7 +405,9 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
             Box::new(frontend),
             pause,
             abort,
-        ));
+        );
+        session.set_function_breakpoints(function_breakpoints);
+        let session = StdRc::new(session);
         let result = debug::with_session(session, || {
             crate::repl::catch_internal(|| eval::eval_program(forms, &env))
         });
@@ -406,7 +438,10 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
                 error: Some(e),
             },
         };
-        let _ = event_tx.send(Event::Worker(ev));
+        let _ = event_tx.send(Event::Worker(WorkerMessage {
+            id: worker_id,
+            event: ev,
+        }));
     })
 }
 
@@ -417,6 +452,15 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
 struct DapBp {
     id: i64,
     line: u32,
+    condition: Option<String>,
+    hit_condition: Option<String>,
+    log_message: Option<String>,
+}
+
+#[derive(Clone)]
+struct DapFunctionBp {
+    id: i64,
+    name: String,
     condition: Option<String>,
     hit_condition: Option<String>,
     log_message: Option<String>,
@@ -433,8 +477,11 @@ struct ServerState {
     one_based_lines: bool,
     one_based_columns: bool,
     breakpoints: HashMap<String, Vec<DapBp>>,
+    function_breakpoints: Vec<DapFunctionBp>,
     exception_filters: Vec<String>,
     source_lines: HashMap<String, HashSet<u32>>,
+    next_worker_id: u64,
+    worker_id: u64,
     worker: Option<JoinHandle<()>>,
     cmd_tx: Option<Sender<WorkerCommand>>,
     pause: Arc<AtomicBool>,
@@ -444,6 +491,7 @@ struct ServerState {
     terminated: bool,
     pending_sync: bool,
     last_exception: Option<String>,
+    last_exception_mode: String,
     shutdown_after_terminate: bool,
     exit_now: bool,
 }
@@ -465,8 +513,11 @@ impl ServerState {
             one_based_lines: true,
             one_based_columns: true,
             breakpoints: HashMap::new(),
+            function_breakpoints: Vec::new(),
             exception_filters: Vec::new(),
             source_lines: HashMap::new(),
+            next_worker_id: 0,
+            worker_id: 0,
             worker: None,
             cmd_tx: None,
             pause: Arc::new(AtomicBool::new(false)),
@@ -476,6 +527,7 @@ impl ServerState {
             terminated: false,
             pending_sync: false,
             last_exception: None,
+            last_exception_mode: "unhandled".into(),
             shutdown_after_terminate: false,
             exit_now: false,
         }
@@ -560,12 +612,73 @@ impl ServerState {
                     condition: b.condition.clone(),
                     hit_condition: b.hit_condition.clone(),
                     log_message: b.log_message.clone(),
+                    enabled: true,
                     hits: 0,
                 })
             })
             .collect();
         bps.sort_by_key(|b| b.id);
         bps
+    }
+
+    fn engine_function_breakpoints(&self) -> Vec<FunctionBreakpoint> {
+        let mut bps: Vec<FunctionBreakpoint> = self
+            .function_breakpoints
+            .iter()
+            .map(|b| FunctionBreakpoint {
+                id: b.id,
+                name: b.name.clone(),
+                condition: b.condition.clone(),
+                hit_condition: b.hit_condition.clone(),
+                log_message: b.log_message.clone(),
+                enabled: true,
+                hits: 0,
+            })
+            .collect();
+        bps.sort_by_key(|b| b.id);
+        bps
+    }
+
+    /// Spawn a fresh evaluator worker for the current program/config. The old
+    /// worker (if any) must already have been aborted by the caller.
+    fn start_worker(&mut self) -> Result<u64, String> {
+        let Some(program) = self.program.clone() else {
+            return Err("launch first".into());
+        };
+        let Some(content) = self.content.clone() else {
+            return Err("launch first".into());
+        };
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        self.next_worker_id += 1;
+        let worker_id = self.next_worker_id;
+        let pause = Arc::new(AtomicBool::new(false));
+        let abort = Arc::new(AtomicBool::new(false));
+        let cfg = WorkerConfig {
+            worker_id,
+            program,
+            content,
+            default_dialect: self.default_dialect,
+            breakpoints: self.engine_breakpoints(),
+            function_breakpoints: self.engine_function_breakpoints(),
+            filters: self.exception_filters.clone(),
+            stop_on_entry: self.stop_on_entry,
+            event_tx: self.tx.clone(),
+            cmd_rx,
+            pause: pause.clone(),
+            abort: abort.clone(),
+        };
+        self.worker_id = worker_id;
+        self.pause = pause;
+        self.abort = abort;
+        self.cmd_tx = Some(cmd_tx);
+        self.worker = Some(spawn_worker(cfg));
+        self.configured = true;
+        self.stopped = false;
+        self.terminated = false;
+        self.pending_sync = false;
+        self.last_exception = None;
+        self.last_exception_mode = "unhandled".into();
+        Ok(worker_id)
     }
 
     fn forward_inspect(&mut self, req: &Json, request: InspectRequest) {
@@ -618,6 +731,7 @@ impl ServerState {
 
     fn sync_worker_config(&mut self) {
         let breakpoints = self.engine_breakpoints();
+        let function_breakpoints = self.engine_function_breakpoints();
         let filters = self.exception_filters.clone();
         if !self.stopped {
             self.pending_sync = true;
@@ -631,6 +745,7 @@ impl ServerState {
             .send(WorkerCommand::Inspect {
                 request: InspectRequest::UpdateConfig {
                     breakpoints,
+                    function_breakpoints,
                     filters: Some(filters),
                 },
                 reply: rtx,
@@ -718,9 +833,9 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 "supportsSetVariable": true,
                 "supportsExceptionInfoRequest": true,
                 "supportsCompletionsRequest": true,
-                "supportsRestartRequest": false,
+                "supportsRestartRequest": true,
                 "supportsStepBack": false,
-                "supportsFunctionBreakpoints": false,
+                "supportsFunctionBreakpoints": true,
                 "supportsBreakpointLocationsRequest": false,
                 "exceptionBreakpointFilters": [
                     {"filter": "uncaught", "label": "Uncaught Exceptions", "default": true},
@@ -782,31 +897,10 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 state.respond_ok(&msg, None);
                 return;
             }
-            let Some(program) = state.program.clone() else {
-                state.respond_err(&msg, "no program");
+            if let Err(e) = state.start_worker() {
+                state.respond_err(&msg, e);
                 return;
-            };
-            let Some(content) = state.content.clone() else {
-                state.respond_err(&msg, "no program");
-                return;
-            };
-            let (cmd_tx, cmd_rx) = mpsc::channel();
-            let bps = state.engine_breakpoints();
-            let cfg = WorkerConfig {
-                program,
-                content,
-                default_dialect: state.default_dialect,
-                breakpoints: bps,
-                filters: state.exception_filters.clone(),
-                stop_on_entry: state.stop_on_entry,
-                event_tx: state.tx.clone(),
-                cmd_rx,
-                pause: state.pause.clone(),
-                abort: state.abort.clone(),
-            };
-            state.cmd_tx = Some(cmd_tx);
-            state.worker = Some(spawn_worker(cfg));
-            state.configured = true;
+            }
             state.respond_ok(&msg, None);
             state.send_event("thread", json!({"reason": "started", "threadId": 1}));
         }
@@ -827,11 +921,13 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             let mut response = Vec::new();
             for bp in requested {
                 let raw_line = bp.get("line").and_then(Json::as_u64).unwrap_or(0) as u32;
-                let line = if state.one_based_lines {
+                let requested_line = if state.one_based_lines {
                     raw_line
                 } else {
                     raw_line.saturating_add(1)
                 };
+                let resolved = crate::source_map::resolve_line_from_starts(&lines, requested_line);
+                let line = resolved.unwrap_or(requested_line);
                 let out_line = if state.one_based_lines {
                     line
                 } else {
@@ -854,7 +950,7 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                     .map(|s| s.to_string());
                 let id = state.next_bp_id;
                 state.next_bp_id += 1;
-                let verified = line > 0 && lines.contains(&line);
+                let verified = resolved.is_some();
                 stored.push(DapBp {
                     id,
                     line,
@@ -897,7 +993,52 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             state.respond_ok(&msg, Some(json!({"breakpoints": bps})));
         }
         "setFunctionBreakpoints" => {
-            state.respond_ok(&msg, Some(json!({"breakpoints": []})));
+            let requested = args
+                .get("breakpoints")
+                .and_then(Json::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let mut stored = Vec::new();
+            let mut response = Vec::new();
+            for bp in requested {
+                let name = bp
+                    .get("name")
+                    .and_then(Json::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let condition = bp
+                    .get("condition")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string());
+                let hit_condition = bp
+                    .get("hitCondition")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| s.to_string());
+                let log_message = bp
+                    .get("logMessage")
+                    .and_then(Json::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string());
+                let id = state.next_bp_id;
+                state.next_bp_id += 1;
+                let verified = !name.is_empty();
+                stored.push(DapFunctionBp {
+                    id,
+                    name,
+                    condition,
+                    hit_condition,
+                    log_message,
+                });
+                response.push(json!({"id": id, "verified": verified}));
+            }
+            state.function_breakpoints = stored;
+            if state.configured {
+                state.sync_worker_config();
+            }
+            state.respond_ok(&msg, Some(json!({"breakpoints": response})));
         }
         "threads" => {
             state.respond_ok(&msg, Some(json!({"threads": [{"id": 1, "name": "main"}]})));
@@ -1012,6 +1153,23 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 state.respond_ok(&msg, None);
             }
         }
+        "restart" => {
+            if state.program.is_none() || state.content.is_none() {
+                state.respond_err(&msg, "restart: launch first");
+                return;
+            }
+            // Stop the old worker; its events carry the old worker id and are
+            // ignored while the fresh worker starts with the same config.
+            state.abort_worker();
+            let _ = state.worker.take();
+            match state.start_worker() {
+                Ok(_) => {
+                    state.respond_ok(&msg, None);
+                    state.send_event("thread", json!({"reason": "started", "threadId": 1}));
+                }
+                Err(e) => state.respond_err(&msg, e),
+            }
+        }
         "terminate" | "disconnect" => {
             state.abort_worker();
             state.shutdown_after_terminate = true;
@@ -1047,19 +1205,36 @@ fn handle_client(state: &mut ServerState, msg: Json) {
         "exceptionInfo" => match &state.last_exception {
             Some(msg_text) => {
                 let text = msg_text.clone();
+                let mode = state.last_exception_mode.clone();
                 state.respond_ok(
                     &msg,
                     Some(json!({
                         "exceptionId": "scheme-error",
                         "description": text,
-                        "breakMode": "unhandled"
+                        "breakMode": mode,
+                        "details": {
+                            "message": text,
+                            "typeName": "scheme-error",
+                            "fullTypeName": "scheme-error"
+                        }
                     })),
                 );
             }
             None => state.respond_err(&msg, "no exception"),
         },
         "loadedSources" => {
-            state.respond_ok(&msg, Some(json!({"sources": []})));
+            let sources: Vec<Json> = state
+                .program
+                .iter()
+                .map(|p| {
+                    let name = Path::new(p)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| p.clone());
+                    json!({"name": name, "path": p})
+                })
+                .collect();
+            state.respond_ok(&msg, Some(json!({"sources": sources})));
         }
         "modules" => {
             state.respond_ok(&msg, Some(json!({"modules": [], "totalModules": 0})));
@@ -1070,8 +1245,11 @@ fn handle_client(state: &mut ServerState, msg: Json) {
     }
 }
 
-fn handle_worker_event(state: &mut ServerState, ev: WorkerEvent) {
-    match ev {
+fn handle_worker_event(state: &mut ServerState, msg: WorkerMessage) {
+    if msg.id != state.worker_id {
+        return; // stale event from a worker replaced by restart
+    }
+    match msg.event {
         WorkerEvent::Output { category, text } => {
             state.send_event("output", json!({"category": category, "output": text}));
         }
@@ -1087,6 +1265,11 @@ fn handle_worker_event(state: &mut ServerState, ev: WorkerEvent) {
             state.stopped = true;
             if reason == "exception" {
                 state.last_exception = description.clone();
+                state.last_exception_mode = if state.exception_filters.iter().any(|f| f == "all") {
+                    "always".into()
+                } else {
+                    "unhandled".into()
+                };
             } else {
                 state.last_exception = None;
             }

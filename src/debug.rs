@@ -174,6 +174,18 @@ pub struct Breakpoint {
     /// DAP logpoint / GDB dprintf message. When set, a hit prints the
     /// interpolated message instead of stopping.
     pub log_message: Option<String>,
+    pub enabled: bool,
+    pub hits: u32,
+}
+
+#[derive(Clone)]
+pub struct FunctionBreakpoint {
+    pub id: i64,
+    pub name: String,
+    pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+    pub log_message: Option<String>,
+    pub enabled: bool,
     pub hits: u32,
 }
 
@@ -211,6 +223,10 @@ pub struct DebugSession {
     pub root_env: Rc<Env>,
     pub dialect: Dialect,
     breakpoints: RefCell<Vec<Breakpoint>>,
+    function_breakpoints: RefCell<Vec<FunctionBreakpoint>>,
+    /// Function-breakpoint ids that fired on the current call; consumed by
+    /// the next Eval event (once parameters are bound and body starts).
+    pending_fn_stops: RefCell<Vec<i64>>,
     exception_filters: RefCell<Vec<String>>,
     stop_on_entry: bool,
     entry_stopped: Cell<bool>,
@@ -243,6 +259,8 @@ impl DebugSession {
             root_env,
             dialect,
             breakpoints: RefCell::new(breakpoints),
+            function_breakpoints: RefCell::new(Vec::new()),
+            pending_fn_stops: RefCell::new(Vec::new()),
             exception_filters: RefCell::new(exception_filters),
             stop_on_entry,
             entry_stopped: Cell::new(false),
@@ -272,6 +290,21 @@ impl DebugSession {
 
     pub fn breakpoints_snapshot(&self) -> Vec<Breakpoint> {
         self.breakpoints.borrow().clone()
+    }
+
+    pub fn set_function_breakpoints(&self, mut bps: Vec<FunctionBreakpoint>) {
+        let old = self.function_breakpoints.borrow();
+        for bp in &mut bps {
+            if let Some(prev) = old.iter().find(|b| b.id == bp.id) {
+                bp.hits = prev.hits;
+            }
+        }
+        drop(old);
+        *self.function_breakpoints.borrow_mut() = bps;
+    }
+
+    pub fn function_breakpoints_snapshot(&self) -> Vec<FunctionBreakpoint> {
+        self.function_breakpoints.borrow().clone()
     }
 
     pub fn set_exception_filters(&self, filters: Vec<String>) {
@@ -359,7 +392,7 @@ impl DebugSession {
             .breakpoints
             .borrow()
             .iter()
-            .filter(|b| b.line == line && b.file == file)
+            .filter(|b| b.enabled && b.line == line && b.file == file)
             .map(|b| Candidate {
                 id: b.id,
                 condition: b.condition.clone(),
@@ -595,7 +628,14 @@ pub fn before_eval(m: &mut Machine, expr: &Value, env: &Rc<Env>) -> Result<(), S
         reason = Some(StopReason::Entry);
     } else if session.pause_flag.swap(false, Ordering::Relaxed) {
         reason = Some(StopReason::Pause);
-    } else if !bp_suppressed {
+    }
+    if reason.is_none() {
+        let pending: Vec<i64> = session.pending_fn_stops.borrow_mut().drain(..).collect();
+        if !pending.is_empty() {
+            reason = Some(StopReason::Breakpoint(pending));
+        }
+    }
+    if reason.is_none() && !bp_suppressed {
         if let Some(hits) = session.check_breakpoints(m, env) {
             reason = Some(StopReason::Breakpoint(hits));
         }
@@ -631,10 +671,12 @@ pub fn before_eval(m: &mut Machine, expr: &Value, env: &Rc<Env>) -> Result<(), S
     Ok(())
 }
 
-/// Called right before a closure body starts evaluating. Maintains a shadow
-/// call stack; a tail call has the same continuation pointer as the previous
-/// call and replaces its entry.
-pub fn on_closure_enter(m: &Machine) {
+/// Called right before a closure body starts evaluating (with the freshly
+/// bound parameter environment). Maintains a shadow call stack; a tail call
+/// has the same continuation pointer as the previous call and replaces its
+/// entry. Function breakpoints are evaluated here in the callee environment
+/// and stop at the first body Eval.
+pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
     let Some(session) = active_session() else {
         return;
     };
@@ -652,17 +694,61 @@ pub fn on_closure_enter(m: &Machine) {
         .map(expr_name)
         .filter(|n| n != "eval")
         .unwrap_or_else(|| "#<procedure>".into());
-    let mut calls = session.calls.borrow_mut();
-    while calls.last().is_some_and(|c| c.return_cont == cur) {
-        calls.pop();
+    {
+        let mut calls = session.calls.borrow_mut();
+        while calls.last().is_some_and(|c| c.return_cont == cur) {
+            calls.pop();
+        }
+        calls.push(CallEntry {
+            return_cont: cur,
+            run_tag: m.debug_tag,
+            caller_env: m.cur_env.clone(),
+            call_span: m.cur_span.clone(),
+            name: name.clone(),
+        });
     }
-    calls.push(CallEntry {
-        return_cont: cur,
-        run_tag: m.debug_tag,
-        caller_env: m.cur_env.clone(),
-        call_span: m.cur_span.clone(),
-        name,
-    });
+
+    // Function breakpoints matching this call name.
+    let candidates: Vec<FunctionBreakpoint> = session
+        .function_breakpoints
+        .borrow()
+        .iter()
+        .filter(|b| b.enabled && b.name == name)
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+    let mut pending = Vec::new();
+    for cand in candidates {
+        if let Some(cond) = &cand.condition {
+            match eval_condition(cond, env2, session.dialect) {
+                Ok(v) if v.is_truthy() => {}
+                _ => continue,
+            }
+        }
+        let mut fired = false;
+        {
+            let mut bps = session.function_breakpoints.borrow_mut();
+            if let Some(bp) = bps.iter_mut().find(|b| b.id == cand.id) {
+                bp.hits = bp.hits.saturating_add(1);
+                fired = hit_condition_met(bp.hits, cand.hit_condition.as_deref());
+            }
+        }
+        if !fired {
+            continue;
+        }
+        match &cand.log_message {
+            Some(msg) => {
+                let rendered = interpolate_log_message(msg, env2, session.dialect);
+                session.frontend.borrow_mut().on_output(&rendered);
+            }
+            None => pending.push(cand.id),
+        }
+    }
+    if !pending.is_empty() {
+        session.pending_fn_stops.borrow_mut().extend(pending);
+    }
 }
 
 /// Called on an uncaught evaluator error. Returns `true` if the frontend

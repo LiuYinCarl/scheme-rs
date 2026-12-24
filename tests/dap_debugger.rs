@@ -358,6 +358,13 @@ fn dap_exception_stops_and_reports() {
     let info = c.request("exceptionInfo", json!({"threadId": 1}));
     assert_eq!(info["success"], json!(true));
     assert!(info["body"]["description"].as_str().is_some());
+    assert_eq!(
+        info["body"]["details"]["message"],
+        info["body"]["description"]
+    );
+    let sources = c.request("loadedSources", json!({}));
+    assert_eq!(sources["success"], json!(true));
+    assert_eq!(sources["body"]["sources"][0]["path"], json!(path));
     c.request("continue", json!({"threadId": 1}));
     let terminated = c.wait_event("terminated");
     assert_eq!(terminated["event"], json!("terminated"));
@@ -621,5 +628,116 @@ fn dap_record_and_hashtable_expansion() {
     c.request("continue", json!({"threadId": 1}));
     c.wait_event("terminated");
     assert!(c.drain_outputs().contains("ready\n"));
+    c.disconnect();
+}
+
+#[test]
+fn dap_breakpoint_slides_to_next_expression_line() {
+    let path = temp_program(
+        "slide",
+        "(define (f x)\n  ; comment-only line\n  (+ x 1))\n(display (f 5))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    let r = c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    assert_eq!(
+        r["body"]["breakpoints"][0]["verified"],
+        json!(true),
+        "{}",
+        r
+    );
+    assert_eq!(r["body"]["breakpoints"][0]["line"], json!(3), "{}", r);
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["body"]["stackFrames"][0]["line"], json!(3));
+    c.disconnect();
+    let _ = c.wait_event("terminated");
+}
+
+#[test]
+fn dap_function_breakpoints_with_condition() {
+    let path = temp_program(
+        "funcbp",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    let r = c.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints": [{"name": "add1", "condition": "(= x 6)"}]}),
+    );
+    assert_eq!(
+        r["success"],
+        json!(true),
+        "setFunctionBreakpoints failed: {}",
+        r
+    );
+    assert_eq!(r["body"]["breakpoints"][0]["verified"], json!(true));
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    assert_eq!(ev["body"]["hitBreakpointIds"].as_array().unwrap().len(), 1);
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["body"]["stackFrames"][0]["line"], json!(2));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let x = c.request("evaluate", json!({"expression": "x", "frameId": fid}));
+    assert_eq!(x["body"]["result"], json!("6"));
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("terminated");
+    assert!(c.drain_outputs().contains("7\n"));
+    c.disconnect();
+}
+
+#[test]
+fn dap_restart_reuses_program_and_breakpoints() {
+    let path = temp_program(
+        "restart",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let _ = c.wait_event("stopped");
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let x1 = c.request("evaluate", json!({"expression": "x", "frameId": fid}));
+    assert_eq!(x1["body"]["result"], json!("5"));
+
+    let r = c.request("restart", json!({}));
+    assert_eq!(r["success"], json!(true), "restart failed: {}", r);
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let x1 = c.request("evaluate", json!({"expression": "x", "frameId": fid}));
+    assert_eq!(x1["body"]["result"], json!("5"));
+    // No stale terminated event from the replaced worker.
+    assert!(
+        !c.pending
+            .iter()
+            .any(|m| m.get("event").and_then(Json::as_str) == Some("terminated")),
+        "stale event leaked: {:?}",
+        c.pending
+    );
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("stopped");
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("terminated");
+    assert!(c.drain_outputs().contains("7\n"));
     c.disconnect();
 }
