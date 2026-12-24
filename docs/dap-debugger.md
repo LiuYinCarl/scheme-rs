@@ -1,0 +1,344 @@
+# DAP 调试器设计与 Lisp 系调试器调研
+
+本文档是 scheme-rs 调试器的设计依据：先总结 Lisp 系主流调试器的交互模型，
+再把它们映射到 Debug Adapter Protocol (DAP)，最后给出独立程序
+`scheme-rs-dap` 的实现架构。调研时间：2026-12；主要资料来源见文末。
+
+## 1. 调研：Lisp 系调试器都在做什么
+
+Lisp 调试器的共同前提是**程序与调试器活在同一个镜像/REPL 里**，因此很少
+依赖"启动一个被调试进程再断点暂停"的模型，而是围绕**条件（condition）、
+重启（restart）、活动堆栈帧和交互式求值**设计。
+
+| 系统 | 核心机制 | 值得借鉴的设计 | 在 scheme-rs 的约束 |
+|---|---|---|---|
+| **Common Lisp: SLIME / SWANK / SLDB** | `*debugger-hook*` 拦截条件；SWANK 协议把条件、restart 列表、backtrace 帧发给 Emacs；每帧可在该帧词法环境中 `eval` | 1) 停下来的第一屏同时给出 condition + restarts + backtrace；2) 帧导航（up/down）；3) `sldb-eval-in-frame` 在选中帧环境求值；4) 步进（依实现而异）；5) 交互式 inspect | 条件系统已有 R6RS conditions，但没有 restart。帧内求值和 backtrace 可以直接吸收；restart 留作扩展 |
+| **SLY**（SLIME 的 fork） | 同类 SLDB，协议更现代；支持 `sly-db` 的帧/重启/步进 | 同 SLIME；调试器状态与 REPL 共享一个连接 | 同样适用 |
+| **SBCL / LispWorks / Allegro 原生调试器** | 条件系统 + restart；`trace`、`break`、`step`、`inspect`、`time`；LispWorks 有 GUI 调试器 | "错误不是终止，而是进入调试器并可选择重启"；`inspect` 对象浏览器 | scheme-rs 错误目前是 `Result<_, String>`，不可恢复；v1 先在错误点停住，continue 后按原逻辑退出 |
+| **Guile** | VM trap / breakpoint 基础设施；`source properties` 侧表把源码行列挂到刚分配的 datum；VM 栈 + 源码属性 | 1) 用低层 trap 机制实现断点；2) 文件读取时记录 source properties（历史上因 symbol/interned 原子无法挂属性而有局限）；3) 栈帧带源码位置 | 对应 scheme-rs 的显式续延栈 + reader side-table span；原子不可挂 span 的局限也相同，用"继承外层表达式 span"规避 |
+| **Chez Scheme** | `trace`（正确区分 tail/non-tail 缩进）、交互式 debugger、interactive inspector、object inspector、`where` 定位对象 | 追踪格式；出错后交互式 inspect；把 continuation 暴露给用户检查 | 已有 `trace`；v1 提供 `inspect`/`variables` 基础版，复用 `printer` |
+| **MIT/GNU Scheme** | 命令行调试器；subproblem/reduction 概念；`trace`；`break`；`where` | "subproblem/reduction" 解释求值过程，便于教学式步进 | 可用于 CLII 的 `where`/`list` 提示；不做完整 reduction 历史 |
+| **Gambit** | REPL 内建 `,b` 断点、`,s` 单步、停住后进入 nested REPL；`step-level-set!` | 调试命令是 REPL 的元命令，停住时直接进嵌套 REPL；断点/单步在 REPL 内完成 | CLI 调试器采用同样的嵌套命令循环：停住时可求值表达式 |
+| **Chicken: Feathers** | 编译期 `-d3` 注入 debug events；Tcl/Tk 前端；显示源码、按行断点、单步、参数/全局树视图、调用踪迹（不是严格栈）、C 视图 | 1) 源码行上标注 debug event；2) 值树按需展开；3) 诚实说明"调用踪迹"而非栈 | 值按需展开对应 DAP `variablesReference`；scheme-rs 显式栈比 Feathers 更容易给真栈 |
+| **Racket: DrRacket** | 代数 stepper（按 reduction 展示 before/after，用 continuation marks 插桩）；`errortrace` 提供表达式级上下文；`debug` 库 | 1) 步进展示"下一个 redex → 结果"；2) 插桩（instrumentation）不改源码；3) 源码位置由展开过程保留 | 显式续延机可在每个 `Eval` 事件处暂停；v1 做行级而不是 redex 级步进，red ex 历史留作增强 |
+| **Geiser** | Emacs 与多种 Scheme 的连接；REPL、求值、文档、跳转；调试能力随后端（Guile/Racket/Chicken/...）而异 | 编辑器集成以 REPL 连接为中心；错误在 REPL 中展开 | DAP 负责编辑器集成，CLI 保留 REPL 体验 |
+| **Clojure: CIDER debugger** | instrumentation 注入断点/步进钩子；`#break`；命令 `n` next、`i` step in、`o` step out、`c` continue、`q` quit；`cider-inspect`；异常断点 | 无源码修改的插桩、断点/步进/异常过滤、inspect 值；与 REPL 连接共享状态 | 不能改源码也能插桩：scheme-rs 在求值器 hook 处拦截，无需改写程序文本 |
+| **Clojure: FlowStorm** | 记录整个执行 trace（含函数调用、参数、返回值、局部变量），离线/在线时间旅行调试 | 值浏览器、调用树、时间旅行 | v1 不做全量 trace 记录（性能/内存代价大）；显式栈 + 可选 trace 是后续方向 |
+| **Emacs Lisp: Edebug** | 源码级插桩（instrumentation），支持 step/next/continue、断点、条件断点、watchpoint、求值 | 条件断点、求值窗口、单步命令语义按"表达式"定义 | 支持条件断点；watchpoint 留待后续 |
+
+### 1.1 调研结论
+
+1. **Lisp 调试器的灵魂是交互式、可求值的停顿点**：停住后不只是看栈，还能在
+   选中帧的词法环境里求值、检查对象。DAP 的 `evaluate` + `scopes` +
+   `variables` 正好表达这三件事。
+2. **编辑器协议现状**：Lisp 生态的成熟调试协议是 SWANK/SLYNK（Common Lisp）、
+   nREPL + CIDER middleware（Clojure）、DrRacket 内部协议，**几乎没有成熟
+   的 DAP 实现**（GitHub 上 DAP 相关 Lisp 仓库屈指可数）。因此 scheme-rs 做
+   DAP 没有可以直接照搬的适配器，需要自己把 Scheme 语义映射到 DAP 词汇。
+3. **源码位置是核心难点**：Guile、Racket、Chicken 都投入在 reader/expander
+   保留位置。scheme-rs 的 reader 目前不记录位置、Value 不含 span，且宏展开
+   会生成新 datum。v1 用 side-table（按对象身份）记录源码位置，合成表达式
+   继承外层位置；不改动 Value 表示。
+4. **求值器形态反而有利**：scheme-rs 的 trampoline 有显式续延栈（自然对应
+   调用栈）和稳定的 `Eval` 事件（自然对应断点/步进安全点），`call/cc` 快照
+   会连同调试帧一起保存，天然支持"跨续延重入后继续调试"。
+5. **重启（restart）暂不实现**：R6RS conditions 没有 restart 协议；v1 提供
+   exception break + 帧内求值 + 变量检查，restart 作为后续扩展。
+6. **Lisp 传统命令最有用的一组**（SLIME/Gambit/CIder 的交集）：`continue`、
+   `next`/`step`（step into）、`finish`（step out）、`break`、`delete`、
+   `backtrace`/`bt`、`frame`、`locals`、`print`/`eval`、`inspect`、`list`、
+   `where`、`help`、`quit`。CLI 与 DAP 共用同一引擎，两种入口都支持。
+
+## 2. 目标与非目标（v1）
+
+### 目标
+
+- 独立可执行程序 **`scheme-rs-dap`**：
+  - 默认/`--stdio`：DAP 适配器，读写带 `Content-Length` 头的 JSON-RPC。
+  - 带程序文件参数：交互式 CLI 调试器（rustyline 提示符、命令补全、行内提示、
+    历史记录；停住时可直接输入 Scheme 表达式求值）。
+- 源码行断点（含条件断点、命中次数）、异常断点、单步（stepIn/next/stepOut）、
+  continue、pause、stackTrace、scopes、variables、evaluate、setVariable（基础）、
+  output 事件、terminate/disconnect。
+- 单线程模型（DAP thread id 1），与 scheme-rs 当前单线程求值一致。
+- 无调试会话时求值器零行为变化；测试与性能门禁保持全绿。
+
+### 非目标（留作后续）
+
+- restart / 条件系统重启（需要先有 Scheme 层 restart 协议）。
+- 时间旅行/全量 trace（FlowStorm 式）、反向执行。
+- 多线程/多进程调试、远程 attach（`attach` 请求仅返回不支持/最小实现）。
+- redex 级代数 stepper（Racket 式）、宏展开步进。
+- 对 `load`/`require` 动态载入文件的源码映射（v1 只映射 launch 的主文件；
+  `load` 产生的表达式继承调用点位置）。
+
+## 3. 架构
+
+```
+              ┌──────────────────────────────┐
+  VS Code /   │  scheme-rs-dap (独立二进制)   │
+  Emacs dap-  │                              │
+  mode ──DAP──►  ① DAP transport (stdio)    │
+              │  ② CLI 交互前端 (rustyline)   │
+              │  ③ debug engine (断点/步进)   │
+              └──────────────┬───────────────┘
+                             │ 线程内调试上下文（Rc/RefCell）
+              ┌──────────────▼───────────────┐
+              │ scheme_rs library            │
+              │  reader ──► SourceMap spans  │
+              │  eval   ──► eval hooks       │
+              │  Env/ContFrame ──► 帧/变量    │
+              └──────────────────────────────┘
+```
+
+- **独立二进制但复用库**：`src/bin/scheme-rs-dap.rs` 是独立可执行文件
+  （`cargo build` 同时生成 `scheme-rs` 与 `scheme-rs-dap`），链接
+  `scheme_rs` 库，不修改 `scheme-rs` CLI 的默认行为。
+- **调试前端与引擎解耦**：引擎在 `src/debug.rs` 内提供
+  `DebugSession`（断点表、步进策略、暂停标志、源码映射）与 `StopContext`
+  （当前表达式/环境/续延栈，帧枚举、变量展开、帧内求值）。前端只负责
+  协议编解码/终端交互。
+- **在求值线程内停住**：两种前端都让求值在"停住点"同步等待命令：
+  - CLI：主线程直接进入命令循环（嵌套 REPL，Gambit 风格）。
+  - DAP：求值在 worker 线程；停住时 worker 等待来自主线程转发（stdin
+    读取线程）的命令通道；检查类请求由 worker 用 Scheme 值执行并回传 JSON。
+  - 原因：scheme-rs 的 `Value`/`Env` 是 `Rc`（!Send），不能跨线程共享；
+    把 Scheme 操作固定在 worker 线程最自然。
+
+### 3.1 源码位置（SourceMap）
+
+- `reader` 新增 `read_program_with_spans(source, default_dialect, file_name)`
+  → `(Dialect, Vec<Value>, SourceMap)`。
+- `SourceMap` 是 side-table：以 `Rc<RefCell<Pair>>` 的指针地址为 key，值为
+  `(Value 强引用, SourceSpan { file, start_line, start_col, end_line, end_col })`。
+  强引用既避免地址复用导致误匹配，也让位置表在调试会话内稳定。
+- 读入 list/quote 等构造时记录每个新建 pair 的 span（顶层表达式从 `(` 或
+  前缀引用的起始字符算起）。
+- **合成表达式**（宏展开、`let`→`lambda` 脱糖等）没有自己的 span：
+  `Machine` 保存 `cur_span`，每压一帧时把当前 `(cur_span, cur_env)` 存入
+  `ContFrame` 的调试字段；弹帧时恢复。因此子表达式继承外层 span，步进和
+  栈回溯始终有合理位置。
+- **原子局限**：interned symbol/数字本身不可挂 span；其求值事件继承外层
+  表达式的 span。因此断点应设在含调用/特殊形式的行上（与 Guile source
+  properties 的历史局限同类，文档明确说明）。
+
+### 3.2 求值器 hook
+
+`eval.rs` 在 `Machine` 上增加：
+
+```rust
+pub struct DebugFrame {
+    pub span: Option<SourceSpan>,
+    pub env: Option<Rc<Env>>,
+    pub label: Option<String>, // 可选：闭包名/调用名
+}
+pub struct Machine {
+    // 既有 cont/winds
+    pub cur_span: Option<SourceSpan>,
+    pub cur_env: Option<Rc<Env>>,
+}
+pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
+```
+
+`run` 循环里仅在启用了调试线程上下文时调用 hook：
+
+1. `State::Eval(expr, env)` 前：`debug::on_eval(&m, &expr, &env)`。
+   - 若 `expr` 在 SourceMap 中则更新 `m.cur_span`；更新 `m.cur_env`。
+   - 命中行断点（行号 + 条件成立 + 命中计数达标）→ 停住（reason=breakpoint）。
+   - 暂停请求（pause/CLI Ctrl-C）→ 停住（reason=pause）。
+   - 步进策略匹配 → 停住（reason=step）。
+   - 返回 `Continue` 则继续求值。
+2. `Machine::push`：记录当前 `debug` 快照到新帧；`pop`（普通路径与
+   `Rc::try_unwrap` 路径）恢复 `cur_span/cur_env`。
+3. 过程应用 `apply` 处：可选记录调用名（闭包没有名字时用 `#<procedure>`，
+   内建用名字），用于栈帧 label；同时为 stepIn 的"进入函数"提供安全点
+   （函数体首个 `Eval` 事件已经能触发）。
+4. 错误路径：在 `run` 返回 `Err` 之前，若启用了异常断点，则进入停住状态
+   （reason=exception），此时栈仍是出错瞬间的续延栈；继续后按原逻辑
+   `print_trace`/返回错误并终止程序。
+
+调试上下文是 thread-local；`run` 正常路径只多做一次 `Option` 检查。
+停住后进入前端回调循环。
+
+### 3.3 帧与变量模型
+
+- **栈帧**：停住时，第 0 帧是当前 `Eval(expr, env)`；随后沿续延栈
+  `cont` 列出携带 `DebugFrame` 的帧（从最内层到最外层）。每帧包含：
+  - `id`（本次停顿内稳定，用于 `frameId`/`variablesReference`）
+  - `name`（帧 label，如 `call (+ ...)` / `#<procedure>` 或表达式摘要）
+  - `source` 文件、`line`、`column`（span 起点；无 span 时省略 source）
+  - `env: Rc<Env>`（用于 scopes/evaluate）
+- **词法作用域**：`Env` 链逐帧收集 `vars` 中的 `Sym -> location`（值取
+  `RefCell` 当前值）。把最内层到全局拆成 scopes：
+  - `Locals`：当前帧闭包/let 链中最近的最多 N 层（默认取整个 env 链，
+    名字去重，内层遮蔽外层）；
+  - `Globals`：根环境绑定（可单独一个 scope，或并入其余层）。
+  实际实现：每个 frame 的 `scopes` 返回 `Locals`（该帧 env 链）与
+  `Globals`（根 env），变量名用 `display_name` 呈现，重名时内层优先。
+- **变量展开**：`variablesReference > 0` 对应一个 `Value` 的延迟展开记录，
+  仅在本次停顿时有效。pair 展开为 `car`/`cdr`（或列表索引 0..n，带
+  `indexedVariables` 提示）；vector 展开下标；string 长度有限；其余原子
+  无子项。循环结构用访问过的 `Rc` 地址集合截断（显示 `<cycle>`）。
+  展开不复制 Scheme 值到跨线程，DAP 侧只回传 JSON 文本。
+- **帧内求值**：在选中 frame 的 `env` 下用 `eval::eval_program`（单 form）
+  求值；求值期间临时抑制调试 hook（避免重入断点），结果用 `printer`
+  渲染；可返回 `variablesReference` 以便展开结果。全局 REPL 求值使用根 env。
+
+### 3.4 步进语义（行级）
+
+记当前停顿的 `(span, depth)`，`depth` = 续延栈上带调试帧的数量（近似
+调用深度；尾调用不增深度，符合"尾调用不耗栈"）：
+
+- **stepIn**：继续到下一个 `Eval` 事件，其 `(file, line)` 与停顿位置不同
+  且 span 已知。同一行的子表达式不重复停。
+- **next**（step over）：继续到下一个满足 `(file, line) != 当前` 且
+  `depth <= 停顿 depth` 的 `Eval` 事件。进入更深层调用时不停。
+- **stepOut**（finish）：继续到下一个 `depth < 停顿 depth` 的 `Eval` 事件
+  （返回调用者后的第一条表达式）；若程序结束则发送 terminated。
+- **pause**：DAP 主线程设置原子标志；worker 在下一个 `Eval` 安全点停住。
+- 若停住位置无 span（纯合成代码），沿用最近一个已知 span 的位置。
+
+### 3.5 错误与异常
+
+- 异常断点过滤器：`uncaught`（默认开启）与 `all`（所有 Scheme 错误）。
+  Scheme 层 `guard` 可捕获的错误在 `run` 内部会被 conditions 拦截；v1 在
+  `run` 的错误分支停住（对 `uncaught` 是真正未处理错误；`all` 仅覆盖
+  逃出 `run` 的错误——`guard` 的捕获发生在 `run` 外侧，因此要完整支持
+  `all` 需在 conditions 捕获点加 hook，留作后续）。
+- 停住后发送 `stopped`（reason=`exception`），可用 `evaluate`/`bt` 检查；
+  `continue` 后按原路径打印 trace 并退出（DAP 发 `output` + `terminated`）。
+- 未捕获错误在非调试运行路径不变。
+
+## 4. DAP 映射
+
+### 4.1 传输与生命周期
+
+- stdio 上使用 DAP 标准 `Content-Length: N\r\n\r\n` + UTF-8 JSON。
+- 请求/响应/事件带 `seq`；未知请求回 `success:false` + message（或空响应
+  视协议惯例）。
+- 启动顺序：`initialize` →（响应 capabilities）→ `launch`（记录 program，
+  读取源码并生成 SourceMap；暂不执行）→ `setBreakpoints` /
+  `setExceptionBreakpoints`（可多次，更新表）→ `configurationDone` →
+  启动 worker。若 `stopOnEntry` 为真，在首个 `Eval` 事件停住（reason=entry）。
+- `disconnect`/`terminate`：通知 worker 中止（设置终止标志，在下一个安全点
+  退出；若停在命令循环则直接返回 Quit），回响应，发 `terminated` 事件。
+
+### 4.2 请求
+
+| DAP 请求 | 支持 | 说明 |
+|---|---|---|
+| `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`exceptionBreakpointFilters` |
+| `launch` | ✅ | `program`、`args`（作为 `(command-line)` 之后可忽略/传入参数环境）、`stopOnEntry`、`cwd`；`program` 必填 |
+| `attach` | 最小 | 不支持（返回错误）；后续可做远程 |
+| `configurationDone` | ✅ | 开始执行 |
+| `setBreakpoints` | ✅ | 按 source path 整文件替换；返回每个断点的 verified（文件存在且行号落在有表达式的行）、实际 line、id |
+| `setExceptionBreakpoints` | ✅ | filters: `uncaught` / `all` |
+| `threads` | ✅ | 单线程：`{id:1, name:"main"}` |
+| `stackTrace` | ✅ | 从停住帧沿续延栈；`totalFrames` 完整；支持 `startFrame`/`levels` |
+| `scopes` | ✅ | `Locals`、`Globals` |
+| `variables` | ✅ | 按 `variablesReference` 展开 pair/vector/string/list |
+| `evaluate` | ✅ | 支持 `frameId`、`context`（watch/repl/hover 均按表达式求值）；结果可带 `variablesReference` |
+| `setVariable` | 基础 | 在选中 frame 的 env 中按名字 `set!`/更新 location；DAP 变量引用需能定位到 `Rc<RefCell<Value>>` |
+| `continue` | ✅ | 清除单步状态，运行至下一断点/异常/结束 |
+| `next` / `stepIn` / `stepOut` | ✅ | 行级步进，见 3.4 |
+| `pause` | ✅ | `allThreadsStopped` 语义；设置原子标志 |
+| `disconnect` / `terminate` | ✅ | 终止 worker/会话 |
+| `source` | 可选 | 返回源码文本（便于客户端显示没有本地文件的源码）；基础实现 |
+| `exceptionInfo` | 基础 | 返回异常消息与类型 |
+| `setFunctionBreakpoints` | 非目标 | 空成功 |
+| `modules`/`loadedSources` | 非目标 | 空成功 |
+
+### 4.3 事件
+
+| 事件 | 触发 |
+|---|---|
+| `initialized` | `initialize` 响应之后 |
+| `stopped` | 断点/步进/入口/暂停/异常；带 `reason`, `threadId:1`, `allThreadsStopped:true`, `hitBreakpointIds` |
+| `continued` | `continue`/`next`/`stepIn`/`stepOut` 响应后 |
+| `output` | 被调试程序的 stdout/stderr（调试会话把 `current-output-port`/`current-error-port` 换为转发端口，`category:"stdout"/"stderr"`），以及适配器自己的提示 |
+| `breakpoint` | 条件/命中次数导致断点状态变化时可选（v1 在 verified 变化时发） |
+| `terminated` / `exited` | 程序结束/被终止；`exited` 带 `exitCode` |
+| `thread` | 启动时发 `thread` started/退出时 exited（按 DAP 惯例） |
+
+### 4.4 命令映射到 CLI
+
+CLI 调试器在停住时显示位置、当前表达式与源码行，然后进入带提示符的命令
+循环（rustyline；支持历史 `~/.scheme-rs-dap_history`、命令 Tab 补全、行内
+提示、语法高亮可复用/简化 repl.rs 的 helper）：
+
+| 命令（别名） | 行为 |
+|---|---|
+| `help` / `h` / `?` | 命令帮助 |
+| `continue` / `c` | 运行到下一断点/结束 |
+| `next` / `n` | 单步跳过 |
+| `step` / `s` | 单步进入 |
+| `finish` / `o` | 运行到当前调用返回 |
+| `break LINE [if EXPR]` / `b` | 在 launch 文件 LINE 行设断点；可带条件表达式 |
+| `delete [ID\|LINE]` / `d` | 删除断点（无参数显示/清空） |
+| `info breakpoints` / `i b` | 列出断点 |
+| `backtrace` / `bt` | 打印栈帧（编号、函数/表达式、文件:行） |
+| `frame N` / `f N` | 选择当前检查帧 |
+| `locals` | 显示选中帧词法变量 |
+| `globals` | 显示全局绑定（可截断） |
+| `print EXPR` / `p` | 在选中帧环境求值并打印 |
+| `eval EXPR` / `e` | 同上（Gambit/SLDB 风格直接输入表达式也可） |
+| `inspect EXPR` | 求值并显示值结构（复用 `write`） |
+| `list [LINE]` / `l` | 显示源码片段（±5 行，带当前行标记） |
+| `where` | 显示当前位置 |
+| `run` / `r` | 从头重跑程序（重置断点/环境，保留断点） |
+| `quit` / `q` | 退出调试器 |
+| 其他文本 | 当作 Scheme 表达式在选中帧环境中求值（嵌套 REPL 语义） |
+
+行内提示（Hinter）：按当前输入前缀给出下一条命令的剩余部分/参数形式，
+例如输入 `b` 提示 `reak <line> [if <expr>]`，输入 `info b` 提示
+`reakpoints`；Tab 补全命令、`info` 子命令与当前环境中的 Scheme 符号。
+非 TTY 或 `--no-hint` / `--no-highlight` 时自动关闭交互装饰，行为与
+scheme-rs REPL 一致。
+
+## 5. 实现规划（对应 GitHub issues）
+
+1. **源码位置**：reader span tracking + `SourceMap` + 单元测试。
+2. **求值器 hook 与调试引擎**：`src/debug.rs`；Machine/ContFrame 调试字段；
+   断点、步进、暂停、异常停住；帧/变量/求值。
+3. **DAP 传输与适配器**：`Content-Length` 帧编解码；消息循环；全部
+   请求/事件与 worker 命令通道；输出转发端口。
+4. **CLI 调试器**：rustyline 命令循环、提示/补全/高亮、源码 list、
+   公共命令实现。
+5. **测试与文档**：DAP 集成测试（进程内驱动 + 子进程小型协议测试）、
+   reader/debug 单元测试、`docs/guide.md`/README 用法、`scripts/test.sh`
+   保持门禁。
+
+## 6. 风险与边界
+
+- **Rc 非 Send**：Scheme 值全部在 worker/主线程本地，DAP 主线程只持有
+  `Send` 的 JSON 与命令通道；这是架构最主要的约束。
+- **暂停延迟**：pause 在下一个 `Eval` 安全点生效，深度递归/内建循环中
+  可能延迟；当前内建实现大多通过求值器 step 驱动，通常足够及时。
+- **断点行号精度**：宏展开/脱糖后的合成代码继承外层 span；断点落在
+  源文件表达式起始行有效，原子/纯注释行可能验证失败（`verified:false`）。
+- **条件求值**：条件断点表达式在命中点的词法环境求值；求值过程临时关闭
+  hook，避免断点递归；条件求值出错视为条件不成立并记录一条 output 日志。
+- **并发**：单线程求值；DAP 请求顺序处理。暂停期间主线程仍读取 stdin，
+  以便处理 `pause`/`disconnect`。
+- **性能**：无调试会话时 hook 只做一次 thread-local `Option` 判断，
+  不产生分配；测试中的基准不受影响。
+
+## 7. 参考资料
+
+- DAP specification: https://microsoft.github.io/debug-adapter-protocol/specification
+- SLIME User Manual, SLDB: https://slime.common-lisp.dev/doc/html/Debugger.html
+  （Examining frames / Restarts / Frame Navigation / Stepping）
+- SLY: https://github.com/joaotavora/sly
+- Guile Reference Manual: Debugging Infrastructure / Source Properties / Traps /
+  Evaluation and the Scheme Stack
+- Chez Scheme User Guide, Chapter 3 Debugging: https://cisco.github.io/ChezScheme/csug/debug.html
+- MIT/GNU Scheme User Manual, Debugging: Subproblems and Reductions / The
+  Command-Line Debugger
+- Gambit Scheme Manual, Debugging / REPL commands
+- CHICKEN Manual, Debugging (Feathers)
+- Racket Reference 18.6 Debugging; Racket Guide: The Stepper
+  (DrRacket algebraic stepper / continuation marks)
+- Geiser manual: https://www.nongnu.org/geiser/
+- CIDER Debugging: https://docs.cider.mx/cider/debugging/
+- FlowStorm: https://github.com/jpmonettas/flow-storm-debugger
+- Emacs Lisp Reference, Edebug

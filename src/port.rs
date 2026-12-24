@@ -1133,12 +1133,20 @@ impl Port {
                 Ok(())
             }
             PortInner::Stdout => {
-                let out = std::io::stdout();
-                out.lock().write_all(&[b]).map_err(|e| e.to_string())
+                if emit_output(&String::from_utf8_lossy(&[b]), false) {
+                    Ok(())
+                } else {
+                    let out = std::io::stdout();
+                    out.lock().write_all(&[b]).map_err(|e| e.to_string())
+                }
             }
             PortInner::Stderr => {
-                let out = std::io::stderr();
-                out.lock().write_all(&[b]).map_err(|e| e.to_string())
+                if emit_output(&String::from_utf8_lossy(&[b]), true) {
+                    Ok(())
+                } else {
+                    let out = std::io::stderr();
+                    out.lock().write_all(&[b]).map_err(|e| e.to_string())
+                }
             }
             PortInner::FileOut(w) => w.write_all(&[b]).map_err(|e| e.to_string()),
             PortInner::FileInOut { file, .. } => file.write_all(&[b]).map_err(|e| e.to_string()),
@@ -1154,12 +1162,20 @@ impl Port {
                 Ok(())
             }
             PortInner::Stdout => {
-                let out = std::io::stdout();
-                out.lock().write_all(bs).map_err(|e| e.to_string())
+                if emit_output(&String::from_utf8_lossy(bs), false) {
+                    Ok(())
+                } else {
+                    let out = std::io::stdout();
+                    out.lock().write_all(bs).map_err(|e| e.to_string())
+                }
             }
             PortInner::Stderr => {
-                let out = std::io::stderr();
-                out.lock().write_all(bs).map_err(|e| e.to_string())
+                if emit_output(&String::from_utf8_lossy(bs), true) {
+                    Ok(())
+                } else {
+                    let out = std::io::stderr();
+                    out.lock().write_all(bs).map_err(|e| e.to_string())
+                }
             }
             PortInner::FileOut(w) => w.write_all(bs).map_err(|e| e.to_string()),
             PortInner::FileInOut { file, .. } => file.write_all(bs).map_err(|e| e.to_string()),
@@ -1195,16 +1211,24 @@ impl Port {
         };
         match &mut *inner {
             PortInner::Stdout => {
-                let out = std::io::stdout();
-                let mut h = out.lock();
-                h.write_all(bytes).map_err(|e| e.to_string())?;
-                h.flush().map_err(|e| e.to_string())
+                if emit_output(s, false) {
+                    Ok(())
+                } else {
+                    let out = std::io::stdout();
+                    let mut h = out.lock();
+                    h.write_all(bytes).map_err(|e| e.to_string())?;
+                    h.flush().map_err(|e| e.to_string())
+                }
             }
             PortInner::Stderr => {
-                let out = std::io::stderr();
-                let mut h = out.lock();
-                h.write_all(bytes).map_err(|e| e.to_string())?;
-                h.flush().map_err(|e| e.to_string())
+                if emit_output(s, true) {
+                    Ok(())
+                } else {
+                    let out = std::io::stderr();
+                    let mut h = out.lock();
+                    h.write_all(bytes).map_err(|e| e.to_string())?;
+                    h.flush().map_err(|e| e.to_string())
+                }
             }
             PortInner::FileOut(w) => w.write_all(bytes).map_err(|e| e.to_string()),
             PortInner::FileInOut { file, .. } => file.write_all(bytes).map_err(|e| e.to_string()),
@@ -1483,6 +1507,32 @@ thread_local! {
     static CURRENT_IN: RefCell<Rc<Port>> = RefCell::new(Port::stdin());
     static CURRENT_OUT: RefCell<Rc<Port>> = RefCell::new(Port::stdout());
     static CURRENT_ERR: RefCell<Rc<Port>> = RefCell::new(Port::stderr());
+}
+
+type OutputHook = Rc<dyn Fn(&str, bool)>;
+
+thread_local! {
+    /// Optional sink for writes to the standard output/error ports. Used by
+    /// the DAP adapter so Scheme `display`/`write` output becomes `output`
+    /// events instead of corrupting the protocol stream on stdout.
+    static OUTPUT_HOOK: RefCell<Option<OutputHook>> = const { RefCell::new(None) };
+}
+
+/// Install (or clear) a thread-local sink for `stdout`/`stderr` port writes.
+/// `is_err` is true for the standard error port.
+pub fn set_output_hook(hook: Option<OutputHook>) {
+    OUTPUT_HOOK.with(|h| *h.borrow_mut() = hook);
+}
+
+fn emit_output(s: &str, is_err: bool) -> bool {
+    OUTPUT_HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() {
+            f(s, is_err);
+            true
+        } else {
+            false
+        }
+    })
 }
 
 pub fn current_input() -> Rc<Port> {

@@ -151,6 +151,25 @@ REPL 特性：`In [n]:` 编号提示符、多行编辑（括号未闭合回车�
 - `(view "path")` — 高亮显示文件内容
 - `(exit)` — 退出
 
+## 调试器
+
+独立程序 `scheme-rs-dap`（`cargo build` 后位于 `target/debug/`）：
+
+```bash
+scheme-rs-dap program.scm   # 交互式终端调试器：停住后可输入命令或直接求值 Scheme 表达式
+scheme-rs-dap               # DAP 适配器（stdio），供编辑器/IDE 接入
+```
+
+终端命令：`break LINE [if EXPR]`、`delete [ID|LINE]`、
+`info breakpoints`、`continue`、`next`、`step`、`finish`、`backtrace`、
+`frame N`、`locals`、`globals`、`print EXPR`、`eval EXPR`、`inspect EXPR`、
+`list [LINE]`、`where`、`run`、`quit`、`help`。支持命令补全、行内提示、
+语法高亮、多行输入与历史（`--no-hint`/`--no-highlight` 关闭）。
+
+DAP 支持行/条件/命中次数断点、异常断点、单步、pause、stackTrace、
+scopes/variables、evaluate、setVariable 与 output 事件。完整调研、
+设计和协议映射见 [dap-debugger.md](dap-debugger.md)。
+
 ## 杂项
 
 `not boolean?`

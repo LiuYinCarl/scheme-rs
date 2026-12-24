@@ -580,6 +580,7 @@ dependencies = [
  "num-rational",
  "num-traits",
  "rustyline",
+ "serde_json",
  "unicode-casefold",
  "unicode-general-category",
  "unicode-normalization",

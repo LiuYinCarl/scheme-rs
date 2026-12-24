@@ -74,7 +74,29 @@ cargo run -- path/to/file.scm   # 运行文件
 cargo run -- --r6rs file.sls    # R6RS 模式（.sls/.r6rs 自动启用；也可用 #!r6rs）
 cargo run                        # REPL（语法高亮默认开启，--no-highlight 关闭）
 cargo test                       # 单元 + 集成测试（必须全绿）
+
+./target/debug/scheme-rs-dap program.scm   # 独立交互式调试器
+./target/debug/scheme-rs-dap               # DAP 适配器（stdio，编辑器/IDE 使用）
 ```
+
+## 调试器
+
+独立程序 `scheme-rs-dap` 有两种模式：
+
+- **交互式终端调试器**（`scheme-rs-dap program.scm`）：常见命令
+  （`break`、`delete`、`info breakpoints`、`continue`、`next`、`step`、
+  `finish`、`backtrace`、`frame`、`locals`、`globals`、`print`/`eval`、
+  `inspect`、`list`、`where`、`run`、`quit`）、条件断点，以及在选中帧环境
+  中直接输入 Scheme 表达式求值。使用 rustyline 提供命令补全、行内提示、
+  语法高亮、多行输入和持久化历史（与 scheme-rs REPL 体验一致；
+  `--no-hint`/`--no-highlight` 可关闭装饰）。
+- **DAP 适配器**（`scheme-rs-dap` / `scheme-rs-dap --stdio`）：通过 stdio
+  使用 Debug Adapter Protocol，供编辑器/IDE 接入。支持 launch、行断点/
+  条件断点/命中次数断点、异常断点、单步（`next`/`stepIn`/`stepOut`）、
+  pause、带源码位置的调用栈、scopes/locals/globals、值展开、帧内求值、
+  setVariable 与输出事件。单线程模型（thread id 为 `1`）。
+
+Lisp 系调试器调研与完整设计见 [docs/dap-debugger.md](docs/dap-debugger.md)。
 
 ## 文档
 
@@ -89,6 +111,7 @@ cargo test                       # 单元 + 集成测试（必须全绿）
 - [docs/r6rs-compliance.md](docs/r6rs-compliance.md) — R6RS 模式：支持范围、语料通过率与有意偏差
 - [docs/r6rs-plan.md](docs/r6rs-plan.md) — 驱动 R6RS 支持的测试先行计划（阶段、基线、进度）
 - [docs/extensions.md](docs/extensions.md) — R5RS 之外的扩展（random/runtime/trace/pretty-print 等）与纯 Scheme 标准库模块（list/string/option/result/vector/stream/map/set/format/buffer）
+- [docs/dap-debugger.md](docs/dap-debugger.md) — Lisp 系调试器调研与独立 DAP 调试器设计
 - [docs/demos.md](docs/demos.md) — README 演示 gif 的录制方法
 - [docs/testing.md](docs/testing.md) — 测试体系、覆盖率与全部结果
 - [docs/benchmarks.md](docs/benchmarks.md) — 性能专题：criterion 与实战程序耗时
@@ -127,6 +150,11 @@ ANSI 颜色（非 TTY 时自动关闭）、语法高亮
 | `src/builtins.rs` | 全部库过程 |
 | `src/port.rs` | stdin/stdout、文件端口、字符串端口 |
 | `src/repl.rs` | Jupyter 风格 REPL（rustyline）：编号提示符、续行、补全、历史 |
+| `src/source_map.rs` | 按堆对象身份索引的源码 span 侧表（调试器用） |
+| `src/debug.rs` | 调试引擎：求值器 hook、断点/步进、帧、scopes/variables、帧内求值 |
+| `src/dap.rs` | DAP stdio 传输、请求/事件服务、worker 线程与命令通道 |
+| `src/debug_cli.rs` | 交互式终端调试器命令、补全/提示/高亮 |
+| `src/bin/scheme-rs-dap.rs` | 独立调试器二进制（CLI 调试器或 DAP 适配器） |
 | `src/main.rs` | CLI 分派（文件执行 vs REPL） |
 
 ### 关键设计点

@@ -1,0 +1,112 @@
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn temp_program(name: &str, src: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("cli_{}_{}.scm", name, std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    std::fs::canonicalize(&path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string()
+}
+
+fn run_cli(path: &str, input: &str) -> (i32, String, String) {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+        .arg(path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn cli debugger");
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(input.as_bytes()).unwrap();
+    }
+    let out = child.wait_with_output().expect("wait cli");
+    (
+        out.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+    )
+}
+
+#[test]
+fn cli_break_backtrace_locals_print_quit() {
+    let path = temp_program(
+        "basic",
+        "(define (add1 x)\n  (+ x 1))\n(display \"hello\\n\")\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let (code, out, err) = run_cli(&path, "b 2\nc\nbt\nlocals\np (+ x 10)\nlist\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Stopped at entry."), "out: {}", out);
+    assert!(out.contains("Breakpoint 1 at"), "out: {}", out);
+    assert!(out.contains("hello"), "out: {}", out);
+    assert!(out.contains("Breakpoint 1 hit."), "out: {}", out);
+    assert!(out.contains("#0  + at"), "out: {}", out);
+    assert!(out.contains("add1 at"), "out: {}", out);
+    assert!(out.contains("x = 5"), "out: {}", out);
+    assert!(out.contains("15"), "out: {}", out);
+    assert!(out.contains(">    2:   (+ x 1)"), "out: {}", out);
+    // Quit at the first breakpoint should not run to completion (no "7" line).
+    assert!(!out.contains("\n7\n"), "out: {}", out);
+}
+
+#[test]
+fn cli_conditional_breakpoint() {
+    let path = temp_program(
+        "cond",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let (code, out, err) = run_cli(&path, "b 2 if (= x 6)\nc\np x\nbt\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert_eq!(out.matches("Breakpoint 1 hit.").count(), 1, "out: {}", out);
+    assert!(out.contains("6"), "out: {}", out);
+    assert!(out.contains("#0  + at"), "out: {}", out);
+}
+
+#[test]
+fn cli_next_and_delete_and_restart() {
+    let path = temp_program(
+        "restart",
+        "(define (f x)\n  (+ x 1))\n(display (f 5))\n(newline)\n",
+    );
+    // At entry: set bp, continue -> hit; delete all; next; continue -> exit.
+    let (code, out, err) = run_cli(&path, "b 2\nc\nd\ninfo b\nn\nc\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Breakpoint 1 hit."), "out: {}", out);
+    assert!(out.contains("Deleted 1 breakpoint(s)."), "out: {}", out);
+    assert!(out.contains("No breakpoints."), "out: {}", out);
+    assert!(out.contains("Program exited normally."), "out: {}", out);
+
+    let (code, out, err) = run_cli(&path, "r\nq\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert_eq!(out.matches("Stopped at entry.").count(), 2, "out: {}", out);
+    assert!(out.contains("Restarting program..."), "out: {}", out);
+}
+
+#[test]
+fn cli_finish_and_exception() {
+    let path = temp_program(
+        "finish",
+        "(define (f x)\n  (+ x 1))\n(define (g x)\n  (display (f x))\n  (+ x 2))\n(display (g 5))\n(newline)\n",
+    );
+    // Break inside f, finish returns to g line 5, continue to end.
+    let (code, out, err) = run_cli(&path, "b 2\nc\no\nw\nc\n");
+    assert_eq!(code, 0, "stderr: {}", err);
+    assert!(out.contains("Breakpoint 1 hit."), "out: {}", out);
+    assert!(out.contains("6"), "out: {}", out);
+    assert!(out.contains(":5:"), "out: {}", out);
+
+    let bad = temp_program("bad", "(display \"start\\n\")\n(+ 1 'x)\n");
+    let (code, out, err) = run_cli(&bad, "c\nbt\nc\n");
+    assert_eq!(code, 1, "stderr: {}", err);
+    assert!(
+        out.contains("Stopped on uncaught exception:"),
+        "out: {}",
+        out
+    );
+    assert!(err.contains("Error:"), "err: {}", err);
+}

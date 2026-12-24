@@ -23,6 +23,7 @@ use num_traits::ToPrimitive;
 
 use crate::dialect::Dialect;
 use crate::number;
+use crate::source_map::{SourceMap, SourcePos, SourceSpan};
 use crate::value::{cons, intern, list_from_vec, proper_list, sym_str, Value};
 
 #[derive(Debug)]
@@ -115,6 +116,11 @@ struct Reader<'a> {
     /// back, so the order seen by callers is preserved.
     pushed: Vec<char>,
     opts: ReadOptions,
+    /// 1-based line / column of the next character to be consumed.
+    line: u32,
+    col: u32,
+    file: Rc<str>,
+    spans: Option<&'a mut SourceMap>,
 }
 
 impl<'a> Reader<'a> {
@@ -123,6 +129,57 @@ impl<'a> Reader<'a> {
             src,
             pushed: Vec::new(),
             opts,
+            line: 1,
+            col: 1,
+            file: Rc::from("<string>"),
+            spans: None,
+        }
+    }
+
+    fn with_spans(
+        src: &'a mut dyn CharSource,
+        opts: ReadOptions,
+        file: Rc<str>,
+        spans: &'a mut SourceMap,
+    ) -> Reader<'a> {
+        Reader {
+            src,
+            pushed: Vec::new(),
+            opts,
+            line: 1,
+            col: 1,
+            file,
+            spans: Some(spans),
+        }
+    }
+
+    fn pos(&self) -> SourcePos {
+        SourcePos {
+            line: self.line,
+            col: self.col,
+        }
+    }
+
+    fn advance_pos(&mut self, c: char) {
+        if c == '\n' {
+            self.line += 1;
+            self.col = 1;
+        } else {
+            self.col += 1;
+        }
+    }
+
+    /// Record a span for a freshly read heap object (lists/vectors).
+    fn record_span(&mut self, v: &Value, start: SourcePos) {
+        if let Some(spans) = self.spans.as_deref_mut() {
+            let span = SourceSpan {
+                file: self.file.clone(),
+                start_line: start.line,
+                start_col: start.col,
+                end_line: self.line,
+                end_col: self.col,
+            };
+            spans.insert(v, span);
         }
     }
 
@@ -153,11 +210,15 @@ impl<'a> Reader<'a> {
     }
 
     fn next(&mut self) -> Option<char> {
-        if let Some(c) = self.pushed.pop() {
+        let c = if let Some(c) = self.pushed.pop() {
             Some(c)
         } else {
             self.src.next_char()
+        };
+        if let Some(c) = c {
+            self.advance_pos(c);
         }
+        c
     }
 
     /// R6RS adds `[` `]` to the delimiters. `|` is *not* a delimiter: R6RS
@@ -232,20 +293,28 @@ impl<'a> Reader<'a> {
 
     fn read_datum(&mut self) -> ReadResult<Value> {
         self.skip_atmosphere()?;
+        let start = self.pos();
         let c = match self.next() {
             None => return Err(ReadError::Eof),
             Some(c) => c,
         };
         match c {
-            '(' => self.read_list(')'),
-            '[' if self.r6rs() => self.read_list(']'),
+            '(' => self.read_list(')', start),
+            '[' if self.r6rs() => self.read_list(']', start),
             ')' => err("unexpected )"),
             ']' if self.r6rs() => err("unexpected ]"),
-            '\'' => Ok(list_from_vec(vec![Value::sym("quote"), self.read_datum()?])),
-            '`' => Ok(list_from_vec(vec![
-                Value::sym("quasiquote"),
-                self.read_datum()?,
-            ])),
+            '\'' => {
+                let inner = self.read_datum()?;
+                let v = list_from_vec(vec![Value::sym("quote"), inner]);
+                self.record_span(&v, start);
+                Ok(v)
+            }
+            '`' => {
+                let inner = self.read_datum()?;
+                let v = list_from_vec(vec![Value::sym("quasiquote"), inner]);
+                self.record_span(&v, start);
+                Ok(v)
+            }
             ',' => {
                 let sym = if self.peek() == Some('@') {
                     self.next();
@@ -253,16 +322,19 @@ impl<'a> Reader<'a> {
                 } else {
                     "unquote"
                 };
-                Ok(list_from_vec(vec![Value::sym(sym), self.read_datum()?]))
+                let inner = self.read_datum()?;
+                let v = list_from_vec(vec![Value::sym(sym), inner]);
+                self.record_span(&v, start);
+                Ok(v)
             }
             '"' => self.read_string(),
-            '#' => self.read_hash(),
+            '#' => self.read_hash(start),
             '|' if self.r6rs() => self.read_bar_symbol(),
             _ => self.read_atom(c),
         }
     }
 
-    fn read_list(&mut self, close: char) -> ReadResult<Value> {
+    fn read_list(&mut self, close: char, start: SourcePos) -> ReadResult<Value> {
         let mut items = Vec::new();
         loop {
             self.skip_atmosphere()?;
@@ -270,7 +342,9 @@ impl<'a> Reader<'a> {
                 None => return Err(ReadError::Eof),
                 Some(c) if c == close => {
                     self.next();
-                    return Ok(list_from_vec(items));
+                    let v = list_from_vec(items);
+                    self.record_span(&v, start);
+                    return Ok(v);
                 }
                 Some('.') => {
                     // A dot is the dotted-pair marker only when followed by a
@@ -287,6 +361,7 @@ impl<'a> Reader<'a> {
                         for x in items.into_iter().rev() {
                             out = cons(x, out);
                         }
+                        self.record_span(&out, start);
                         return Ok(out);
                     }
                     items.push(self.read_datum()?);
@@ -416,7 +491,7 @@ impl<'a> Reader<'a> {
     // -----------------------------------------------------------------------
     // `#`-prefixed syntax
 
-    fn read_hash(&mut self) -> ReadResult<Value> {
+    fn read_hash(&mut self, start: SourcePos) -> ReadResult<Value> {
         match self.next() {
             None => Err(ReadError::Eof),
             Some(c) if c == 't' || c == 'T' => {
@@ -438,10 +513,12 @@ impl<'a> Reader<'a> {
             }
             Some('\\') => self.read_character(),
             Some('(') => {
-                let lst = self.read_list(')')?;
+                let lst = self.read_list(')', start)?;
                 let items = crate::value::proper_list(&lst)
                     .ok_or_else(|| ReadError::Msg("bad vector literal".into()))?;
-                Ok(Value::Vector(Rc::new(crate::value::VectorObj::new(items))))
+                let v = Value::Vector(Rc::new(crate::value::VectorObj::new(items)));
+                self.record_span(&v, start);
+                Ok(v)
             }
             Some('v') if self.r6rs() => {
                 // #vu8(1 2 3): R6RS bytevector literal.
@@ -450,7 +527,7 @@ impl<'a> Reader<'a> {
                     return err(format!("unknown # syntax: #{}", tok));
                 }
                 self.next();
-                let lst = self.read_list(')')?;
+                let lst = self.read_list(')', start)?;
                 let items = proper_list(&lst)
                     .ok_or_else(|| ReadError::Msg("bad bytevector literal".into()))?;
                 let mut bytes = Vec::with_capacity(items.len());
@@ -472,14 +549,18 @@ impl<'a> Reader<'a> {
             }
             // R6RS syntax quoting: #'x => (syntax x), #`x => (quasisyntax x),
             // #,x => (unsyntax x), #,@x => (unsyntax-splicing x).
-            Some('\'') if self.r6rs() => Ok(list_from_vec(vec![
-                Value::sym("syntax"),
-                self.read_datum()?,
-            ])),
-            Some('`') if self.r6rs() => Ok(list_from_vec(vec![
-                Value::sym("quasisyntax"),
-                self.read_datum()?,
-            ])),
+            Some('\'') if self.r6rs() => {
+                let inner = self.read_datum()?;
+                let v = list_from_vec(vec![Value::sym("syntax"), inner]);
+                self.record_span(&v, start);
+                Ok(v)
+            }
+            Some('`') if self.r6rs() => {
+                let inner = self.read_datum()?;
+                let v = list_from_vec(vec![Value::sym("quasisyntax"), inner]);
+                self.record_span(&v, start);
+                Ok(v)
+            }
             Some(',') if self.r6rs() => {
                 let sym = if self.peek() == Some('@') {
                     self.next();
@@ -487,7 +568,10 @@ impl<'a> Reader<'a> {
                 } else {
                     "unsyntax"
                 };
-                Ok(list_from_vec(vec![Value::sym(sym), self.read_datum()?]))
+                let inner = self.read_datum()?;
+                let v = list_from_vec(vec![Value::sym(sym), inner]);
+                self.record_span(&v, start);
+                Ok(v)
             }
             Some('!') if self.opts.allow_directive => {
                 let tok = self.read_token("!");
@@ -714,6 +798,48 @@ pub fn read_program(s: &str, default: Dialect) -> ReadResult<(Dialect, Vec<Value
         r.skip_atmosphere()?;
         if r.peek().is_none() {
             return Ok((dialect, out));
+        }
+        let v = r.read_datum()?;
+        if is_r6rs_directive(&v) {
+            if seen_any {
+                return err("#!r6rs is only allowed at the start of a program");
+            }
+            dialect = Dialect::R6rs;
+            r.opts.dialect = Dialect::R6rs;
+            seen_any = true;
+            continue;
+        }
+        out.push(v);
+        seen_any = true;
+    }
+}
+
+/// Like [`read_program`], but also records source spans for the datums read.
+/// `file` is used as the file name in every span (callers normally pass an
+/// absolute/canonical path).
+pub fn read_program_with_spans(
+    s: &str,
+    default: Dialect,
+    file: &str,
+) -> ReadResult<(Dialect, Vec<Value>, SourceMap)> {
+    let mut src = StrSource::new(s);
+    let mut spans = SourceMap::new();
+    let mut r = Reader::with_spans(
+        &mut src,
+        ReadOptions {
+            dialect: default,
+            allow_directive: true,
+        },
+        Rc::from(file),
+        &mut spans,
+    );
+    let mut dialect = default;
+    let mut out = Vec::new();
+    let mut seen_any = false;
+    loop {
+        r.skip_atmosphere()?;
+        if r.peek().is_none() {
+            return Ok((dialect, out, spans));
         }
         let v = r.read_datum()?;
         if is_r6rs_directive(&v) {

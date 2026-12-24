@@ -74,7 +74,32 @@ cargo run -- path/to/file.scm   # run a file
 cargo run -- --r6rs file.sls    # run in R6RS mode (.sls/.r6rs auto-detect; #!r6rs too)
 cargo run                        # REPL (syntax highlighting on by default, --no-highlight to disable)
 cargo test                       # unit + integration tests (must be green)
+
+./target/debug/scheme-rs-dap program.scm   # standalone interactive debugger
+./target/debug/scheme-rs-dap               # DAP adapter on stdio (editors/IDEs)
 ```
+
+## Debugger
+
+The standalone `scheme-rs-dap` program has two modes:
+
+- **Interactive terminal debugger** (`scheme-rs-dap program.scm`): common
+  commands (`break`, `delete`, `info breakpoints`, `continue`, `next`, `step`,
+  `finish`, `backtrace`, `frame`, `locals`, `globals`, `print`/`eval`,
+  `inspect`, `list`, `where`, `run`, `quit`), conditional breakpoints, and a
+  bare Scheme expression evaluated in the selected frame. It uses rustyline
+  with command completion, inline hints, syntax colours, multi-line input and
+  persistent history (like the scheme-rs REPL; `--no-hint`/`--no-highlight`
+  disable the decorations).
+- **DAP adapter** (`scheme-rs-dap` / `scheme-rs-dap --stdio`): speaks the
+  Debug Adapter Protocol over stdio for editors and IDEs. Supports launch,
+  line/conditional/hit-count breakpoints, exception breakpoints, stepping
+  (`next`/`stepIn`/`stepOut`), pause, stack traces with source locations,
+  scopes/locals/globals, value expansion, evaluate-in-frame, setVariable and
+  output events. Single-threaded model (thread id `1`).
+
+The Lisp debugger survey and the full design are in
+[docs/dap-debugger.md](docs/dap-debugger.md).
 
 ## Documentation
 
@@ -92,6 +117,7 @@ Design documents (in Chinese, aimed at readers learning interpreter design):
 - [docs/r6rs-plan.md](docs/r6rs-plan.md) — the test-first plan that drove the
   R6RS work (phases, baselines, progress)
 - [docs/extensions.md](docs/extensions.md) — extensions beyond R5RS (random/runtime/trace/pretty-print etc.) and the pure-Scheme stdlib modules (list/string/option/result/vector/stream/map/set/format/buffer)
+- [docs/dap-debugger.md](docs/dap-debugger.md) — Lisp-family debugger survey and the standalone DAP debugger design
 - [docs/demos.md](docs/demos.md) — how the README demo gifs are recorded
 - [docs/testing.md](docs/testing.md) — test system, coverage, and full results
 - [docs/benchmarks.md](docs/benchmarks.md) — performance deep-dive: criterion and real-program timings
@@ -132,6 +158,11 @@ discard the current input, `(exit)` or Ctrl-D to quit.
 | `src/builtins.rs` | All library procedures |
 | `src/port.rs` | stdin/stdout, file ports, string ports |
 | `src/repl.rs` | Jupyter-style REPL (rustyline): numbered prompts, continuation lines, completion, history |
+| `src/source_map.rs` | source-span side table keyed by heap-object identity (for the debugger) |
+| `src/debug.rs` | debug engine: hooks in the trampoline, breakpoints/stepping, frames, scopes/variables, evaluate-in-frame |
+| `src/dap.rs` | DAP stdio transport, request/event server, worker thread + command channel |
+| `src/debug_cli.rs` | interactive terminal debugger commands, completion/hints/highlighting |
+| `src/bin/scheme-rs-dap.rs` | standalone debugger binary (CLI debugger or DAP adapter) |
 | `src/main.rs` | CLI dispatch (file execution vs REPL) |
 
 ### Key design points

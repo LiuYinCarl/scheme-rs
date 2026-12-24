@@ -45,6 +45,9 @@ pub type Cont = Option<Rc<ContFrame>>;
 pub struct ContFrame {
     pub kind: ContKind,
     pub parent: Cont,
+    /// Debug location snapshot captured when this frame was pushed (only
+    /// populated while a debug session is active on this thread).
+    pub debug: Option<crate::debug::DebugFrame>,
 }
 
 pub struct DynWind {
@@ -356,6 +359,11 @@ pub enum State {
 pub struct Machine {
     pub cont: Cont,
     pub winds: WindList,
+    /// Current source location / lexical environment / expression, restored
+    /// from continuation frames on each pop (debug sessions only).
+    pub cur_span: Option<crate::source_map::SourceSpan>,
+    pub cur_env: Option<Rc<Env>>,
+    pub cur_expr: Option<Value>,
 }
 
 impl Default for Machine {
@@ -369,12 +377,20 @@ impl Machine {
         Machine {
             cont: None,
             winds: None,
+            cur_span: None,
+            cur_env: None,
+            cur_expr: None,
         }
     }
 
     pub fn push(&mut self, kind: ContKind) {
         let parent = self.cont.take();
-        self.cont = Some(Rc::new(ContFrame { kind, parent }));
+        let debug = crate::debug::capture_frame(self);
+        self.cont = Some(Rc::new(ContFrame {
+            kind,
+            parent,
+            debug,
+        }));
     }
 }
 
@@ -390,7 +406,10 @@ pub fn run(state: State) -> Result<Value, String> {
     let mut state = state;
     loop {
         let step = match state {
-            State::Eval(expr, env) => eval_step(&mut m, expr, env),
+            State::Eval(expr, env) => match crate::debug::before_eval(&mut m, &expr, &env) {
+                Ok(()) => eval_step(&mut m, expr, env),
+                Err(e) => Err(e),
+            },
             State::Return(v) => match m.cont.take() {
                 None => return Ok(v),
                 Some(frame) => {
@@ -399,16 +418,21 @@ pub fn run(state: State) -> Result<Value, String> {
                     // move 字段重建新帧，零克隆；否则帧被捕获的续延共享，
                     // 整帧克隆一次后走同一逻辑，快照数据永远不被修改——
                     // persistent 语义在两条路径上完全一致。
-                    let kind = match Rc::try_unwrap(frame) {
+                    let (kind, debug) = match Rc::try_unwrap(frame) {
                         Ok(f) => {
                             m.cont = f.parent;
-                            f.kind
+                            (f.kind, f.debug)
                         }
                         Err(f) => {
                             m.cont = f.parent.clone();
-                            f.kind.clone()
+                            (f.kind.clone(), f.debug.clone())
                         }
                     };
+                    if let Some(d) = debug {
+                        m.cur_span = d.span;
+                        m.cur_env = d.env;
+                        m.cur_expr = d.expr;
+                    }
                     resume(&mut m, kind, v)
                 }
             },
@@ -429,6 +453,9 @@ pub fn run(state: State) -> Result<Value, String> {
                     }
                     w = n.parent.clone();
                 }
+                if crate::debug::is_abort(&e) {
+                    return Err(e);
+                }
                 // Route the error to the innermost Scheme exception handler,
                 // if any. A `guard` handler always escapes through its
                 // continuation, so the nested evaluation returns the value of
@@ -436,7 +463,12 @@ pub fn run(state: State) -> Result<Value, String> {
                 if let Some(result) = crate::conditions::handle_runtime_error(&e) {
                     return result;
                 }
-                print_trace(&m.cont);
+                if crate::debug::on_exception(&m, &e) {
+                    return Err(crate::debug::abort_error());
+                }
+                if !crate::debug::is_active() {
+                    print_trace(&m.cont);
+                }
                 // The error class header has served its purpose (choosing a
                 // condition type); callers and users see the plain message.
                 return Err(crate::error::strip(&e).to_string());
@@ -695,7 +727,8 @@ fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
         },
         ContKind::TraceReturn { depth } => {
             // 被跟踪过程返回：打印结果后原样透传给下一帧
-            println!("{}{}", "| ".repeat(depth), write_to_string(&v));
+            let line = format!("{}{}\n", "| ".repeat(depth), write_to_string(&v));
+            let _ = crate::port::current_output().write_str(&line);
             Ok(State::Return(v))
         }
         ContKind::OpDone { operands, env } => {
@@ -1228,7 +1261,8 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
             line.push_str(&write_to_string(a));
         }
         line.push(')');
-        println!("{}", line);
+        line.push('\n');
+        let _ = crate::port::current_output().write_str(&line);
         m.push(ContKind::TraceReturn { depth });
     }
     match &proc {
@@ -1250,6 +1284,7 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
             if let Some(r) = c.rest {
                 env2.define_loc(r, list_from_vec(args[c.fixed.len()..].to_vec()));
             }
+            crate::debug::on_closure_enter(m);
             let prep = prepare_body(&c.body, &env2)?;
             Ok(kick_body(m, prep))
         }

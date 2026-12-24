@@ -1,0 +1,399 @@
+use std::collections::VecDeque;
+use std::io::{BufReader, Write};
+use std::path::Path;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::Duration;
+
+use scheme_rs::dap::{read_message, write_message};
+use serde_json::{json, Value as Json};
+
+fn temp_program(name: &str, src: &str) -> String {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("dap_{}_{}.scm", name, std::process::id()));
+    std::fs::write(&path, src).unwrap();
+    std::fs::canonicalize(&path)
+        .unwrap()
+        .to_string_lossy()
+        .to_string()
+}
+
+struct DapClient {
+    child: Child,
+    stdin: ChildStdin,
+    rx: Receiver<Json>,
+    pending: VecDeque<Json>,
+    seq: i64,
+}
+
+impl DapClient {
+    fn spawn() -> DapClient {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn scheme-rs-dap");
+        let stdin = child.stdin.take().unwrap();
+        let stdout = child.stdout.take().unwrap();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut reader = BufReader::new(stdout);
+            while let Ok(Some(msg)) = read_message(&mut reader) {
+                if tx.send(msg).is_err() {
+                    break;
+                }
+            }
+        });
+        DapClient {
+            child,
+            stdin,
+            rx,
+            pending: VecDeque::new(),
+            seq: 0,
+        }
+    }
+
+    fn request(&mut self, command: &str, args: Json) -> Json {
+        self.seq += 1;
+        let seq = self.seq;
+        let msg = json!({
+            "seq": seq,
+            "type": "request",
+            "command": command,
+            "arguments": args
+        });
+        write_message(&mut self.stdin, &msg).unwrap();
+        self.stdin.flush().unwrap();
+        loop {
+            let msg = self
+                .next_message()
+                .unwrap_or_else(|| panic!("no response to {}", command));
+            if msg.get("type").and_then(Json::as_str) == Some("response")
+                && msg.get("request_seq").and_then(Json::as_i64) == Some(seq)
+            {
+                return msg;
+            }
+            self.pending.push_back(msg);
+        }
+    }
+
+    fn next_message(&mut self) -> Option<Json> {
+        self.rx.recv_timeout(Duration::from_secs(8)).ok()
+    }
+
+    fn wait_event(&mut self, name: &str) -> Json {
+        loop {
+            if let Some(pos) = self.pending.iter().position(|m| {
+                m.get("type").and_then(Json::as_str) == Some("event")
+                    && m.get("event").and_then(Json::as_str) == Some(name)
+            }) {
+                return self.pending.remove(pos).unwrap();
+            }
+            let msg = self
+                .next_message()
+                .unwrap_or_else(|| panic!("timed out waiting for event {}", name));
+            if msg.get("type").and_then(Json::as_str) == Some("event")
+                && msg.get("event").and_then(Json::as_str) == Some(name)
+            {
+                return msg;
+            }
+            self.pending.push_back(msg);
+        }
+    }
+
+    fn drain_outputs(&mut self) -> String {
+        while let Ok(m) = self.rx.try_recv() {
+            self.pending.push_back(m);
+        }
+        let mut out = String::new();
+        let mut keep = VecDeque::new();
+        for m in self.pending.drain(..) {
+            if m.get("event").and_then(Json::as_str) == Some("output") {
+                if let Some(s) = m
+                    .get("body")
+                    .and_then(|b| b.get("output"))
+                    .and_then(Json::as_str)
+                {
+                    out.push_str(s);
+                }
+            } else {
+                keep.push_back(m);
+            }
+        }
+        self.pending = keep;
+        out
+    }
+
+    fn init(&mut self) -> Json {
+        let r = self.request(
+            "initialize",
+            json!({"adapterID": "scheme-rs", "linesStartAt1": true, "columnsStartAt1": true}),
+        );
+        assert_eq!(r["success"], json!(true), "initialize failed: {}", r);
+        self.wait_event("initialized");
+        r
+    }
+
+    fn disconnect(&mut self) {
+        let _ = self.request("disconnect", json!({}));
+    }
+}
+
+impl Drop for DapClient {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn dap_breakpoint_stack_locals_evaluate_and_output() {
+    let path = temp_program(
+        "breakpoint",
+        "(define (add1 x)\n  (+ x 1))\n(display \"hello\\n\")\n(display (add1 (add1 5)))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    let r = c.request("launch", json!({"program": path}));
+    assert_eq!(r["success"], json!(true), "launch failed: {}", r);
+    let r = c.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": path},
+            "breakpoints": [{"line": 2}]
+        }),
+    );
+    assert_eq!(r["success"], json!(true), "setBreakpoints failed: {}", r);
+    assert_eq!(r["body"]["breakpoints"][0]["verified"], json!(true));
+    let r = c.request("setExceptionBreakpoints", json!({"filters": []}));
+    assert_eq!(r["success"], json!(true));
+    let r = c.request("configurationDone", json!({}));
+    assert_eq!(r["success"], json!(true));
+
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    assert_eq!(ev["body"]["threadId"], json!(1));
+    let hit_ids = ev["body"]["hitBreakpointIds"].as_array().unwrap();
+    assert_eq!(hit_ids.len(), 1);
+
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["success"], json!(true), "stackTrace failed: {}", st);
+    let frames = st["body"]["stackFrames"].as_array().unwrap();
+    assert_eq!(frames[0]["line"], json!(2));
+    assert_eq!(frames[0]["name"], json!("+"));
+    assert_eq!(frames[0]["source"]["path"], json!(path));
+    assert!(frames.iter().any(|f| f["name"] == json!("add1")));
+    let fid = frames[0]["id"].as_i64().unwrap();
+
+    let sc = c.request("scopes", json!({"frameId": fid}));
+    assert_eq!(sc["success"], json!(true), "scopes failed: {}", sc);
+    let scopes = sc["body"]["scopes"].as_array().unwrap();
+    let locals_ref = scopes[0]["variablesReference"].as_i64().unwrap();
+    assert_eq!(scopes[0]["name"], json!("Locals"));
+
+    let vars = c.request("variables", json!({"variablesReference": locals_ref}));
+    assert_eq!(vars["success"], json!(true), "variables failed: {}", vars);
+    let var_list = vars["body"]["variables"].as_array().unwrap();
+    let x_var = var_list
+        .iter()
+        .find(|v| v["name"] == json!("x"))
+        .expect("local x missing");
+    assert_eq!(x_var["value"], json!("5"));
+
+    let ev_res = c.request(
+        "evaluate",
+        json!({"expression": "x", "frameId": fid, "context": "watch"}),
+    );
+    assert_eq!(ev_res["success"], json!(true));
+    assert_eq!(ev_res["body"]["result"], json!("5"));
+    let ev_res = c.request(
+        "evaluate",
+        json!({"expression": "(+ x 10)", "frameId": fid}),
+    );
+    assert_eq!(ev_res["body"]["result"], json!("15"));
+
+    let r = c.request("continue", json!({"threadId": 1}));
+    assert_eq!(r["success"], json!(true));
+    let ev2 = c.wait_event("stopped");
+    assert_eq!(ev2["body"]["reason"], json!("breakpoint"));
+    let st2 = c.request("stackTrace", json!({"threadId": 1}));
+    let fid2 = st2["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let ev_x2 = c.request("evaluate", json!({"expression": "x", "frameId": fid2}));
+    assert_eq!(ev_x2["body"]["result"], json!("6"));
+
+    let r = c.request("continue", json!({"threadId": 1}));
+    assert_eq!(r["success"], json!(true));
+    let terminated = c.wait_event("terminated");
+    assert_eq!(terminated["event"], json!("terminated"));
+    let out = c.drain_outputs();
+    assert!(out.contains("hello\n"), "output: {:?}", out);
+    assert!(out.contains("7\n"), "output: {:?}", out);
+    // exited may be pending or delivered before terminated; check pending too.
+    let mut saw_exit_zero = false;
+    for m in &c.pending {
+        if m.get("event").and_then(Json::as_str) == Some("exited")
+            && m["body"]["exitCode"] == json!(0)
+        {
+            saw_exit_zero = true;
+        }
+    }
+    assert!(saw_exit_zero, "pending: {:?}", c.pending);
+    c.disconnect();
+}
+
+#[test]
+fn dap_conditional_breakpoint_and_set_variable() {
+    let path = temp_program(
+        "cond",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 6))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    assert_eq!(
+        c.request("launch", json!({"program": path}))["success"],
+        json!(true)
+    );
+    let r = c.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": path},
+            "breakpoints": [{"line": 2, "condition": "(= x 6)"}]
+        }),
+    );
+    assert_eq!(r["body"]["breakpoints"][0]["verified"], json!(true));
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let sc = c.request("scopes", json!({"frameId": fid}));
+    let locals_ref = sc["body"]["scopes"][0]["variablesReference"]
+        .as_i64()
+        .unwrap();
+    let sv = c.request(
+        "setVariable",
+        json!({"variablesReference": locals_ref, "name": "x", "value": "10"}),
+    );
+    assert_eq!(sv["success"], json!(true), "setVariable failed: {}", sv);
+    assert_eq!(sv["body"]["value"], json!("10"));
+    let ev_x = c.request("evaluate", json!({"expression": "x", "frameId": fid}));
+    assert_eq!(ev_x["body"]["result"], json!("10"));
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("terminated");
+    let out = c.drain_outputs();
+    assert!(out.contains("11\n"), "output: {:?}", out);
+    c.disconnect();
+}
+
+#[test]
+fn dap_step_in_and_step_out() {
+    let path = temp_program(
+        "step",
+        "(define (f x)\n  (+ x 1))\n(define (g x)\n  (let ((y (f x)))\n    (display y)\n    (+ y 1)))\n(display (g 5))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({
+            "source": {"path": path},
+            "breakpoints": [{"line": 4}]
+        }),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+
+    let r = c.request("stepIn", json!({"threadId": 1}));
+    assert_eq!(r["success"], json!(true));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("step"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["body"]["stackFrames"][0]["line"], json!(2));
+
+    let r = c.request("stepOut", json!({"threadId": 1}));
+    assert_eq!(r["success"], json!(true));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("step"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    let line = st["body"]["stackFrames"][0]["line"].as_i64().unwrap();
+    assert!(
+        (5..=6).contains(&line),
+        "unexpected line after stepOut: {}",
+        st
+    );
+
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("terminated");
+    let out = c.drain_outputs();
+    assert!(out.contains("7"), "output: {:?}", out);
+    c.disconnect();
+}
+
+#[test]
+fn dap_exception_stops_and_reports() {
+    let path = temp_program(
+        "exception",
+        "(define (boom x)\n  (+ x 'oops))\n(display \"before\\n\")\n(boom 1)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": ["uncaught"]}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("exception"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert!(!st["body"]["stackFrames"].as_array().unwrap().is_empty());
+    let info = c.request("exceptionInfo", json!({"threadId": 1}));
+    assert_eq!(info["success"], json!(true));
+    assert!(info["body"]["description"].as_str().is_some());
+    c.request("continue", json!({"threadId": 1}));
+    let terminated = c.wait_event("terminated");
+    assert_eq!(terminated["event"], json!("terminated"));
+    let out = c.drain_outputs();
+    assert!(out.contains("before\n"), "output: {:?}", out);
+    assert!(out.contains("Error:"), "output: {:?}", out);
+    let exited = c.pending.iter().find(|m| m["event"] == json!("exited"));
+    assert_eq!(
+        exited.map(|m| m["body"]["exitCode"].clone()),
+        Some(json!(1)),
+        "pending: {:?}",
+        c.pending
+    );
+    c.disconnect();
+}
+
+#[test]
+fn dap_pause_stops_infinite_loop() {
+    let path = temp_program("pause", "(define (loop n)\n  (loop (+ n 1)))\n(loop 0)\n");
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    c.wait_event("thread");
+    thread::sleep(Duration::from_millis(80));
+    let r = c.request("pause", json!({"threadId": 1}));
+    assert_eq!(r["success"], json!(true), "pause failed: {}", r);
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("pause"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert!(!st["body"]["stackFrames"].as_array().unwrap().is_empty());
+    c.disconnect();
+    let _ = c.wait_event("terminated");
+}

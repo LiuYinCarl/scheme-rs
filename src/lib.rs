@@ -1,5 +1,8 @@
 pub mod builtins;
 pub mod conditions;
+pub mod dap;
+pub mod debug;
+pub mod debug_cli;
 pub mod dialect;
 pub mod env;
 pub mod error;
@@ -15,6 +18,7 @@ pub mod reader;
 pub mod records;
 pub mod repl;
 pub mod rnrs_arith;
+pub mod source_map;
 pub mod syntax_case;
 pub mod syntax_rules;
 pub mod unicode;

@@ -1,0 +1,1194 @@
+//! Debug engine shared by the DAP adapter and the interactive CLI debugger.
+//!
+//! Design: docs/dap-debugger.md. The engine runs on the evaluator's thread
+//! (Scheme values are `Rc`, not `Send`). `eval.rs` calls the small hooks in
+//! this module:
+//!
+//! - `before_eval`: update the current source span/environment, check
+//!   breakpoints/pause/stepping, and block in the frontend's `on_stop` when
+//!   a stop is requested.
+//! - `on_closure_enter`: maintain a lightweight call stack (used for real
+//!   stack frames and call-depth based stepping; tail calls replace the top
+//!   entry just like the evaluator replaces the continuation).
+//! - `on_exception`: let the frontend inspect uncaught errors.
+//!
+//! With no session installed every hook returns after one thread-local
+//! `Option` check; ordinary evaluation is unaffected.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use num_bigint::BigInt;
+
+use crate::dialect::Dialect;
+use crate::env::Env;
+use crate::eval::{Cont, Machine};
+use crate::printer::write_to_string;
+use crate::reader::{self, ReadOptions};
+use crate::source_map::{SourceMap, SourceSpan};
+use crate::value::{display_name, list_to_vec, Value};
+
+/// Sentinel error used to unwind evaluation when the debugger is asked to
+/// terminate (DAP disconnect/terminate, CLI quit).
+const ABORT_PREFIX: &str = "\u{2}scheme-rs-debug-abort\u{2}";
+
+pub fn abort_error() -> String {
+    ABORT_PREFIX.to_string()
+}
+
+pub fn is_abort(e: &str) -> bool {
+    e.starts_with(ABORT_PREFIX)
+}
+
+thread_local! {
+    static ACTIVE: RefCell<Option<Rc<DebugSession>>> = const { RefCell::new(None) };
+    static SUPPRESS: Cell<u32> = const { Cell::new(0) };
+}
+
+pub fn is_active() -> bool {
+    ACTIVE.with(|c| c.borrow().is_some())
+}
+
+fn active_session() -> Option<Rc<DebugSession>> {
+    ACTIVE.with(|c| c.borrow().clone())
+}
+
+fn suppressed() -> bool {
+    SUPPRESS.with(|c| c.get() > 0)
+}
+
+/// Run `f` with debug hooks disabled (used for evaluate-in-frame, breakpoint
+/// conditions, etc. so inspection never triggers another stop).
+pub fn with_suppressed<T>(f: impl FnOnce() -> T) -> T {
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            SUPPRESS.with(|c| c.set(c.get().saturating_sub(1)));
+        }
+    }
+    SUPPRESS.with(|c| c.set(c.get() + 1));
+    let _g = Guard;
+    f()
+}
+
+/// Install a session for the duration of `f` on this thread.
+pub fn with_session<T>(session: Rc<DebugSession>, f: impl FnOnce() -> T) -> T {
+    let prev = ACTIVE.with(|c| c.borrow_mut().replace(session));
+    let out = f();
+    ACTIVE.with(|c| *c.borrow_mut() = prev);
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Frontend interface
+
+#[derive(Clone, Debug)]
+pub enum StopReason {
+    Entry,
+    Breakpoint(Vec<i64>),
+    Step,
+    Pause,
+    Exception(String),
+}
+
+impl StopReason {
+    pub fn dap_reason(&self) -> &'static str {
+        match self {
+            StopReason::Entry => "entry",
+            StopReason::Breakpoint(_) => "breakpoint",
+            StopReason::Step => "step",
+            StopReason::Pause => "pause",
+            StopReason::Exception(_) => "exception",
+        }
+    }
+
+    pub fn hit_breakpoint_ids(&self) -> Vec<i64> {
+        match self {
+            StopReason::Breakpoint(ids) => ids.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResumeAction {
+    Continue,
+    StepIn,
+    Next,
+    StepOut,
+    Abort,
+}
+
+pub trait DebugFrontend {
+    fn on_stop(&mut self, ctx: &mut StopContext, reason: StopReason) -> ResumeAction;
+}
+
+// ---------------------------------------------------------------------------
+// Session and frame metadata
+
+#[derive(Clone)]
+pub struct DebugFrame {
+    pub span: Option<SourceSpan>,
+    pub env: Option<Rc<Env>>,
+    pub expr: Option<Value>,
+}
+
+#[derive(Clone)]
+pub struct Breakpoint {
+    pub id: i64,
+    pub file: String,
+    pub line: u32,
+    pub condition: Option<String>,
+    pub hit_condition: Option<String>,
+    pub hits: u32,
+}
+
+#[derive(Clone)]
+struct CallEntry {
+    /// Pointer id of the continuation the call returns to (0 for the empty
+    /// continuation). Used to prune frames and to detect tail-call
+    /// replacement.
+    return_cont: usize,
+    caller_env: Option<Rc<Env>>,
+    call_span: Option<SourceSpan>,
+    name: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepMode {
+    None,
+    In,
+    Next,
+    Out,
+}
+
+struct StepState {
+    mode: StepMode,
+    base_loc: Option<(Rc<str>, u32)>,
+    base_depth: usize,
+}
+
+pub struct DebugSession {
+    pub source_map: SourceMap,
+    pub root_env: Rc<Env>,
+    pub dialect: Dialect,
+    breakpoints: RefCell<Vec<Breakpoint>>,
+    exception_filters: RefCell<Vec<String>>,
+    stop_on_entry: bool,
+    entry_stopped: Cell<bool>,
+    step: RefCell<StepState>,
+    /// Breakpoints at the line where we just stopped are suppressed until
+    /// evaluation reaches a different source line (avoids stopping again on
+    /// nested/synthesized expressions of the same form).
+    bp_suppress: RefCell<Option<(Rc<str>, u32)>>,
+    calls: RefCell<Vec<CallEntry>>,
+    frontend: RefCell<Box<dyn DebugFrontend>>,
+    pause_flag: Arc<AtomicBool>,
+    abort_flag: Arc<AtomicBool>,
+}
+
+impl DebugSession {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        source_map: SourceMap,
+        root_env: Rc<Env>,
+        dialect: Dialect,
+        breakpoints: Vec<Breakpoint>,
+        exception_filters: Vec<String>,
+        stop_on_entry: bool,
+        frontend: Box<dyn DebugFrontend>,
+        pause_flag: Arc<AtomicBool>,
+        abort_flag: Arc<AtomicBool>,
+    ) -> DebugSession {
+        DebugSession {
+            source_map,
+            root_env,
+            dialect,
+            breakpoints: RefCell::new(breakpoints),
+            exception_filters: RefCell::new(exception_filters),
+            stop_on_entry,
+            entry_stopped: Cell::new(false),
+            step: RefCell::new(StepState {
+                mode: StepMode::None,
+                base_loc: None,
+                base_depth: 0,
+            }),
+            bp_suppress: RefCell::new(None),
+            calls: RefCell::new(Vec::new()),
+            frontend: RefCell::new(frontend),
+            pause_flag,
+            abort_flag,
+        }
+    }
+
+    pub fn set_breakpoints(&self, mut bps: Vec<Breakpoint>) {
+        let old = self.breakpoints.borrow();
+        for bp in &mut bps {
+            if let Some(prev) = old.iter().find(|b| b.id == bp.id) {
+                bp.hits = prev.hits;
+            }
+        }
+        drop(old);
+        *self.breakpoints.borrow_mut() = bps;
+    }
+
+    pub fn breakpoints_snapshot(&self) -> Vec<Breakpoint> {
+        self.breakpoints.borrow().clone()
+    }
+
+    pub fn set_exception_filters(&self, filters: Vec<String>) {
+        *self.exception_filters.borrow_mut() = filters;
+    }
+
+    fn clear_step(&self) {
+        self.step.borrow_mut().mode = StepMode::None;
+    }
+
+    fn set_step(&self, mode: StepMode, base_loc: Option<(Rc<str>, u32)>, base_depth: usize) {
+        let mut s = self.step.borrow_mut();
+        s.mode = mode;
+        s.base_loc = base_loc;
+        s.base_depth = base_depth;
+    }
+
+    fn check_step(&self, loc: Option<&(Rc<str>, u32)>, depth: usize) -> bool {
+        let s = self.step.borrow();
+        match s.mode {
+            StepMode::None => false,
+            StepMode::In => match loc {
+                None => false,
+                Some(cur) => {
+                    if depth > s.base_depth {
+                        return true;
+                    }
+                    match &s.base_loc {
+                        Some(base) => base.0 != cur.0 || base.1 != cur.1,
+                        None => true,
+                    }
+                }
+            },
+            StepMode::Next => match loc {
+                None => false,
+                Some(cur) => {
+                    let changed = match &s.base_loc {
+                        Some(base) => base.0 != cur.0 || base.1 != cur.1,
+                        None => true,
+                    };
+                    changed && depth <= s.base_depth
+                }
+            },
+            StepMode::Out => depth < s.base_depth && loc.is_some(),
+        }
+    }
+
+    fn prune_calls(&self, cont: &Cont) {
+        let mut chain = HashSet::new();
+        let mut cur = cont;
+        while let Some(f) = cur {
+            chain.insert(Rc::as_ptr(f) as usize);
+            cur = &f.parent;
+        }
+        let mut calls = self.calls.borrow_mut();
+        calls.retain(|c| c.return_cont == 0 || chain.contains(&c.return_cont));
+    }
+
+    fn check_breakpoints(&self, m: &Machine, env: &Rc<Env>) -> Option<Vec<i64>> {
+        let span = m.cur_span.as_ref()?;
+        // Ignore nested subexpressions that start on the same source line as
+        // the pending parent expression: the line breakpoint already had its
+        // chance at the outer expression.
+        if let Some(parent_span) = m
+            .cont
+            .as_ref()
+            .and_then(|f| f.debug.as_ref())
+            .and_then(|d| d.span.as_ref())
+        {
+            if parent_span.file == span.file && parent_span.start_line == span.start_line {
+                return None;
+            }
+        }
+        let line = span.start_line;
+        let file: &str = &span.file;
+        let candidates: Vec<(i64, Option<String>, Option<String>)> = self
+            .breakpoints
+            .borrow()
+            .iter()
+            .filter(|b| b.line == line && b.file == file)
+            .map(|b| (b.id, b.condition.clone(), b.hit_condition.clone()))
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let mut hit_ids = Vec::new();
+        for (id, cond, hit_cond) in candidates {
+            if let Some(c) = cond {
+                match eval_condition(&c, env, self.dialect) {
+                    Ok(v) if v.is_truthy() => {}
+                    _ => continue,
+                }
+            }
+            let mut bps = self.breakpoints.borrow_mut();
+            if let Some(bp) = bps.iter_mut().find(|b| b.id == id) {
+                bp.hits = bp.hits.saturating_add(1);
+                if hit_condition_met(bp.hits, hit_cond.as_deref()) {
+                    hit_ids.push(id);
+                }
+            }
+        }
+        if hit_ids.is_empty() {
+            None
+        } else {
+            Some(hit_ids)
+        }
+    }
+}
+
+fn hit_condition_met(hits: u32, cond: Option<&str>) -> bool {
+    let Some(s) = cond.map(str::trim).filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    if let Some(rest) = s.strip_prefix(">=") {
+        return rest
+            .trim()
+            .parse::<u32>()
+            .map(|n| hits >= n)
+            .unwrap_or(true);
+    }
+    if let Some(rest) = s.strip_prefix("==") {
+        return rest
+            .trim()
+            .parse::<u32>()
+            .map(|n| hits == n)
+            .unwrap_or(true);
+    }
+    if let Some(rest) = s.strip_prefix('%') {
+        return rest
+            .trim()
+            .parse::<u32>()
+            .map(|n| n > 0 && hits.is_multiple_of(n))
+            .unwrap_or(true);
+    }
+    s.parse::<u32>().map(|n| hits == n).unwrap_or(true)
+}
+
+fn eval_condition(cond: &str, env: &Rc<Env>, dialect: Dialect) -> Result<Value, String> {
+    let forms = reader::read_all_strict_with(cond, ReadOptions::for_dialect(dialect)).map_err(
+        |e| match e {
+            reader::ReadError::Eof => "unexpected end of input".to_string(),
+            reader::ReadError::Msg(m) => m,
+        },
+    )?;
+    if forms.is_empty() {
+        return Err("empty condition".into());
+    }
+    with_suppressed(|| crate::eval::eval_program(forms, env))
+}
+
+// ---------------------------------------------------------------------------
+// Hooks called from eval.rs
+
+/// Snapshot the current debug location when a continuation frame is pushed.
+/// Returns `None` when no debug session is active (zero allocation).
+pub fn capture_frame(m: &Machine) -> Option<DebugFrame> {
+    if !is_active() || suppressed() {
+        return None;
+    }
+    Some(DebugFrame {
+        span: m.cur_span.clone(),
+        env: m.cur_env.clone(),
+        expr: m.cur_expr.clone(),
+    })
+}
+
+fn cont_ptr(cont: &Cont) -> usize {
+    cont.as_ref()
+        .map(|f| Rc::as_ptr(f) as *const () as usize)
+        .unwrap_or(0)
+}
+
+fn expr_name(v: &Value) -> String {
+    if let Value::Pair(p) = v {
+        let head = p.borrow().0.clone();
+        if let Value::Symbol(s) = head {
+            return display_name(s);
+        }
+    }
+    "eval".into()
+}
+
+fn build_frames(session: &Rc<DebugSession>, m: &Machine, expr: &Value) -> Vec<FrameInfo> {
+    let cur_env = m
+        .cur_env
+        .clone()
+        .unwrap_or_else(|| session.root_env.clone());
+    let mut frames = vec![FrameInfo {
+        id: 0,
+        name: expr_name(expr),
+        env: cur_env,
+        span: m.cur_span.clone(),
+    }];
+    let calls = session.calls.borrow();
+    for c in calls.iter().rev() {
+        let id = frames.len();
+        frames.push(FrameInfo {
+            id,
+            name: c.name.clone(),
+            env: c
+                .caller_env
+                .clone()
+                .unwrap_or_else(|| session.root_env.clone()),
+            span: c.call_span.clone(),
+        });
+    }
+    frames
+}
+
+pub fn before_eval(m: &mut Machine, expr: &Value, env: &Rc<Env>) -> Result<(), String> {
+    let Some(session) = active_session() else {
+        return Ok(());
+    };
+    if suppressed() {
+        return Ok(());
+    }
+    if let Some(span) = session.source_map.span_of(expr) {
+        m.cur_span = Some(span.clone());
+    }
+    m.cur_env = Some(env.clone());
+    m.cur_expr = Some(expr.clone());
+
+    if session.abort_flag.load(Ordering::Relaxed) {
+        return Err(abort_error());
+    }
+    session.prune_calls(&m.cont);
+    let depth = session.calls.borrow().len();
+    let cur_loc: Option<(Rc<str>, u32)> =
+        m.cur_span.as_ref().map(|s| (s.file.clone(), s.start_line));
+
+    // Clear stale breakpoint suppression once execution moves to a new line.
+    if let Some(cur) = cur_loc.as_ref() {
+        let stale = session
+            .bp_suppress
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.0 != cur.0 || s.1 != cur.1);
+        if stale {
+            *session.bp_suppress.borrow_mut() = None;
+        }
+    }
+    let bp_suppressed = session
+        .bp_suppress
+        .borrow()
+        .as_ref()
+        .is_some_and(|s| cur_loc.as_ref() == Some(s));
+
+    let mut reason: Option<StopReason> = None;
+    let mut entry_candidate = false;
+    if session.stop_on_entry && !session.entry_stopped.get() {
+        session.entry_stopped.set(true);
+        entry_candidate = true;
+    }
+    if entry_candidate {
+        reason = Some(StopReason::Entry);
+    } else if session.pause_flag.swap(false, Ordering::Relaxed) {
+        reason = Some(StopReason::Pause);
+    } else if !bp_suppressed {
+        if let Some(hits) = session.check_breakpoints(m, env) {
+            reason = Some(StopReason::Breakpoint(hits));
+        }
+    }
+    if reason.is_none() && session.check_step(cur_loc.as_ref(), depth) {
+        session.clear_step();
+        reason = Some(StopReason::Step);
+    }
+
+    if let Some(reason) = reason {
+        if let Some(loc) = cur_loc.clone() {
+            *session.bp_suppress.borrow_mut() = Some(loc);
+        }
+        let base_depth = depth;
+        let base_loc = cur_loc;
+        let mut ctx = StopContext::new(
+            session.clone(),
+            build_frames(&session, m, expr),
+            expr.clone(),
+        );
+        let action = {
+            let mut fe = session.frontend.borrow_mut();
+            fe.on_stop(&mut ctx, reason)
+        };
+        match action {
+            ResumeAction::Continue => session.clear_step(),
+            ResumeAction::StepIn => session.set_step(StepMode::In, base_loc, base_depth),
+            ResumeAction::Next => session.set_step(StepMode::Next, base_loc, base_depth),
+            ResumeAction::StepOut => session.set_step(StepMode::Out, base_loc, base_depth),
+            ResumeAction::Abort => return Err(abort_error()),
+        }
+    }
+    Ok(())
+}
+
+/// Called right before a closure body starts evaluating. Maintains a shadow
+/// call stack; a tail call has the same continuation pointer as the previous
+/// call and replaces its entry.
+pub fn on_closure_enter(m: &Machine) {
+    let Some(session) = active_session() else {
+        return;
+    };
+    if suppressed() {
+        return;
+    }
+    // A new function invocation can re-enter a breakpoint line that was
+    // suppressed while finishing the previous expression on that line.
+    session.bp_suppress.replace(None);
+    session.prune_calls(&m.cont);
+    let cur = cont_ptr(&m.cont);
+    let name = m
+        .cur_expr
+        .as_ref()
+        .map(expr_name)
+        .filter(|n| n != "eval")
+        .unwrap_or_else(|| "#<procedure>".into());
+    let mut calls = session.calls.borrow_mut();
+    if calls.last().is_some_and(|c| c.return_cont == cur) {
+        calls.pop();
+    }
+    calls.push(CallEntry {
+        return_cont: cur,
+        caller_env: m.cur_env.clone(),
+        call_span: m.cur_span.clone(),
+        name,
+    });
+}
+
+/// Called on an uncaught evaluator error. Returns `true` if the frontend
+/// asked to abort (quit/terminate) instead of continuing to the error exit.
+pub fn on_exception(m: &Machine, err: &str) -> bool {
+    let Some(session) = active_session() else {
+        return false;
+    };
+    if suppressed() || session.abort_flag.load(Ordering::Relaxed) {
+        return false;
+    }
+    let want = {
+        let filters = session.exception_filters.borrow();
+        filters.iter().any(|f| f == "uncaught" || f == "all")
+    };
+    if !want {
+        return false;
+    }
+    session.prune_calls(&m.cont);
+    let expr = m.cur_expr.clone().unwrap_or(Value::Unspecified);
+    let msg = crate::error::strip(err).to_string();
+    let mut ctx = StopContext::new(session.clone(), build_frames(&session, m, &expr), expr);
+    let mut fe = session.frontend.borrow_mut();
+    matches!(
+        fe.on_stop(&mut ctx, StopReason::Exception(msg)),
+        ResumeAction::Abort
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Stopped-context inspection API
+
+#[derive(Clone)]
+pub struct FrameInfo {
+    pub id: usize,
+    pub name: String,
+    pub env: Rc<Env>,
+    pub span: Option<SourceSpan>,
+}
+
+#[derive(Clone)]
+pub struct ScopeInfo {
+    pub name: String,
+    pub variables_reference: i32,
+    pub expensive: bool,
+}
+
+#[derive(Clone)]
+pub struct VariableInfo {
+    pub name: String,
+    pub value: String,
+    pub type_name: Option<String>,
+    pub variables_reference: i32,
+    pub indexed_variables: Option<usize>,
+}
+
+#[derive(Clone)]
+pub struct EvaluateInfo {
+    pub result: String,
+    pub type_name: Option<String>,
+    pub variables_reference: i32,
+}
+
+enum VarNode {
+    Locals {
+        env: Rc<Env>,
+        #[allow(dead_code)]
+        frame: usize,
+    },
+    Globals {
+        env: Rc<Env>,
+    },
+    Value(Value),
+}
+
+struct VarStore {
+    next: i32,
+    nodes: HashMap<i32, VarNode>,
+}
+
+impl VarStore {
+    fn new() -> VarStore {
+        VarStore {
+            next: 1,
+            nodes: HashMap::new(),
+        }
+    }
+    fn alloc(&mut self, node: VarNode) -> i32 {
+        let id = self.next;
+        self.next += 1;
+        self.nodes.insert(id, node);
+        id
+    }
+}
+
+pub struct StopContext {
+    pub session: Rc<DebugSession>,
+    pub frames: Vec<FrameInfo>,
+    pub current_expr: Value,
+    vars: RefCell<VarStore>,
+}
+
+impl StopContext {
+    fn new(session: Rc<DebugSession>, frames: Vec<FrameInfo>, current_expr: Value) -> StopContext {
+        StopContext {
+            session,
+            frames,
+            current_expr,
+            vars: RefCell::new(VarStore::new()),
+        }
+    }
+
+    pub fn frames(&self) -> &[FrameInfo] {
+        &self.frames
+    }
+
+    pub fn frame(&self, id: usize) -> Option<&FrameInfo> {
+        self.frames.iter().find(|f| f.id == id)
+    }
+
+    pub fn frame_name(&self, id: usize) -> Option<&str> {
+        self.frame(id).map(|f| f.name.as_str())
+    }
+
+    /// Evaluate `expr` in the selected frame's lexical environment (or the
+    /// root environment when `frame` is `None`). Debug hooks are suppressed
+    /// for the duration.
+    pub fn evaluate_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, String> {
+        let env = match frame {
+            Some(id) => self
+                .frame(id)
+                .ok_or_else(|| format!("invalid frameId: {}", id))?
+                .env
+                .clone(),
+            None => self.session.root_env.clone(),
+        };
+        self.evaluate_env(&env, expr)
+    }
+
+    pub fn evaluate_env(&self, env: &Rc<Env>, expr: &str) -> Result<Value, String> {
+        let forms =
+            reader::read_all_strict_with(expr, ReadOptions::for_dialect(self.session.dialect))
+                .map_err(|e| match e {
+                    reader::ReadError::Eof => "unexpected end of input".to_string(),
+                    reader::ReadError::Msg(m) => m,
+                })?;
+        if forms.is_empty() {
+            return Err("empty expression".into());
+        }
+        with_suppressed(|| crate::eval::eval_program(forms, env))
+    }
+
+    pub fn scopes(&self, frame_id: usize) -> Result<Vec<ScopeInfo>, String> {
+        let frame = self
+            .frame(frame_id)
+            .ok_or_else(|| format!("invalid frameId: {}", frame_id))?;
+        let mut store = self.vars.borrow_mut();
+        let locals_ref = store.alloc(VarNode::Locals {
+            env: frame.env.clone(),
+            frame: frame_id,
+        });
+        let globals_ref = store.alloc(VarNode::Globals {
+            env: self.session.root_env.clone(),
+        });
+        Ok(vec![
+            ScopeInfo {
+                name: "Locals".into(),
+                variables_reference: locals_ref,
+                expensive: false,
+            },
+            ScopeInfo {
+                name: "Globals".into(),
+                variables_reference: globals_ref,
+                expensive: true,
+            },
+        ])
+    }
+
+    fn alloc_value(&self, v: Value) -> i32 {
+        if !is_expandable(&v) {
+            return 0;
+        }
+        self.vars.borrow_mut().alloc(VarNode::Value(v))
+    }
+
+    fn variable_from_value(&self, name: String, v: &Value) -> VariableInfo {
+        VariableInfo {
+            name,
+            value: preview(v),
+            type_name: Some(type_name(v)),
+            variables_reference: self.alloc_value(v.clone()),
+            indexed_variables: indexed_len(v),
+        }
+    }
+
+    pub fn variables(&self, reference: i32) -> Result<Vec<VariableInfo>, String> {
+        let node = {
+            let store = self.vars.borrow();
+            match store.nodes.get(&reference) {
+                Some(VarNode::Locals { env, frame }) => VarNode::Locals {
+                    env: env.clone(),
+                    frame: *frame,
+                },
+                Some(VarNode::Globals { env }) => VarNode::Globals { env: env.clone() },
+                Some(VarNode::Value(v)) => VarNode::Value(v.clone()),
+                None => return Err(format!("invalid variablesReference: {}", reference)),
+            }
+        };
+        match node {
+            VarNode::Locals { env, .. } => Ok(self.env_variables(&env, true)),
+            VarNode::Globals { env } => Ok(self.env_variables(&env, false)),
+            VarNode::Value(v) => Ok(self.value_variables(&v)),
+        }
+    }
+
+    fn env_variables(&self, env: &Rc<Env>, chain: bool) -> Vec<VariableInfo> {
+        let mut seen = HashSet::new();
+        let mut bindings: Vec<(String, Rc<RefCell<Value>>)> = Vec::new();
+        let mut cur = Some(env.clone());
+        while let Some(e) = cur {
+            // Locals are the lexical frames below the global environment;
+            // the global frame is exposed separately by the Globals scope.
+            if chain && Rc::ptr_eq(&e, &self.session.root_env) {
+                break;
+            }
+            let vars = e.vars.borrow();
+            let mut entries: Vec<(String, Rc<RefCell<Value>>)> = vars
+                .iter()
+                .map(|(s, loc)| (display_name(*s), loc.clone()))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (name, loc) in entries {
+                if seen.insert(name.clone()) {
+                    bindings.push((name, loc));
+                }
+            }
+            if !chain {
+                break;
+            }
+            cur = e.parent.clone();
+        }
+        bindings.sort_by(|a, b| a.0.cmp(&b.0));
+        bindings
+            .into_iter()
+            .map(|(name, loc)| {
+                let v = loc.borrow().clone();
+                self.variable_from_value(name, &v)
+            })
+            .collect()
+    }
+
+    fn value_variables(&self, v: &Value) -> Vec<VariableInfo> {
+        let mut out = Vec::new();
+        match v {
+            Value::Pair(_) => {
+                let mut seen = HashSet::new();
+                let mut cur = v.clone();
+                let mut idx = 0usize;
+                loop {
+                    match cur {
+                        Value::Pair(ref p) => {
+                            let ptr = Rc::as_ptr(p) as *const () as usize;
+                            if !seen.insert(ptr) {
+                                out.push(VariableInfo {
+                                    name: format!("[{}]", idx),
+                                    value: "<cycle>".into(),
+                                    type_name: None,
+                                    variables_reference: 0,
+                                    indexed_variables: None,
+                                });
+                                break;
+                            }
+                            let (head, tail) = {
+                                let b = p.borrow();
+                                (b.0.clone(), b.1.clone())
+                            };
+                            out.push(self.variable_from_value(format!("[{}]", idx), &head));
+                            idx += 1;
+                            if idx >= 1000 {
+                                out.push(VariableInfo {
+                                    name: "...".into(),
+                                    value: "<list truncated>".into(),
+                                    type_name: None,
+                                    variables_reference: 0,
+                                    indexed_variables: None,
+                                });
+                                break;
+                            }
+                            cur = tail;
+                        }
+                        Value::Nil => break,
+                        other => {
+                            out.push(self.variable_from_value(".tail".into(), &other));
+                            break;
+                        }
+                    }
+                }
+            }
+            Value::Vector(vec) => {
+                let items: Vec<Value> = vec.borrow().clone();
+                for (i, item) in items.iter().take(1000).enumerate() {
+                    out.push(self.variable_from_value(format!("[{}]", i), item));
+                }
+            }
+            Value::Bytevector(bytes) => {
+                let items: Vec<u8> = bytes.borrow().clone();
+                for (i, b) in items.iter().take(1000).enumerate() {
+                    let val = Value::Int(BigInt::from(*b));
+                    out.push(self.variable_from_value(format!("[{}]", i), &val));
+                }
+            }
+            _ => {}
+        }
+        out
+    }
+
+    pub fn set_variable(
+        &self,
+        reference: i32,
+        name: &str,
+        value_expr: &str,
+    ) -> Result<VariableInfo, String> {
+        let new_val = parse_value(value_expr, self.session.dialect)?;
+        let node = {
+            let store = self.vars.borrow();
+            match store.nodes.get(&reference) {
+                Some(VarNode::Locals { env, frame }) => VarNode::Locals {
+                    env: env.clone(),
+                    frame: *frame,
+                },
+                Some(VarNode::Globals { env }) => VarNode::Globals { env: env.clone() },
+                Some(VarNode::Value(v)) => VarNode::Value(v.clone()),
+                None => return Err(format!("invalid variablesReference: {}", reference)),
+            }
+        };
+        match node {
+            VarNode::Locals { env, .. } => {
+                let loc = find_location(&env, name, true)
+                    .ok_or_else(|| format!("no such local variable: {}", name))?;
+                *loc.borrow_mut() = new_val.clone();
+                Ok(self.variable_from_value(name.to_string(), &new_val))
+            }
+            VarNode::Globals { env } => {
+                let loc = find_location(&env, name, false)
+                    .ok_or_else(|| format!("no such global variable: {}", name))?;
+                *loc.borrow_mut() = new_val.clone();
+                Ok(self.variable_from_value(name.to_string(), &new_val))
+            }
+            VarNode::Value(root) => {
+                assign_child(&root, name, new_val.clone())?;
+                Ok(self.variable_from_value(name.to_string(), &new_val))
+            }
+        }
+    }
+
+    pub fn evaluate_info(&self, frame: Option<usize>, expr: &str) -> Result<EvaluateInfo, String> {
+        let v = self.evaluate_at(frame, expr)?;
+        Ok(EvaluateInfo {
+            result: preview(&v),
+            type_name: Some(type_name(&v)),
+            variables_reference: self.alloc_value(v),
+        })
+    }
+
+    pub fn value_ref(&self, v: Value) -> (String, Option<String>, i32) {
+        let ref_id = self.alloc_value(v.clone());
+        (preview(&v), Some(type_name(&v)), ref_id)
+    }
+}
+
+fn find_location(env: &Rc<Env>, name: &str, chain: bool) -> Option<Rc<RefCell<Value>>> {
+    let mut cur = Some(env.clone());
+    while let Some(e) = cur {
+        {
+            let vars = e.vars.borrow();
+            for (s, loc) in vars.iter() {
+                if display_name(*s) == name {
+                    return Some(loc.clone());
+                }
+            }
+        }
+        if !chain {
+            break;
+        }
+        cur = e.parent.clone();
+    }
+    None
+}
+
+fn parse_value(src: &str, dialect: Dialect) -> Result<Value, String> {
+    let mut forms = reader::read_all_strict_with(src, ReadOptions::for_dialect(dialect)).map_err(
+        |e| match e {
+            reader::ReadError::Eof => "unexpected end of input".to_string(),
+            reader::ReadError::Msg(m) => m,
+        },
+    )?;
+    if forms.len() != 1 {
+        return Err("expected exactly one datum".into());
+    }
+    Ok(forms.remove(0))
+}
+
+fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> {
+    let idx = name
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .and_then(|s| s.parse::<usize>().ok());
+    match root {
+        Value::Pair(_) => {
+            if let Some(i) = idx {
+                let mut cur = root.clone();
+                let mut n = 0;
+                loop {
+                    match cur {
+                        Value::Pair(ref p) => {
+                            let next = {
+                                let mut b = p.borrow_mut();
+                                if n == i {
+                                    b.0 = new_val;
+                                    return Ok(());
+                                }
+                                b.1.clone()
+                            };
+                            cur = next;
+                            n += 1;
+                        }
+                        _ => return Err(format!("index out of range: {}", name)),
+                    }
+                }
+            } else if name == ".tail" {
+                // Walk to the last pair of the spine and replace its cdr.
+                let mut cur = root.clone();
+                loop {
+                    match cur {
+                        Value::Pair(ref p) => {
+                            let next = p.borrow().1.clone();
+                            if !matches!(next, Value::Pair(_)) {
+                                p.borrow_mut().1 = new_val;
+                                return Ok(());
+                            }
+                            cur = next;
+                        }
+                        _ => return Err("not a pair".into()),
+                    }
+                }
+            } else {
+                Err(format!("unknown field: {}", name))
+            }
+        }
+        Value::Vector(vec) => {
+            let i = idx.ok_or_else(|| format!("unknown field: {}", name))?;
+            let mut b = vec.borrow_mut();
+            if i >= b.len() {
+                return Err(format!("index out of range: {}", name));
+            }
+            b[i] = new_val;
+            Ok(())
+        }
+        Value::Bytevector(bytes) => {
+            let i = idx.ok_or_else(|| format!("unknown field: {}", name))?;
+            let n = match new_val {
+                Value::Int(ref bi) => {
+                    use num_traits::ToPrimitive;
+                    bi.to_u8()
+                        .ok_or_else(|| "value is not a byte".to_string())?
+                }
+                _ => return Err("value is not a byte".into()),
+            };
+            let mut b = bytes.borrow_mut();
+            if i >= b.len() {
+                return Err(format!("index out of range: {}", name));
+            }
+            b[i] = n;
+            Ok(())
+        }
+        _ => Err("value has no expandable children".into()),
+    }
+}
+
+pub fn is_expandable(v: &Value) -> bool {
+    matches!(v, Value::Pair(_) | Value::Vector(_) | Value::Bytevector(_))
+}
+
+fn indexed_len(v: &Value) -> Option<usize> {
+    match v {
+        Value::Vector(vec) => Some(vec.borrow().len()),
+        Value::Bytevector(b) => Some(b.borrow().len()),
+        Value::Pair(_) => list_to_vec(v).map(|(items, tail)| {
+            let extra = if tail.is_nil() { 0 } else { 1 };
+            items.len() + extra
+        }),
+        _ => None,
+    }
+}
+
+fn type_name(v: &Value) -> String {
+    match v {
+        Value::Nil => "nil",
+        Value::Bool(_) => "boolean",
+        Value::Int(_) | Value::Rational(_) | Value::Real(_) | Value::Complex(_) => "number",
+        Value::Char(_) => "char",
+        Value::Str(_) => "string",
+        Value::Symbol(_) => "symbol",
+        Value::Pair(_) => "pair",
+        Value::Vector(_) => "vector",
+        Value::Bytevector(_) => "bytevector",
+        Value::Primitive(_) | Value::Closure(_) | Value::Continuation(_) => "procedure",
+        Value::Port(_) => "port",
+        Value::Eof => "eof",
+        Value::Unspecified => "unspecified",
+        Value::Unassigned => "unassigned",
+        Value::Promise(_) => "promise",
+        Value::Values(_) => "values",
+        Value::Env(_) => "environment",
+        Value::RecordType(_) | Value::Record(_) | Value::ConstructorDescriptor(_) => "record",
+        Value::Hashtable(_) => "hashtable",
+        Value::Condition(_) => "condition",
+        Value::Syntax(_) => "syntax",
+        Value::VariableTransformer(_) => "procedure",
+    }
+    .into()
+}
+
+/// Short human-readable preview; bounded so huge/cyclic data does not blow
+/// up the protocol frame.
+fn preview(v: &Value) -> String {
+    let mut out = String::new();
+    write_preview(v, 0, &mut out);
+    if out.chars().count() > 400 {
+        let mut s: String = out.chars().take(400).collect();
+        s.push('…');
+        s
+    } else {
+        out
+    }
+}
+
+fn write_preview(v: &Value, depth: usize, out: &mut String) {
+    if out.chars().count() > 400 {
+        return;
+    }
+    match v {
+        Value::Pair(_) => {
+            if depth >= 3 {
+                out.push_str("(…)");
+                return;
+            }
+            out.push('(');
+            let mut seen = HashSet::new();
+            let mut cur = v.clone();
+            let mut count = 0usize;
+            while let Value::Pair(ref p) = cur {
+                let ptr = Rc::as_ptr(p) as *const () as usize;
+                if !seen.insert(ptr) {
+                    out.push('…');
+                    break;
+                }
+                let (head, tail) = {
+                    let b = p.borrow();
+                    (b.0.clone(), b.1.clone())
+                };
+                if count > 0 {
+                    out.push(' ');
+                }
+                write_preview(&head, depth + 1, out);
+                count += 1;
+                if count >= 16 {
+                    out.push_str(" …");
+                    break;
+                }
+                if matches!(tail, Value::Pair(_)) {
+                    cur = tail;
+                } else if tail.is_nil() {
+                    break;
+                } else {
+                    out.push_str(" . ");
+                    write_preview(&tail, depth + 1, out);
+                    break;
+                }
+            }
+            out.push(')');
+        }
+        Value::Vector(vec) => {
+            if depth >= 3 {
+                out.push_str("#(…)");
+                return;
+            }
+            out.push_str("#(");
+            let b = vec.borrow();
+            for (i, item) in b.iter().take(16).enumerate() {
+                if i > 0 {
+                    out.push(' ');
+                }
+                write_preview(item, depth + 1, out);
+            }
+            if b.len() > 16 {
+                out.push_str(" …");
+            }
+            out.push(')');
+        }
+        _ => out.push_str(&write_to_string(v)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hit_conditions() {
+        assert!(hit_condition_met(1, None));
+        assert!(hit_condition_met(5, Some("5")));
+        assert!(!hit_condition_met(4, Some("5")));
+        assert!(hit_condition_met(5, Some(">=5")));
+        assert!(hit_condition_met(6, Some(">=5")));
+        assert!(!hit_condition_met(6, Some("==5")));
+        assert!(hit_condition_met(10, Some("%5")));
+        assert!(!hit_condition_met(10, Some("%3")));
+    }
+
+    #[test]
+    fn preview_is_bounded() {
+        let mut v = Value::Nil;
+        for i in 0..10000 {
+            v = crate::value::cons(Value::Int(BigInt::from(i)), v);
+        }
+        let p = preview(&v);
+        assert!(p.chars().count() <= 401);
+        assert!(p.ends_with("…)") || p.ends_with('…') || p.len() < 500);
+    }
+}
