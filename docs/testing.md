@@ -122,7 +122,7 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
      （副作用可能有顺序意义）；
    - 含元变量（`obj1`、`n1`、`q`、`<variable>` 等形式文法记号）的
      "伪示例"；
-   - 复数示例（`3+4i`、`make-rectangular` 等，数字塔有意省略复数）；
+   - 复数示例（`3+4i`、`make-rectangular` 等，数字塔已支持矩形复数）；
    - 已知损坏或非标准片段：丢失 `#\` 前缀的 char 示例、元变量散文
      （`(char<=? (integer->char x) ...)`）、"implicit forcing"（
      `(+ (delay ...) 13)`，R5RS 明确标注为可选扩展）；
@@ -213,7 +213,7 @@ scheme-rs 的对应分层：
 - crate 内 `#[cfg(test)]`（29 个：`src/repl.rs` 15 个 + `src/debug_cli.rs` 6 个 +
   `src/dap.rs` 3 个 + `src/source_map.rs` 2 个 + `src/debug.rs` 2 个 + `src/error.rs` 1 个）。
 
-合计 449 个 Rust 测试（`cargo test -- --list`；含各 R5RS/R6RS 套件与上述
+合计 454 个 Rust 测试（`cargo test -- --list`；含各 R5RS/R6RS 套件与上述
 新增套件），CI 在 Ubuntu 与 macOS 双平台运行。
 
 ## R6RS 一致性（测试先行）

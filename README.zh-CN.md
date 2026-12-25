@@ -47,7 +47,7 @@ asciinema + agg；见 `scripts/demos/*.demo`）。如何重新录制或新增演
 | SISC R5RS pitfalls（`tests/scm/r5rs_pitfall.scm`） | **22/22**（letrec+call/cc、多射续延、卫生宏、TCO 等最刁钻用例） |
 | R5RS 报告示例提取套件（`tests/scm/r5rs-examples.scm`） | **253/253** |
 | 真实程序（`tests/scm/programs/`：11 个 Gabriel 基准 + SICP mceval/amb/regmach + Schelog） | **15/15 全过**，含 nboyer 精确命中 **95024 rewrites**、SICP 第 5 章编译器、Prolog 嵌入 |
-| Rust 单元 + 集成测试 | **449 个**（`cargo test -- --list`；含 R5RS/R6RS 套件、真实程序、调试器与回归套件；统一入口 `scripts/test.sh`） |
+| Rust 单元 + 集成测试 | **454 个**（`cargo test -- --list`；含 R5RS/R6RS 套件、真实程序、调试器与回归套件；统一入口 `scripts/test.sh`） |
 | 行覆盖率（cargo-llvm-cov） | CI 门禁：**70 行**（当前值见覆盖率 artifact） |
 | CI | fmt / clippy / test（**Ubuntu + macOS**）/ coverage / bench 全绿 |
 

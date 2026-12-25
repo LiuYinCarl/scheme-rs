@@ -7,14 +7,14 @@
 
 ```
 (syntax-rules (lits...) ((pat tmpl) ...))
-        │  parse_transformer (syntax_rules.rs:62)
+        │  parse_transformer (src/syntax_rules.rs)
         ▼
 Transformer { ellipsis, literals, rules, def_env }   ← 记住定义处环境
-        │  遇到宏调用 (foo a b c)：expand (syntax_rules.rs:606)
+        │  遇到宏调用 (foo a b c)：expand (src/syntax_rules.rs)
         ▼
-1. 模式匹配  match_pat / match_seq (syntax_rules.rs:162,201)
+1. 模式匹配  match_pat / match_seq (src/syntax_rules.rs)
    ─ 按 pattern 结构分解使用处 form，收集 "模式变量 → 子形式" 绑定
-2. 模板展开  expand_tmpl (syntax_rules.rs:407)
+2. 模板展开  expand_tmpl (src/syntax_rules.rs)
    ─ 模式变量原位替换；其余标识符做卫生重命名
         ▼
 展开后的 form，回到求值器继续 eval
@@ -23,7 +23,7 @@ Transformer { ellipsis, literals, rules, def_env }   ← 记住定义处环境
 Transformer 在 `define-syntax`/`let-syntax` 求值时创建，`def_env` 记录
 宏定义处的环境——这是卫生的锚点。创建时 `parse_transformer` 对每条
 rule 的 pattern 做一次**定义期校验**（`validate_rule_pattern`，
-syntax_rules.rs:326）：重复模式变量、同层多个 ellipsis、ellipsis
+src/syntax_rules.rs）：重复模式变量、同层多个 ellipsis、ellipsis
 不跟在子模式后、literals 里混入 `_` 或省略号——这些都是 R5RS 规定的
 error 情形，在 `define-syntax` 时明确报错，而不是留到匹配期静默错切
 或展开期报诡异错误。
@@ -32,7 +32,7 @@ error 情形，在 `define-syntax` 时明确报错，而不是留到匹配期静
 
 - 规则的 pattern 第一个元素匹配关键字位置（任意东西都行），所以从
   cdr 开始比（`match_rule`）。
-- 字面量按 **free-identifier=?** 比较（`literal_eq`，syntax_rules.rs:143）：
+- 字面量按 **free-identifier=?** 比较（`literal_eq`，src/syntax_rules.rs）：
   比的是"绑定"而不是"名字"——宏定义处的 `else` 与使用处被局部绑定的
   `else` 不是同一个绑定，因此不该按字面量命中。两侧都未绑定时，先各自
   沿 rename 链回退到根符号（`root_sym`）再比较——宏生成宏时，内层
@@ -49,7 +49,7 @@ error 情形，在 `define-syntax` 时明确报错，而不是留到匹配期静
 绑定值是一棵 `Match::One / Match::Many` 树：模式里 `x ...` 每多一层
 ellipsis，匹配结果就多套一层 `Many`。绑定表的值是 `Rc<Match>`
 （`Match::Many` 的子节点也是 `Rc`），`expand_ell`
-（syntax_rules.rs:521）按同一索引迭代展开时"下降一层"只复制指针，
+（src/syntax_rules.rs）按同一索引迭代展开时"下降一层"只复制指针，
 不再每轮深拷贝整棵 Match 树。模板里 `x ...`（或 `x ... ...`）把每个
 `Many` 绑定下降一层后递归展开子模板。`(... ...)` 是转义写法，原样
 输出省略号（R5RS 4.3.2 的 be-like-begin 例子走这条路）。
@@ -57,7 +57,7 @@ ellipsis，匹配结果就多套一层 `Many`。绑定表的值是 `Rc<Match>`
 **零次重复也必须绑定**：`(when test stmt1 stmt2 ...)` 匹配
 `(when if (set! if 'now))` 时 `stmt2` 重复 0 次。若此时不给 `stmt2`
 任何绑定，模板里的 `stmt2 ...` 会报"没有可重复的变量"。修法是在合并
-重复绑定前，先用 `collect_pat_vars`（syntax_rules.rs:296）把被重复
+重复绑定前，先用 `collect_pat_vars`（src/syntax_rules.rs）把被重复
 子模式自身的模式变量预填进 keys——零次重复就绑成空的 `Many([])`。
 自定义省略号（`(syntax-rules ::: () ...)`）与"使用处把 `...` 绑成了
 普通变量"（此时它失去特殊含义，按普通模式变量处理）都已支持。

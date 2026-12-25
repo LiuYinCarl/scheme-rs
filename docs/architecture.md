@@ -15,7 +15,7 @@ Vec<Value>（datum：Pair/Symbol/Int/...，src/value.rs）
    │     └─ run(State::Eval(form, env)) (src/eval.rs)
    ▼
 trampoline 求值器 ──► Value
-   │  src/printer.rs       write_to_string (printer.rs:39)
+   │  src/printer.rs       write_to_string (src/printer.rs)
    ▼
 输出文本
 ```
@@ -194,8 +194,7 @@ befores.reverse()
 
 ## 环境为什么存 location
 
-`Env` 每帧是 `HashMap<Sym, Rc<RefCell<Value>>>`（src/env.rs:98 的
-`lookup_var`）——存的是**盒子**而不是值。这是 letrec + call/cc 正确性
+`Env` 每帧是 `HashMap<Sym, Rc<RefCell<Value>>>`（`lookup_var`，src/env.rs）——存的是**盒子**而不是值。这是 letrec + call/cc 正确性
 的关键。看 pitfall 1.1 的骨架：
 
 ```scheme
@@ -220,6 +219,6 @@ body"。之后 `(set! x 1)` 改了 x，再 `(c 0)` 重入：写回动作必须�
 R6RS 模式下 body 的内部 define 按报告 11.4.8 用 letrec* 语义（每个
 init 求值后立即赋值），由 `BodyInit` 帧的 `sequential` 标志区分。
 
-`resolve`（src/env.rs:134）在变量/宏两个命名空间逐帧查找，都没命中
+`resolve`（src/env.rs）在变量/宏两个命名空间逐帧查找，都没命中
 时查 rename 表回退到宏定义处环境——这是宏卫生的解析一侧，详见
 [ syntax-rules.md ](syntax-rules.md)。

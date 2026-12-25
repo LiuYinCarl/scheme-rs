@@ -42,7 +42,7 @@ file-exists? delete-file pretty-print trace untrace require` 与
 
 | 项 | 说明 |
 |---|---|
-| **复数** | 有意省略（见 numeric-tower.md）。`complex?` 对实数答 `#t`，负数 `sqrt` 报错。 |
+| **复数** | 已实现矩形复数与相关运算（见 numeric-tower.md、r6rs-plan.md）。 |
 | **大小写** | reader 按 R5RS 第 2 章把标识符折叠为小写；`string->symbol` 保持原样。这符合报告，但与 chibi 套件冲突（该套件假设大小写敏感），`(symbol->string 'Martin)` 一例列入白名单——同一表达式两个套件期望相反，不可兼得。 |
 | **指数标记** | 浮点指数只支持 `e/E`；R5RS 词法里的 `s f d l` 精度标记未支持。 |
 | **`scheme-report-environment`/`null-environment`** | 返回完整交互环境，而非裁剪过的"只含报告绑定"环境。 |

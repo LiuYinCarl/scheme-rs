@@ -245,5 +245,5 @@ exceptionInfo（details）、loadedSources 与 output 事件。完整调研、�
 
 ## 已知限制（有意）
 
-复数省略（负数 `sqrt` 报错）；`char-ready?` 恒 `#t`；报错不含源码位置。
+`char-ready?` 恒 `#t`；报错不含源码位置。
 完整清单见 [r5rs-compliance.md](r5rs-compliance.md)。
