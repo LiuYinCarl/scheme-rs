@@ -6,7 +6,7 @@
 //! 通过往 Machine 上压续延帧、返回 `State::Apply`/`State::Eval` 来完成，
 //! 因此它们同样享受尾调用与续延语义（map 因而是 call/cc 安全的）。
 
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -562,7 +562,7 @@ fn load_module(module: &str) -> Result<String, EvalError> {
 /// Errors caused by a bad call (wrong arity or argument type) map to the
 /// R6RS `&assertion` condition type.
 fn assert_err(msg: impl Into<String>) -> EvalError {
-    crate::error::tag("assertion", msg)
+    crate::error::tag(ErrorKind::Assertion, msg)
 }
 
 /// R6RS transcoders are represented as the `native-transcoder` symbol or a
@@ -990,16 +990,16 @@ pub fn custom_resume(
 /// `&i/o-encoding` when known.
 fn io_kind_error_str(msg: &str, who: &str) -> EvalError {
     let (kind, text) = if msg.starts_with("decoding error") {
-        ("i/o-decoding", msg.to_string())
+        (ErrorKind::IoDecoding, msg.to_string())
     } else if msg.starts_with("encoding error") {
         // Recover the unencodable character from the message so the
         // `&i/o-encoding` condition carries it.
         if let Some(c) = extract_char_from_encoding_error(msg) {
             crate::conditions::set_io_data(vec![Value::Bool(false), Value::Char(c)]);
         }
-        ("i/o-encoding", format!("{}: {}", who, msg))
+        (ErrorKind::IoEncoding, format!("{}: {}", who, msg))
     } else {
-        ("i/o", format!("{}: {}", who, msg))
+        (ErrorKind::Io, format!("{}: {}", who, msg))
     };
     crate::error::tag(kind, text)
 }
@@ -1055,14 +1055,14 @@ fn io_file_error_from_str(op: &str, path: &str, msg: &str) -> EvalError {
         || msg.contains("no such file")
         || msg.contains("os error 2")
     {
-        "i/o-file-does-not-exist"
+        ErrorKind::IoFileDoesNotExist
     } else if msg.contains("Permission denied")
         || msg.contains("os error 13")
         || msg.contains("Access is denied")
     {
-        "i/o-file-protection"
+        ErrorKind::IoFileProtection
     } else {
-        "i/o"
+        ErrorKind::Io
     };
     crate::conditions::set_io_data(vec![make_string(path.to_string())]);
     crate::error::tag(kind, format!("{}: {}", op, msg))

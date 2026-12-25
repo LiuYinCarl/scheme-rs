@@ -40,14 +40,14 @@ fn run_program(file: &str, input: &str) -> (Result<(), String>, String) {
 #[test]
 fn hello_world() {
     let (res, out) = run_program("hello.sch", "");
-    res.unwrap_or_else(|e| panic!("hello.sch failed: {}", scheme_rs::error::strip(&e)));
+    res.unwrap_or_else(|e| panic!("hello.sch failed: {}", e));
     assert_eq!(out, "Hello world!\n");
 }
 
 #[test]
 fn fib_reads_stdin() {
     let (res, out) = run_program("fib.sch", "20\n");
-    res.unwrap_or_else(|e| panic!("fib.sch failed: {}", scheme_rs::error::strip(&e)));
+    res.unwrap_or_else(|e| panic!("fib.sch failed: {}", e));
     assert_eq!(out, "Computing (fib 20)\n6765\n");
 }
 
@@ -56,7 +56,7 @@ fn regression_suite_passes_silently() {
     // ticket:515 (nested ellipses of mixed rank), ticket:536 (`cons*`),
     // ticket:539 (`file-options` enum sets) and friends.
     let (res, out) = run_program("regression.sch", "");
-    res.unwrap_or_else(|e| panic!("regression.sch failed: {}", scheme_rs::error::strip(&e)));
+    res.unwrap_or_else(|e| panic!("regression.sch failed: {}", e));
     assert!(out.is_empty(), "regression.sch produced output:\n{}", out);
 }
 
@@ -64,7 +64,7 @@ fn regression_suite_passes_silently() {
 fn record_syntactic_example() {
     // The R6RS library report's own `point` record example.
     let (res, out) = run_program("cpointR6.sch", "");
-    res.unwrap_or_else(|e| panic!("cpointR6.sch failed: {}", scheme_rs::error::strip(&e)));
+    res.unwrap_or_else(|e| panic!("cpointR6.sch failed: {}", e));
     for needle in ["(rgb . red)", "#<record ex3 1 2 (rgb . red) 18>", "18"] {
         assert!(out.contains(needle), "missing {:?} in:\n{}", needle, out);
     }
@@ -73,7 +73,7 @@ fn record_syntactic_example() {
 #[test]
 fn grabbag_across_the_standard_libraries() {
     let (res, out) = run_program("grabbag.sch", "");
-    res.unwrap_or_else(|e| panic!("grabbag.sch failed: {}", scheme_rs::error::strip(&e)));
+    res.unwrap_or_else(|e| panic!("grabbag.sch failed: {}", e));
     for needle in [
         "\"Λarceny\"",                     // (rnrs unicode)
         "little",                          // (rnrs bytevectors)
@@ -93,7 +93,7 @@ fn exceptions_program_ends_with_an_uncaught_raise() {
     let (res, out) = run_program("exceptions.sch", "");
     let err = res.expect_err("exceptions.sch should end with an uncaught raise");
     assert!(
-        scheme_rs::error::strip(&err).contains("+: not a number: four"),
+        err.contains("+: not a number: four"),
         "unexpected error: {}",
         err
     );
@@ -105,10 +105,10 @@ fn exceptions_program_ends_with_an_uncaught_raise() {
 fn minimal_top_level_programs() {
     for file in ["nothing.sch", "nothingBig.sch"] {
         let (res, out) = run_program(file, "");
-        res.unwrap_or_else(|e| panic!("{} failed: {}", file, scheme_rs::error::strip(&e)));
+        res.unwrap_or_else(|e| panic!("{} failed: {}", file, e));
         assert!(out.is_empty(), "{} produced output", file);
     }
     // `(command-line)` is environment-dependent, so only check it runs.
     let (res, _) = run_program("cmdline.sch", "");
-    res.unwrap_or_else(|e| panic!("cmdline.sch failed: {}", scheme_rs::error::strip(&e)));
+    res.unwrap_or_else(|e| panic!("cmdline.sch failed: {}", e));
 }

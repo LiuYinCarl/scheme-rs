@@ -1,7 +1,7 @@
 //! Special-form dispatch (`special` / `special_inner`).
 
 use super::*;
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 
 // ---------------------------------------------------------------------------
 // Special forms
@@ -17,7 +17,7 @@ pub(super) fn special(
 ) -> Result<State, EvalError> {
     special_inner(m, kw, expr, env).map_err(|e| {
         if e.kind().is_plain() {
-            crate::error::tag("syntax", e.message())
+            crate::error::tag(ErrorKind::Syntax, e.message())
         } else {
             e
         }
@@ -314,7 +314,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             kick_quasi(m, &t, 1, &env, false)
         }
         "unsyntax" | "unsyntax-splicing" => Err(crate::error::tag(
-            "syntax",
+            ErrorKind::Syntax,
             format!("{}: not within a quasisyntax template", name),
         )),
         "syntax-case" => {

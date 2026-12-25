@@ -4,7 +4,7 @@
 //! on syntax datums and immutable environments only.
 
 use super::*;
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 
 // ---------------------------------------------------------------------------
 // Derived form desugaring
@@ -819,7 +819,7 @@ pub(super) fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<
             // A bare identifier here (e.g. `else` rebound as a variable) is a
             // syntax violation rather than a runtime `memv` error.
             return Err(crate::error::tag(
-                "syntax",
+                ErrorKind::Syntax,
                 format!(
                     "case: clause datum must be a list: {}",
                     write_to_string(&clause[0])

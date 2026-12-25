@@ -32,26 +32,6 @@ pub enum ErrorKind {
 }
 
 impl ErrorKind {
-    pub fn from_tag(tag: &str) -> ErrorKind {
-        match tag {
-            "assertion" => ErrorKind::Assertion,
-            "lexical" => ErrorKind::Lexical,
-            "syntax" => ErrorKind::Syntax,
-            "i/o" => ErrorKind::Io,
-            "i/o-read" => ErrorKind::IoRead,
-            "i/o-write" => ErrorKind::IoWrite,
-            "i/o-port" => ErrorKind::IoPort,
-            "i/o-decoding" => ErrorKind::IoDecoding,
-            "i/o-encoding" => ErrorKind::IoEncoding,
-            "i/o-filename" => ErrorKind::IoFilename,
-            "i/o-file-already-exists" => ErrorKind::IoFileAlreadyExists,
-            "i/o-file-does-not-exist" => ErrorKind::IoFileDoesNotExist,
-            "i/o-file-protection" => ErrorKind::IoFileProtection,
-            "i/o-invalid-position" => ErrorKind::IoInvalidPosition,
-            _ => ErrorKind::Plain,
-        }
-    }
-
     pub fn is_plain(self) -> bool {
         matches!(self, ErrorKind::Plain)
     }
@@ -123,19 +103,8 @@ impl From<&String> for EvalError {
     }
 }
 
-impl From<EvalError> for String {
-    fn from(error: EvalError) -> String {
-        error.message
-    }
-}
-
-pub fn tag(kind: &str, msg: impl Into<String>) -> EvalError {
-    EvalError::new(ErrorKind::from_tag(kind), msg)
-}
-
-/// Kept as a no-op compatibility helper for display boundaries.
-pub fn strip(msg: &str) -> &str {
-    msg
+pub fn tag(kind: ErrorKind, msg: impl Into<String>) -> EvalError {
+    EvalError::new(kind, msg)
 }
 
 #[cfg(test)]
@@ -149,18 +118,15 @@ mod tests {
         assert_eq!(e.message(), "bad call");
         assert_eq!(e.to_string(), "bad call");
         assert_eq!(&*e, "bad call");
-        assert_eq!(String::from(e.clone()), "bad call");
         assert_eq!(EvalError::from("plain").kind(), ErrorKind::Plain);
         assert_eq!(
             EvalError::from(String::from("plain")).kind(),
             ErrorKind::Plain
         );
         assert_eq!(
-            tag("i/o-file-does-not-exist", "missing").kind(),
+            tag(ErrorKind::IoFileDoesNotExist, "missing").kind(),
             ErrorKind::IoFileDoesNotExist
         );
-        assert_eq!(tag("syntax", "bad").kind(), ErrorKind::Syntax);
-        assert_eq!(tag("unknown", "bad").kind(), ErrorKind::Plain);
-        assert_eq!(strip("plain"), "plain");
+        assert_eq!(tag(ErrorKind::Syntax, "bad").kind(), ErrorKind::Syntax);
     }
 }

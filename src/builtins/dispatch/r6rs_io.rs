@@ -2,7 +2,7 @@
 
 use super::super::*;
 use super::dispatch_misc;
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 
 pub(super) fn dispatch_r6rs_io(
     m: &mut Machine,
@@ -651,7 +651,7 @@ pub(super) fn dispatch_r6rs_io(
                 if flags[0] {
                     crate::conditions::set_io_data(vec![make_string(path.clone())]);
                     return Err(crate::error::tag(
-                        "i/o-file-does-not-exist",
+                        ErrorKind::IoFileDoesNotExist,
                         format!("{}: no such file: {}", name, path),
                     ));
                 }
@@ -660,7 +660,7 @@ pub(super) fn dispatch_r6rs_io(
                 if !flags[0] && !flags[1] {
                     crate::conditions::set_io_data(vec![make_string(path.clone())]);
                     return Err(crate::error::tag(
-                        "i/o-file-already-exists",
+                        ErrorKind::IoFileAlreadyExists,
                         format!("{}: file already exists: {}", name, path),
                     ));
                 }

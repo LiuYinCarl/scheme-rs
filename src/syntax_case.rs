@@ -5,7 +5,7 @@
 //! introduced by a template is renamed with the template's environment, so it
 //! resolves to the binding visible where the macro was defined.
 
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 use std::rc::Rc;
 
 use crate::env::{free_id_eq, lookup_var, resolve, Env, Meaning};
@@ -529,7 +529,7 @@ fn check_expr(
         Value::Symbol(s) => {
             if out_of_ctx.contains(s) {
                 return Err(crate::error::tag(
-                    "syntax",
+                    ErrorKind::Syntax,
                     format!(
                         "pattern variable `{}` used out of context",
                         crate::value::display_name(*s)
@@ -841,7 +841,7 @@ fn check_template(
         Value::Symbol(s) => {
             if out_of_ctx.contains(s) {
                 return Err(crate::error::tag(
-                    "syntax",
+                    ErrorKind::Syntax,
                     format!(
                         "pattern variable `{}` used out of context",
                         crate::value::display_name(*s)

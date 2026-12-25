@@ -13,7 +13,7 @@
 //!   结果保持 inexact（6.2.5：(remainder -13 -4.0) ⇒ -1.0）。
 //! - 数字字面量里的 `#` 是"未指定数字"（6.2.4），出现即为 inexact。
 
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_rational::BigRational;
@@ -295,7 +295,10 @@ fn complex_div2(a: &Value, b: &Value) -> Result<Value, EvalError> {
         let (b1, b2) = pair_inexact(b);
         let den = b1 * b1 + b2 * b2;
         if den == 0.0 {
-            return Err(crate::error::tag("assertion", "/: division by zero"));
+            return Err(crate::error::tag(
+                ErrorKind::Assertion,
+                "/: division by zero",
+            ));
         }
         Ok(make_complex(
             Value::Real((a1 * b1 + a2 * b2) / den),
@@ -310,7 +313,10 @@ fn complex_div2(a: &Value, b: &Value) -> Result<Value, EvalError> {
         let b2 = exact_rat(&b2).ok_or_else(|| "/: not a number".to_string())?;
         let den = &b1 * &b1 + &b2 * &b2;
         if den.is_zero() {
-            return Err(crate::error::tag("assertion", "/: division by zero"));
+            return Err(crate::error::tag(
+                ErrorKind::Assertion,
+                "/: division by zero",
+            ));
         }
         Ok(make_complex(
             norm((&a1 * &b1 + &a2 * &b2) / &den),
@@ -447,7 +453,10 @@ pub fn div(args: &[Value]) -> Result<Value, EvalError> {
     let divide = |s: BigRational, a: &Value| -> Result<BigRational, EvalError> {
         let d = want_exact("/", a)?;
         if d.is_zero() {
-            return Err(crate::error::tag("assertion", "/: division by zero"));
+            return Err(crate::error::tag(
+                ErrorKind::Assertion,
+                "/: division by zero",
+            ));
         }
         Ok(s / d)
     };
@@ -545,7 +554,10 @@ pub fn quotient(args: &[Value]) -> Result<Value, EvalError> {
     let (a, ia) = want_integer("quotient", &args[0])?;
     let (b, ib) = want_integer("quotient", &args[1])?;
     if b.is_zero() {
-        return Err(crate::error::tag("assertion", "quotient: division by zero"));
+        return Err(crate::error::tag(
+            ErrorKind::Assertion,
+            "quotient: division by zero",
+        ));
     }
     Ok(int_result(a / b, ia || ib))
 }
@@ -555,7 +567,7 @@ pub fn remainder(args: &[Value]) -> Result<Value, EvalError> {
     let (b, ib) = want_integer("remainder", &args[1])?;
     if b.is_zero() {
         return Err(crate::error::tag(
-            "assertion",
+            ErrorKind::Assertion,
             "remainder: division by zero",
         ));
     }
@@ -566,7 +578,10 @@ pub fn modulo(args: &[Value]) -> Result<Value, EvalError> {
     let (a, ia) = want_integer("modulo", &args[0])?;
     let (b, ib) = want_integer("modulo", &args[1])?;
     if b.is_zero() {
-        return Err(crate::error::tag("assertion", "modulo: division by zero"));
+        return Err(crate::error::tag(
+            ErrorKind::Assertion,
+            "modulo: division by zero",
+        ));
     }
     let r = &a % &b;
     // result has the sign of the divisor
@@ -817,7 +832,10 @@ pub fn expt(args: &[Value]) -> Result<Value, EvalError> {
             if neg {
                 // (expt 0 -1)：0 的负指数幂等价于除以零
                 if r.is_zero() {
-                    return Err(crate::error::tag("assertion", "expt: division by zero"));
+                    return Err(crate::error::tag(
+                        ErrorKind::Assertion,
+                        "expt: division by zero",
+                    ));
                 }
                 return Ok(norm(BigRational::one() / r));
             }
@@ -959,11 +977,11 @@ pub fn log_op(v: &Value) -> Result<Value, EvalError> {
     match v {
         // R6RS: `(log 0)` raises &assertion.
         Value::Int(i) if i.is_zero() => Err(crate::error::tag(
-            "assertion",
+            ErrorKind::Assertion,
             "log: undefined for exact zero",
         )),
         Value::Rational(r) if r.is_zero() => Err(crate::error::tag(
-            "assertion",
+            ErrorKind::Assertion,
             "log: undefined for exact zero",
         )),
         Value::Complex(c) => {

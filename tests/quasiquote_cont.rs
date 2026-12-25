@@ -6,13 +6,14 @@
 
 use scheme_rs::builtins::standard_env;
 use scheme_rs::env::Env;
+use scheme_rs::error::EvalError;
 use scheme_rs::eval::eval_str;
 use scheme_rs::printer::write_to_string;
 use scheme_rs::value::Value;
 use std::rc::Rc;
 
-fn eval_in(env: &Rc<Env>, src: &str) -> Result<Value, String> {
-    Ok(eval_str(src, env)?)
+fn eval_in(env: &Rc<Env>, src: &str) -> Result<Value, EvalError> {
+    eval_str(src, env)
 }
 
 /// Evaluate one or more programs in a fresh global env; return the printed

@@ -10,7 +10,7 @@ fn ev(src: &str) -> String {
     let env = standard_env_with(Dialect::R6rs);
     match eval_str(src, &env) {
         Ok(v) => write_to_string(&v),
-        Err(e) => panic!("eval failed for {:?}: {}", src, scheme_rs::error::strip(&e)),
+        Err(e) => panic!("eval failed for {:?}: {}", src, e),
     }
 }
 
@@ -54,7 +54,7 @@ fn bound_ellipsis_identifier_loses_its_special_meaning() {
         Ok(_) => panic!("expected a syntax violation"),
     };
     assert!(
-        scheme_rs::error::strip(&err).contains("ellipsis identifier"),
+        err.contains("ellipsis identifier"),
         "unexpected error: {}",
         err
     );
@@ -79,11 +79,7 @@ fn body_level_procedure_transformer_expands_at_definition_time() {
         Err(e) => e,
         Ok(v) => panic!("expected a violation, got {}", write_to_string(&v)),
     };
-    assert!(
-        scheme_rs::error::strip(&err).contains("conflicts"),
-        "unexpected error: {}",
-        err
-    );
+    assert!(err.contains("conflicts"), "unexpected error: {}", err);
 }
 
 #[test]

@@ -25,7 +25,7 @@
 //! literals 等，R5RS 均规定为 error）在 parse_transformer 定义期一次性
 //! 校验，而不是留到匹配期静默错切或展开期报诡异错误。
 
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -94,7 +94,7 @@ pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transform
         // shadowed).
         if !matches!(resolve(def_env, ellipsis), Meaning::Unbound) {
             return Err(crate::error::tag(
-                "syntax",
+                ErrorKind::Syntax,
                 format!(
                     "syntax-rules: ellipsis identifier `{}` is bound",
                     crate::value::sym_str(ellipsis)

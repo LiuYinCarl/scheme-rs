@@ -2,7 +2,7 @@
 
 use super::super::*;
 use super::dispatch_r6rs_io;
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 
 pub(super) fn dispatch_io(
     m: &mut Machine,
@@ -64,9 +64,10 @@ pub(super) fn dispatch_io(
             match reader::read_datum_with(&mut src, opts) {
                 Ok(v) => ret(v),
                 Err(reader::ReadError::Eof) => ret(Value::Eof),
-                Err(reader::ReadError::Msg(m)) => {
-                    Err(crate::error::tag("lexical", format!("read: {}", m)))
-                }
+                Err(reader::ReadError::Msg(m)) => Err(crate::error::tag(
+                    ErrorKind::Lexical,
+                    format!("read: {}", m),
+                )),
             }
         }
         // R6RS (rnrs io ports): like `read`, but raises a &lexical condition.
@@ -85,9 +86,10 @@ pub(super) fn dispatch_io(
             match reader::read_datum_with(&mut src, opts) {
                 Ok(v) => ret(v),
                 Err(reader::ReadError::Eof) => ret(Value::Eof),
-                Err(reader::ReadError::Msg(m)) => {
-                    Err(crate::error::tag("lexical", format!("get-datum: {}", m)))
-                }
+                Err(reader::ReadError::Msg(m)) => Err(crate::error::tag(
+                    ErrorKind::Lexical,
+                    format!("get-datum: {}", m),
+                )),
             }
         }
         "read-char" => {

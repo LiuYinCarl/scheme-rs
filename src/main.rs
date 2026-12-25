@@ -114,7 +114,7 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
             ExitCode::from(scheme_rs::debug::parse_exit_error(&e).unwrap_or(0) as u8)
         }
         Ok(Err(e)) | Err(e) => {
-            eprintln!("Error: {}", scheme_rs::error::strip(&e));
+            eprintln!("Error: {}", e);
             ExitCode::FAILURE
         }
     }

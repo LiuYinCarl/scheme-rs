@@ -19,11 +19,7 @@ fn ev(src: &str) -> String {
     library::add_search_dir(&env, dir.into());
     match eval_str(src, &env) {
         Ok(v) => write_to_string(&v),
-        Err(e) => panic!(
-            "msgpack eval failed for {:?}: {}",
-            src,
-            scheme_rs::error::strip(&e)
-        ),
+        Err(e) => panic!("msgpack eval failed for {:?}: {}", src, e),
     }
 }
 

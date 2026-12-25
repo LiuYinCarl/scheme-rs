@@ -9,7 +9,7 @@ fn ev(src: &str) -> String {
     let env = standard_env_with(Dialect::R6rs);
     match eval_str(src, &env) {
         Ok(v) => write_to_string(&v),
-        Err(e) => panic!("eval failed for {:?}: {}", src, scheme_rs::error::strip(&e)),
+        Err(e) => panic!("eval failed for {:?}: {}", src, e),
     }
 }
 

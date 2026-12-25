@@ -53,7 +53,7 @@ fn boolean_and_symbol_equality() {
     assert_eq!(ev("(symbol=? 'a 'a 'a)"), "#t");
     assert_eq!(ev("(symbol=? 'a 'b)"), "#f");
     assert_eq!(
-        scheme_rs::error::strip(&ev_err("(boolean=? 1 2)")).to_string(),
+        ev_err("(boolean=? 1 2)").to_string(),
         "boolean=?: not a boolean: 1"
     );
 }

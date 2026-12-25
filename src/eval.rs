@@ -21,7 +21,7 @@
 //! 当前栈指针（Rc 克隆，O(1)），"调用续延"只需把整根栈指针换回去；
 //! 同一份续延可以被多次、交错地重入（pitfall 7.1–7.4 依赖这一点）。
 
-use crate::error::EvalError;
+use crate::error::{ErrorKind, EvalError};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -622,7 +622,7 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, EvalEr
                 if matches!(v, Value::Unassigned) {
                     if env.dialect().is_r6rs() {
                         Err(crate::error::tag(
-                            "assertion",
+                            ErrorKind::Assertion,
                             format!(
                                 "variable used before initialization: {}",
                                 crate::value::display_name(*s)
@@ -645,12 +645,18 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, EvalEr
             Meaning::Macro(t) if t.procedure.is_some() => expand_macro(m, t, &expr, env),
             // A `syntax-rules` macro name is not a variable, so using it as an
             // expression is an unbound-variable (syntax) error, as before.
-            Meaning::Macro(_) => Err(crate::error::tag("syntax", crate::value::unbound_msg(*s))),
+            Meaning::Macro(_) => Err(crate::error::tag(
+                ErrorKind::Syntax,
+                crate::value::unbound_msg(*s),
+            )),
             Meaning::Keyword(_) => Err(crate::error::tag(
-                "syntax",
+                ErrorKind::Syntax,
                 format!("keyword used as an expression: {}", sym_str(*s)),
             )),
-            Meaning::Unbound => Err(crate::error::tag("syntax", crate::value::unbound_msg(*s))),
+            Meaning::Unbound => Err(crate::error::tag(
+                ErrorKind::Syntax,
+                crate::value::unbound_msg(*s),
+            )),
         },
         Value::Pair(p) => {
             let head = p.borrow().0.clone();
@@ -659,9 +665,10 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, EvalEr
                     Meaning::Macro(t) => expand_macro(m, t, &expr, env),
                     Meaning::Keyword(k) => special(m, k, &expr, env),
                     Meaning::Var(_) => combination(m, &expr, env),
-                    Meaning::Unbound => {
-                        Err(crate::error::tag("syntax", crate::value::unbound_msg(*s)))
-                    }
+                    Meaning::Unbound => Err(crate::error::tag(
+                        ErrorKind::Syntax,
+                        crate::value::unbound_msg(*s),
+                    )),
                 }
             } else {
                 combination(m, &expr, env)
@@ -671,7 +678,7 @@ fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, EvalEr
         // representation of a vector, not an expression; vector constants must
         // be quoted. (Bytevector literals, by contrast, are expressions.)
         Value::Vector(_) if env.dialect().is_r6rs() => Err(crate::error::tag(
-            "syntax",
+            ErrorKind::Syntax,
             "vector literal is not an expression (quote it): ".to_string()
                 + &write_to_string(&expr),
         )),
@@ -697,8 +704,8 @@ fn expand_macro(
         m.push(ContKind::MacroExpand { env: env.clone() });
         Ok(State::Apply(proc.clone(), vec![stx]))
     } else {
-        let out =
-            syntax_rules::expand(&t, form, &env).map_err(|e| crate::error::tag("syntax", e))?;
+        let out = syntax_rules::expand(&t, form, &env)
+            .map_err(|e| crate::error::tag(ErrorKind::Syntax, e.message()))?;
         Ok(State::Eval(out, env))
     }
 }
@@ -724,8 +731,8 @@ pub fn macroexpand(form: &Value, env: &Rc<Env>) -> Result<Value, EvalError> {
                 "expand: procedure transformers require evaluation and are not supported".into(),
             );
         }
-        current =
-            syntax_rules::expand(&t, &current, env).map_err(|e| crate::error::tag("syntax", e))?;
+        current = syntax_rules::expand(&t, &current, env)
+            .map_err(|e| crate::error::tag(ErrorKind::Syntax, e.message()))?;
     }
     Err("expand: macro expansion exceeded 100 steps".into())
 }
@@ -817,7 +824,7 @@ fn try_syntax_clauses(
         }
     }
     Err(crate::error::tag(
-        "syntax",
+        ErrorKind::Syntax,
         format!(
             "syntax-case: no matching clause for {}",
             write_to_string(display)
@@ -844,7 +851,7 @@ fn advance_map(
             Value::Pair(p) => {
                 if saw_end {
                     return Err(crate::error::tag(
-                        "assertion",
+                        ErrorKind::Assertion,
                         format!("{}: lists must have the same length", name),
                     ));
                 }
@@ -861,7 +868,7 @@ fn advance_map(
     if saw_end {
         if !cars.is_empty() {
             return Err(crate::error::tag(
-                "assertion",
+                ErrorKind::Assertion,
                 format!("{}: lists must have the same length", name),
             ));
         }
@@ -1040,7 +1047,7 @@ fn check_rebind(
     if let Some(d) = used.get(&name) {
         if *d == denot_of(&resolve(body_env, name)) {
             return Err(crate::error::tag(
-                "syntax",
+                ErrorKind::Syntax,
                 format!(
                     "definition of `{}` conflicts with an earlier use of its binding",
                     crate::value::display_name(name)
@@ -1204,7 +1211,7 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, EvalErro
                             break;
                         }
                         forms[i] = syntax_rules::expand(&t, &f, &body_env)
-                            .map_err(|e| crate::error::tag("syntax", e))?;
+                            .map_err(|e| crate::error::tag(ErrorKind::Syntax, e.message()))?;
                         action_taken = true;
                     }
                     Meaning::Keyword(k) => {
@@ -1440,7 +1447,7 @@ fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), EvalError> {
         _ => return Err("define-syntax: name must be identifier".into()),
     };
     let t = syntax_rules::parse_transformer(&items[1], env)
-        .map_err(|e| crate::error::tag("syntax", e))?;
+        .map_err(|e| crate::error::tag(ErrorKind::Syntax, e.message()))?;
     env.define_macro(name, t);
     Ok(())
 }
@@ -1464,7 +1471,8 @@ fn make_transformer(
     def_env: &Rc<Env>,
 ) -> Result<Rc<syntax_rules::Transformer>, EvalError> {
     if is_syntax_rules_spec(spec) {
-        syntax_rules::parse_transformer(spec, def_env).map_err(|e| crate::error::tag("syntax", e))
+        syntax_rules::parse_transformer(spec, def_env)
+            .map_err(|e| crate::error::tag(ErrorKind::Syntax, e.message()))
     } else {
         crate::syntax_case::check_patvar_context(spec, def_env)?;
         let proc = run(State::Eval(spec.clone(), def_env.clone()))?;
@@ -1532,7 +1540,7 @@ fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<()
         && !matches!(resolve(env, name), Meaning::Unbound)
     {
         return Err(crate::error::tag(
-            "syntax",
+            ErrorKind::Syntax,
             format!(
                 "{}: cannot redefine imported binding: {}",
                 what,
@@ -1750,8 +1758,9 @@ pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, EvalError
                     match resolve(env, s) {
                         Meaning::Macro(t) => {
                             if t.procedure.is_none() {
-                                f = syntax_rules::expand(&t, &f, env)
-                                    .map_err(|e| crate::error::tag("syntax", e))?;
+                                f = syntax_rules::expand(&t, &f, env).map_err(|e| {
+                                    crate::error::tag(ErrorKind::Syntax, e.message())
+                                })?;
                                 done = false;
                             }
                         }

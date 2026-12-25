@@ -86,7 +86,7 @@ pub(super) fn handle_client(state: &mut ServerState, msg: Json) {
             let la = match parse_launch(&args) {
                 Ok(la) => la,
                 Err(e) => {
-                    state.respond_err(&msg, e);
+                    state.respond_err(&msg, e.message());
                     return;
                 }
             };
@@ -154,7 +154,7 @@ pub(super) fn handle_client(state: &mut ServerState, msg: Json) {
                 return;
             }
             if let Err(e) = state.start_worker() {
-                state.respond_err(&msg, e);
+                state.respond_err(&msg, e.message());
                 return;
             }
             state.respond_ok(&msg, None);
@@ -444,7 +444,7 @@ pub(super) fn handle_client(state: &mut ServerState, msg: Json) {
                     state.respond_ok(&msg, None);
                     state.send_event("thread", json!({"reason": "started", "threadId": 1}));
                 }
-                Err(e) => state.respond_err(&msg, e),
+                Err(e) => state.respond_err(&msg, e.message()),
             }
         }
         "terminate" | "disconnect" => {

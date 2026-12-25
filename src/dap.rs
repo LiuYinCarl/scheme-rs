@@ -628,7 +628,7 @@ impl ServerState {
         }
         match rrx.recv() {
             Ok(Ok(body)) => self.respond_ok(req, Some(body)),
-            Ok(Err(msg)) => self.respond_err(req, msg),
+            Ok(Err(msg)) => self.respond_err(req, msg.message()),
             Err(_) => self.respond_err(req, "debug worker terminated"),
         }
     }

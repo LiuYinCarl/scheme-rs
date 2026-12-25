@@ -5,22 +5,22 @@ use std::path::Path;
 
 use scheme_rs::builtins::{standard_env, standard_env_with};
 use scheme_rs::dialect::Dialect;
+use scheme_rs::error::EvalError;
 use scheme_rs::eval::eval_str;
 use scheme_rs::printer::write_to_string;
 
-fn try_eval(src: &str) -> Result<String, String> {
+fn try_eval(src: &str) -> Result<String, EvalError> {
     let env = standard_env_with(Dialect::R6rs);
     let r = catch_unwind(AssertUnwindSafe(|| eval_str(src, &env)));
     match r {
         Ok(Ok(v)) => Ok(write_to_string(&v)),
-        Ok(Err(e)) => Err(e.to_string()),
+        Ok(Err(e)) => Err(e),
         Err(_) => panic!("interpreter panicked on {:?}", src),
     }
 }
 
 fn ok(src: &str) -> String {
-    try_eval(src)
-        .unwrap_or_else(|e| panic!("eval failed for {:?}: {}", src, scheme_rs::error::strip(&e)))
+    try_eval(src).unwrap_or_else(|e| panic!("eval failed for {:?}: {}", src, e))
 }
 
 #[test]
