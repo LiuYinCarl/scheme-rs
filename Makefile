@@ -1,7 +1,7 @@
 # 常用命令的一键入口。完整测试逻辑在 scripts/test.sh（本地与 CI 共用），
 # 这里只做薄封装，避免两份逻辑漂移。
 
-.PHONY: help build build-debugger release debugger run-debug dap repl test quick coverage bench fmt clippy clean
+.PHONY: help build build-debugger release debugger run-debug dap repl test test-debugger quick coverage bench fmt clippy clean
 
 help: ## 列出全部指令
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | \
@@ -31,6 +31,9 @@ repl: ## 进入 REPL
 
 test: ## 完整测试门禁：fmt --check + clippy + cargo test（与 CI 一致）
 	bash scripts/test.sh
+
+test-debugger: ## 快速调试器回归：只跑 debug_engine/debug_cli/dap_debugger/debugger_e2e
+	bash scripts/test.sh --debugger
 
 quick: ## 快速冒烟：cargo test，跳过最慢的 4 个真实程序用例
 	bash scripts/test.sh --quick

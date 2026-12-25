@@ -1,36 +1,17 @@
-use std::io::Write;
-use std::path::Path;
-use std::process::{Command, Stdio};
+mod common;
 
 fn temp_program(name: &str, src: &str) -> String {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(format!("cli_{}_{}.scm", name, std::process::id()));
-    std::fs::write(&path, src).unwrap();
-    std::fs::canonicalize(&path)
-        .unwrap()
-        .to_string_lossy()
-        .to_string()
+    common::temp_program(name, src)
 }
 
 fn run_cli(path: &str, input: &str) -> (i32, String, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
-        .arg(path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn cli debugger");
-    {
-        let mut stdin = child.stdin.take().unwrap();
-        stdin.write_all(input.as_bytes()).unwrap();
-    }
-    let out = child.wait_with_output().expect("wait cli");
-    (
-        out.status.code().unwrap_or(-1),
-        String::from_utf8_lossy(&out.stdout).to_string(),
-        String::from_utf8_lossy(&out.stderr).to_string(),
-    )
+    let run = common::run_cli_debugger(path, input);
+    assert!(
+        !run.timed_out,
+        "CLI debugger timed out\nstdout:\n{}\nstderr:\n{}",
+        run.stdout, run.stderr
+    );
+    (run.code.unwrap_or(-1), run.stdout, run.stderr)
 }
 
 #[test]

@@ -12,6 +12,7 @@ scripts/test.sh              # 完整：cargo fmt --check → clippy → cargo t
 scripts/test.sh --quick      # 快速冒烟：cargo test，跳过最慢的 4 个程序用例
 scripts/test.sh --release    # 完整流程，release profile
 scripts/test.sh --coverage   # cargo llvm-cov（阈值 70，与 CI 一致）
+scripts/test.sh --debugger   # 只跑调试器相关套件（快速排查 DAP/CLI/attach 回归）
 ```
 
 ## 三套 Scheme 套件（tests/scm/）
@@ -133,6 +134,44 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
 在任务记录中说明）：`make-promise` 定义（R5RS 4.2.5 原文有、提取时
 丢失）按原文补回；一处跨行期望值被截断的 dynamic-wind 用例补全。
 
+## 调试器测试方法与正规套件
+
+调试器测试参考了三类成熟做法，并在 scheme-rs 中落地为分层测试：
+
+- **GDB（DejaGnu `.exp`）**：`gdb/testsuite` 用 expect 风格脚本启动真实进程，
+  `gdb_test "命令" "期望输出"` 逐条断言命令行交互、断点命中、步进位置；
+  `attach.exp` 会启动一个真实 target，等待 PID/socket 后 attach，验证暂停、
+  断点、detach 后 target 继续运行，并有明确 timeout 与清理步骤。
+- **Python CPython（`Lib/test/test_pdb.py`）**：用 `Pdb` + `StringIO` 喂入
+  脚本化的命令序列（`break`/`continue`/`print`/`where`/错误命令等），断言
+  可读输出；另外用子进程测试真实 CLI 入口。优点是确定性高、失败输出可读。
+- **Ruby `debug`/byebug**：Minitest 分层为单元测试（命令解析/session/命令
+  处理器）与集成测试（启动真实 Ruby 进程，通过 PTY 或管道发送脚本化命令，
+  统一 `Timeout.timeout` 并收集 stderr 作为失败诊断）。
+
+scheme-rs 的对应分层：
+
+1. **引擎单元/确定性测试** `tests/debug_engine.rs`：`ScriptFrontend` 用动作
+   队列驱动 `DebugSession`，不依赖进程与终端，断言 stop reason/行号/帧/
+   断点条件/步进/异常/callcc 重入。
+2. **CLI 集成测试** `tests/debug_cli.rs` + `tests/debugger_e2e.rs`：子进程
+   运行 `scheme-rs-dap program.scm`，脚本化 stdin 命令序列，断言 prompt 输出、
+   源码列表、断点、`pp`/`expand`/`winds`/`capture`/`resume`、错误恢复与退出码；
+   所有进程等待都有 timeout，失败时打印完整 stdout/stderr。
+3. **DAP 协议集成测试** `tests/dap_debugger.rs`：内嵌 `DapClient`/`TcpDap`
+   走真实 JSON-RPC 帧，覆盖 launch/attach/restart、断点/函数断点/日志点/
+   异常、步进、栈/作用域/变量/求值/改值、completion、source、TCP listen。
+4. **正式端到端回归套件** `tests/debugger_e2e.rs` + `tests/common/mod.rs`：
+   共享带超时与 `Drop` 清理的进程/DAP 测试 harness，覆盖 CLI 脚本会话、
+   DAP launch + 断点/作用域/变量/求值/改值、stepIn/stepOut 与 exceptionInfo、
+   TCP `--listen` attach + `stopOnEntry`/断点、PID attach 的脱糖无 span 循环、
+   socket 候选目录回退（客户端与目标 `XDG_RUNTIME_DIR` 不一致）、冗余
+   `--stdio` 兼容、以及不存在 PID 的快速失败诊断。任何卡死都会在 8 秒内
+   触发失败并输出子进程 stderr，不会挂住 CI。
+5. **快速排查入口**：`bash scripts/test.sh --debugger`（或 `make test-debugger`）
+   只运行 `--lib debug` 与 `debug_engine`/`debug_cli`/`dap_debugger`/
+   `debugger_e2e` 四个集成套件，适合改调试器后秒级定位回归。
+
 ## Rust 测试结构
 
 - `tests/r5rs_suites.rs`（20 个测试）：`suites::*`（三套件进程内）、
@@ -163,12 +202,14 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
   Int↔Rational 的 eqv?、环形/共享结构的 equal?、rename 链解析与
   深度上限）。
 - 调试器/回归套件：`tests/debug_engine.rs`（8 个：源位置、断点/条件/步进、
-  call/cc 重入、顶层帧清理）、`tests/dap_debugger.rs`（22 个：DAP 生命周期、
+  call/cc 重入、顶层帧清理）、`tests/dap_debugger.rs`（23 个：DAP 生命周期、
   断点/函数断点/日志点/异常/步进/变量/求值/restart/TCP listen/PID attach 等）、
   `tests/debug_cli.rs`（16 个：CLI 命令、颜色/补全/上下文/重启/exit 等）、
-  `tests/regression_fixes.rs`（9 个：arity 防 panic、自定义 hashtable
-  copy/immutability、binary port 混合读写、put-string 溢出、长 quasiquote、
-  reader span 过滤、CLI 参数校验等）。
+  `tests/debugger_e2e.rs`（8 个：带 timeout/cleanup 的正式端到端调试器回归，
+  覆盖 CLI 脚本会话、DAP launch/step/exception、TCP attach、PID attach 与
+  socket 回退/参数校验）、`tests/regression_fixes.rs`（9 个：arity 防 panic、
+  自定义 hashtable copy/immutability、binary port 混合读写、put-string 溢出、
+  长 quasiquote、reader span 过滤、CLI 参数校验等）。
 - crate 内 `#[cfg(test)]`（27 个：`src/repl.rs` 15 个 + `src/debug_cli.rs` 5 个 +
   `src/dap.rs` 3 个 + `src/source_map.rs` 2 个 + `src/debug.rs` 2 个）。
 

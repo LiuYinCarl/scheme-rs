@@ -6,6 +6,7 @@
 #   scripts/test.sh --quick      # 快速冒烟：cargo test，跳过慢的用例
 #   scripts/test.sh --release    # 完整流程，全部用 release profile
 #   scripts/test.sh --coverage   # cargo llvm-cov（阈值 70，与 CI 一致）
+#   scripts/test.sh --debugger   # 只跑调试器相关套件（快速定位 DAP/CLI/attach 回归）
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -16,6 +17,7 @@ for arg in "$@"; do
         --quick) MODE="quick" ;;
         --release) PROFILE_ARGS=(--release) ;;
         --coverage) MODE="coverage" ;;
+        --debugger) MODE="debugger" ;;
         *) echo "unknown option: $arg" >&2; exit 2 ;;
     esac
 done
@@ -29,6 +31,12 @@ case "$MODE" in
     quick)
         section "cargo test (quick: skipping slow program cases)"
         cargo test ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} -- "${SLOW_SKIPS[@]}"
+        ;;
+    debugger)
+        section "cargo test (debugger suites)"
+        cargo test ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} --lib debug
+        cargo test ${PROFILE_ARGS[@]+"${PROFILE_ARGS[@]}"} \
+            --test debug_engine --test debug_cli --test dap_debugger --test debugger_e2e
         ;;
     coverage)
         section "cargo llvm-cov (fail-under-lines 70)"
