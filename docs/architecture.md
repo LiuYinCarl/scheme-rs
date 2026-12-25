@@ -33,7 +33,17 @@ trampoline 求值器 ──► Value
 | `number.rs` | 数字塔（精确整数/有理数 + inexact f64） |
 | `builtins.rs` | 全部内建过程，按名字分派 (src/builtins.rs) |
 | `port.rs` | 端口抽象（stdin/文件/字符串端口） |
+| `error.rs` | `EvalError` / `ErrorKind` 类型化错误与 condition 桥接 |
+| `library.rs` | R6RS library/import 系统；registry 与搜索目录挂在标准 root `Env` |
+| `debug.rs` + `debug/{session,hooks,context}.rs` | 调试引擎门面：会话/断点/步进、求值器 hook、停止上下文检查 |
+| `debug_cli.rs` + `debug_cli/{command,exec,inspect}.rs` | 终端调试器 UI、命令解析、执行与 `inspect` 展示 |
+| `dap.rs` + `dap/{handle,wire,inspect}.rs` | DAP 传输、请求分发、检查请求与 worker 生命周期 |
+| `attach.rs` | PID Unix socket 实时 attach |
 | `repl.rs` / `main.rs` | Jupyter 风格 REPL / CLI 入口 |
+
+仍偏大的模块（后续可按需继续拆分，不影响当前职责边界）：`eval.rs`、
+`port.rs`、`number.rs`、`repl.rs`、`debug_cli.rs`；`library_exports.rs` 是
+静态导出表，保持单文件是合理的。
 
 ## trampoline：为什么不用 Rust 递归求值
 
