@@ -186,13 +186,15 @@ scheme-rs-dap               # DAP 适配器（stdio），供编辑器/IDE 接入
 ```
 
 `scheme-rs-dap --attach PID` 作为适配器命令配置在编辑器中即可（例如
-nvim-dap：`args = { "--attach", tostring(config.pid) }`）。目标解释器默认只创建
-端点（不安装求值 hook）；客户端 attach 后在下一条带源码位置的求值处创建会话、
-下发预置断点并暂停（reason=pause），断点/步进/栈/变量/求值全部可用；首次暂停
-可能只有当前帧，之后会记录调用栈。`disconnect` 只 detach，目标进程继续执行。
-可用 `SCHEME_RS_NO_ATTACH=1` 禁用端点；端点位于
-`$XDG_RUNTIME_DIR` 或 `$TMPDIR/scheme-rs-<uid>/`（0700 目录，socket 0600）；
-REPL 暂不支持。每个进程仅一次 attach 会话（detach 后端点关闭）。
+nvim-dap：`args = { "--attach", tostring(config.pid) }`；同时带 `--stdio` 也兼容）。
+目标解释器默认只创建端点（不安装求值 hook）；客户端 attach 后在下一条求值处
+创建会话、下发预置断点并暂停（reason=pause），断点/步进/栈/变量/求值全部可用；
+即使当前代码是宏展开/脱糖生成、没有源码 span（例如 `do` 循环），也会在下一次
+求值暂停（此时位置可能显示为未知/line 0）。首次暂停可能只有当前帧，之后会记录
+调用栈。`disconnect` 只 detach，目标进程继续执行。可用 `SCHEME_RS_NO_ATTACH=1`
+禁用端点；端点位于 `$XDG_RUNTIME_DIR` 或 `$TMPDIR/scheme-rs-<uid>/`（0700 目录，
+socket 0600），`--attach` 客户端会依次尝试这两个候选位置；REPL 暂不支持。每个
+进程仅一次 attach 会话（detach 后端点关闭）。
 
 远程 attach（类似 `debugpy --listen` / `rdbg --open`）：
 

@@ -45,6 +45,11 @@ pub fn socket_path(pid: u32) -> PathBuf {
     std::env::temp_dir().join(format!("scheme-rs-attach-{}.sock", pid))
 }
 
+#[cfg(not(unix))]
+pub fn socket_candidates(pid: u32) -> Vec<PathBuf> {
+    vec![socket_path(pid)]
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
@@ -149,27 +154,39 @@ mod imp {
         dir.join(format!("scheme-rs-attach-{}.sock", pid))
     }
 
+    /// Paths a client may use to reach a target PID. The target binds in
+    /// `XDG_RUNTIME_DIR` when available and otherwise under the private temp
+    /// directory; try both so an editor launched with a different environment
+    /// from the target can still attach.
+    pub fn socket_candidates(pid: u32) -> Vec<PathBuf> {
+        let mut out = vec![socket_path(pid)];
+        let uid = unsafe { libc::geteuid() };
+        let tmp = std::env::temp_dir()
+            .join(format!("scheme-rs-{}", uid))
+            .join(format!("scheme-rs-attach-{}.sock", pid));
+        if !out.contains(&tmp) {
+            out.push(tmp);
+        }
+        out
+    }
+
     pub fn has_attach() -> bool {
         HAS_ATTACH.with(|c| c.get())
     }
 
     /// Called from `before_eval` while no debug session exists yet. Activates
-    /// the live session only after a client has armed the endpoint and only at
-    /// an expression with a source span (so the initial pause has a location).
-    pub fn maybe_activate(expr: &Value) -> bool {
+    /// the live session after a client has armed the endpoint, at the very
+    /// next evaluation event. We intentionally do not require the current
+    /// expression to carry a source span: macro-expanded/desugared code (for
+    /// example a `do` loop) can execute synthetically generated forms forever
+    /// without a span, and requiring one would make attach hang.
+    pub fn maybe_activate(_expr: &Value) -> bool {
         PENDING.with(|cell| {
             let mut borrow = cell.borrow_mut();
             let Some(pending) = borrow.as_ref() else {
                 return false;
             };
             if !pending.active.load(Ordering::Acquire) {
-                return false;
-            }
-            if !pending
-                .source_map
-                .as_ref()
-                .is_some_and(|sm| sm.span_of(expr).is_some())
-            {
                 return false;
             }
             let pending = borrow.take().unwrap();
@@ -276,4 +293,4 @@ mod imp {
 }
 
 #[cfg(unix)]
-pub use imp::{has_attach, install, maybe_activate, socket_path, AttachGuard};
+pub use imp::{has_attach, install, maybe_activate, socket_candidates, socket_path, AttachGuard};

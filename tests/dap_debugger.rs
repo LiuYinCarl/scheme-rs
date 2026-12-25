@@ -1226,3 +1226,53 @@ fn attach_socket_is_private_and_cleaned_up() {
     assert_eq!(status.code(), Some(7));
     assert!(!sock.exists(), "socket leaked after (exit 7)");
 }
+
+#[cfg(unix)]
+#[test]
+fn dap_attach_activates_inside_desugared_loop() {
+    // `do` desugars into synthetic loop code without its own source spans;
+    // attach must still pause at the next evaluation event.
+    let path = temp_program("attach_do", "(do () (#f))\n");
+    let mut target = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn scheme-rs target");
+    let pid = target.id();
+    let sock = scheme_rs::attach::socket_path(pid);
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sock.exists(), "attach socket missing: {}", sock.display());
+
+    let mut c = DapClient::spawn_with_args(&["--attach".to_string(), pid.to_string()]);
+    c.init();
+    let r = c.request("attach", json!({}));
+    assert_eq!(r["success"], json!(true), "attach failed: {}", r);
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("pause"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["success"], json!(true), "stackTrace failed: {}", st);
+    assert!(
+        !st["body"]["stackFrames"].as_array().unwrap().is_empty(),
+        "expected a frame: {}",
+        st
+    );
+    c.request("disconnect", json!({}));
+    let _ = c.wait_event("terminated");
+    drop(c);
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        target.try_wait().unwrap().is_none(),
+        "target should keep running after detach"
+    );
+    let _ = target.kill();
+    let _ = target.wait();
+}

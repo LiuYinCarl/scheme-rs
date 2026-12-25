@@ -132,13 +132,7 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
     if attach_pid.is_some()
-        && (listen.is_some()
-            || force_dap
-            || program.is_some()
-            || r6rs
-            || !highlight
-            || !hint
-            || !color)
+        && (listen.is_some() || program.is_some() || r6rs || !highlight || !hint || !color)
     {
         eprintln!("scheme-rs-dap: --attach cannot be combined with other options or a program");
         return ExitCode::from(2);
@@ -146,16 +140,38 @@ fn main() -> ExitCode {
     if let Some(pid) = attach_pid {
         #[cfg(unix)]
         {
-            let path = scheme_rs::attach::socket_path(pid);
-            let stream = match UnixStream::connect(&path) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!(
-                        "scheme-rs-dap: cannot attach to PID {} ({}): {}",
-                        pid,
-                        path.display(),
-                        e
-                    );
+            let candidates = scheme_rs::attach::socket_candidates(pid);
+            let mut connected = None;
+            let mut last_error = None;
+            for path in &candidates {
+                match UnixStream::connect(path) {
+                    Ok(s) => {
+                        connected = Some(s);
+                        break;
+                    }
+                    Err(e) => last_error = Some((path.clone(), e)),
+                }
+            }
+            let stream = match connected {
+                Some(s) => s,
+                None => {
+                    let tried: Vec<String> =
+                        candidates.iter().map(|p| p.display().to_string()).collect();
+                    if let Some((path, e)) = last_error {
+                        eprintln!(
+                            "scheme-rs-dap: cannot attach to PID {} ({}): {}; tried: {}",
+                            pid,
+                            path.display(),
+                            e,
+                            tried.join(", ")
+                        );
+                    } else {
+                        eprintln!(
+                            "scheme-rs-dap: cannot attach to PID {} (tried: {})",
+                            pid,
+                            tried.join(", ")
+                        );
+                    }
                     return ExitCode::from(1);
                 }
             };
