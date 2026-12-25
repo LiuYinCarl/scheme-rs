@@ -127,8 +127,20 @@ fn main() -> ExitCode {
         eprintln!("scheme-rs-dap: --listen and --stdio are mutually exclusive");
         return ExitCode::from(2);
     }
-    if attach_pid.is_some() && (listen.is_some() || force_dap || program.is_some()) {
-        eprintln!("scheme-rs-dap: --attach cannot be combined with other modes");
+    if force_dap && program.is_some() {
+        eprintln!("scheme-rs-dap: --stdio does not take a program argument");
+        return ExitCode::from(2);
+    }
+    if attach_pid.is_some()
+        && (listen.is_some()
+            || force_dap
+            || program.is_some()
+            || r6rs
+            || !highlight
+            || !hint
+            || !color)
+    {
+        eprintln!("scheme-rs-dap: --attach cannot be combined with other options or a program");
         return ExitCode::from(2);
     }
     if let Some(pid) = attach_pid {

@@ -691,7 +691,16 @@ pub fn scheme_completion_words(env: Option<&Rc<Env>>) -> Vec<String> {
         let mut cur = Some(env.clone());
         while let Some(e) = cur {
             for s in e.vars.borrow().keys() {
-                out.insert(display_name(*s));
+                let name = display_name(*s);
+                if !name.contains(' ') {
+                    out.insert(name);
+                }
+            }
+            for s in e.macros.borrow().keys() {
+                let name = display_name(*s);
+                if !name.contains(' ') {
+                    out.insert(name);
+                }
             }
             cur = e.parent.clone();
         }
@@ -2477,6 +2486,15 @@ pub fn run_cli(path: &str, force_r6rs: bool, highlight: bool, hint: bool, color:
                 0
             }
             Ok(Err(e)) if debug::is_abort(&e) => 0,
+            Ok(Err(e)) if debug::parse_exit_error(&e).is_some() => {
+                let code = debug::parse_exit_error(&e).unwrap_or(0);
+                if code == 0 {
+                    println!("Program exited normally.");
+                } else {
+                    println!("Program exited with code {}.", code);
+                }
+                code
+            }
             Ok(Err(e)) | Err(e) => {
                 eprintln!("Error: {}", e);
                 1

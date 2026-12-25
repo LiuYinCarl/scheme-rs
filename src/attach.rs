@@ -31,6 +31,16 @@ pub fn install(
 }
 
 #[cfg(not(unix))]
+pub fn has_attach() -> bool {
+    false
+}
+
+#[cfg(not(unix))]
+pub fn maybe_activate(_expr: &crate::value::Value) -> bool {
+    false
+}
+
+#[cfg(not(unix))]
 pub fn socket_path(pid: u32) -> PathBuf {
     std::env::temp_dir().join(format!("scheme-rs-attach-{}.sock", pid))
 }
@@ -39,13 +49,32 @@ pub fn socket_path(pid: u32) -> PathBuf {
 mod imp {
     use super::*;
     use crate::dap::{self, Event, WorkerCommand};
-    use crate::debug::{self, DebugSession};
+    use crate::debug::{self, ConfigMailbox, DebugSession};
+    use crate::value::Value;
+    use std::cell::{Cell, RefCell};
     use std::io::BufReader;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::mpsc;
+    use std::sync::mpsc::{self, Receiver, Sender};
     use std::sync::Arc;
+
+    struct PendingAttach {
+        source_map: Option<SourceMap>,
+        root_env: Rc<Env>,
+        dialect: Dialect,
+        cmd_rx: Receiver<WorkerCommand>,
+        event_tx: Sender<Event>,
+        pause: Arc<AtomicBool>,
+        abort: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
+        mailbox: Arc<ConfigMailbox>,
+    }
+
+    thread_local! {
+        static PENDING: RefCell<Option<PendingAttach>> = const { RefCell::new(None) };
+        static HAS_ATTACH: Cell<bool> = const { Cell::new(false) };
+    }
 
     pub struct AttachGuard {
         path: PathBuf,
@@ -53,18 +82,118 @@ mod imp {
 
     impl Drop for AttachGuard {
         fn drop(&mut self) {
+            HAS_ATTACH.with(|c| c.set(false));
+            PENDING.with(|p| *p.borrow_mut() = None);
             let _ = std::fs::remove_file(&self.path);
             debug::uninstall_session();
         }
     }
 
-    pub fn socket_path(pid: u32) -> PathBuf {
-        std::env::temp_dir().join(format!("scheme-rs-attach-{}.sock", pid))
+    fn runtime_dir() -> Option<PathBuf> {
+        let uid = unsafe { libc::geteuid() };
+        if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR") {
+            let p = PathBuf::from(xdg);
+            if p.is_absolute() && p.is_dir() {
+                if let Ok(meta) = std::fs::symlink_metadata(&p) {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.is_dir() && meta.uid() == uid {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("scheme-rs-{}", uid));
+        if std::fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(&dir).ok()?;
+        use std::os::unix::fs::MetadataExt;
+        if !meta.is_dir() || meta.uid() != uid {
+            return None;
+        }
+        if std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).is_err() {
+            return None;
+        }
+        Some(dir)
     }
 
-    /// Install the PID-keyed attach endpoint and a passive debug pre-session
-    /// on the current evaluator thread. Returns `None` when disabled or
-    /// binding failed; normal execution must continue regardless.
+    fn cleanup_stale_sockets(dir: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let current = std::process::id() as i32;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let Some(pid_str) = name
+                .strip_prefix("scheme-rs-attach-")
+                .and_then(|s| s.strip_suffix(".sock"))
+            else {
+                continue;
+            };
+            let Ok(pid) = pid_str.parse::<i32>() else {
+                continue;
+            };
+            if pid <= 0 || pid == current {
+                continue;
+            }
+            let rc = unsafe { libc::kill(pid, 0) };
+            if rc == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+
+    pub fn socket_path(pid: u32) -> PathBuf {
+        let dir = runtime_dir().unwrap_or_else(std::env::temp_dir);
+        dir.join(format!("scheme-rs-attach-{}.sock", pid))
+    }
+
+    pub fn has_attach() -> bool {
+        HAS_ATTACH.with(|c| c.get())
+    }
+
+    /// Called from `before_eval` while no debug session exists yet. Activates
+    /// the live session only after a client has armed the endpoint and only at
+    /// an expression with a source span (so the initial pause has a location).
+    pub fn maybe_activate(expr: &Value) -> bool {
+        PENDING.with(|cell| {
+            let mut borrow = cell.borrow_mut();
+            let Some(pending) = borrow.as_ref() else {
+                return false;
+            };
+            if !pending.active.load(Ordering::Acquire) {
+                return false;
+            }
+            if !pending
+                .source_map
+                .as_ref()
+                .is_some_and(|sm| sm.span_of(expr).is_some())
+            {
+                return false;
+            }
+            let pending = borrow.take().unwrap();
+            let frontend = dap::live_frontend(pending.cmd_rx, pending.event_tx);
+            let session = Rc::new(DebugSession::new(
+                pending.source_map.unwrap_or_default(),
+                pending.root_env,
+                pending.dialect,
+                Vec::new(),
+                Vec::new(),
+                false,
+                frontend,
+                pending.pause,
+                pending.abort,
+            ));
+            session.set_config_mailbox(pending.mailbox);
+            debug::install_session(session);
+            true
+        })
+    }
+
+    /// Install the PID-keyed attach endpoint (but no evaluator hooks until a
+    /// client connects and arms it). Returns `None` when disabled or binding
+    /// failed; normal execution must continue regardless.
     pub fn install(
         env: Rc<Env>,
         source_map: Option<SourceMap>,
@@ -76,36 +205,39 @@ mod imp {
             return None;
         }
         let pid = std::process::id();
-        let path = socket_path(pid);
+        let dir = runtime_dir()?;
+        cleanup_stale_sockets(&dir);
+        let path = dir.join(format!("scheme-rs-attach-{}.sock", pid));
         let _ = std::fs::remove_file(&path);
         let listener = UnixListener::bind(&path).ok()?;
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        if std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).is_err() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
 
         let (event_tx, event_rx) = mpsc::channel::<Event>();
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
         let pause = Arc::new(AtomicBool::new(false));
         let abort = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(false));
+        let mailbox = ConfigMailbox::new();
 
-        // Passive pre-session: tracks source location and call stack but is
-        // not armed for breakpoints/steps/frames until a client configures.
-        let frontend = dap::live_frontend(cmd_rx, event_tx.clone());
-        let session = Rc::new(DebugSession::new(
-            source_map.unwrap_or_default(),
-            env,
-            dialect,
-            Vec::new(),
-            Vec::new(),
-            false,
-            frontend,
-            pause.clone(),
-            abort.clone(),
-        ));
-        let active = session.arm_control();
-        active.store(false, Ordering::SeqCst);
-        debug::install_session(session);
+        PENDING.with(|p| {
+            *p.borrow_mut() = Some(PendingAttach {
+                source_map,
+                root_env: env,
+                dialect,
+                cmd_rx,
+                event_tx: event_tx.clone(),
+                pause: pause.clone(),
+                abort: abort.clone(),
+                active: active.clone(),
+                mailbox: mailbox.clone(),
+            })
+        });
+        HAS_ATTACH.with(|c| c.set(true));
 
         let listener_path = path.clone();
-        let thread_tx = event_tx.clone();
         std::thread::spawn(move || {
             let Ok((stream, _peer)) = listener.accept() else {
                 let _ = std::fs::remove_file(&listener_path);
@@ -122,7 +254,7 @@ mod imp {
             dap::run_attached_io(
                 BufReader::new(read_stream),
                 write_stream,
-                thread_tx,
+                event_tx,
                 event_rx,
                 cmd_tx,
                 program_path,
@@ -131,6 +263,7 @@ mod imp {
                 active,
                 pause,
                 abort,
+                mailbox,
             );
             // Close both directions so the attached client/proxy sees EOF and
             // the reader thread terminates.
@@ -143,4 +276,4 @@ mod imp {
 }
 
 #[cfg(unix)]
-pub use imp::{install, socket_path, AttachGuard};
+pub use imp::{has_attach, install, maybe_activate, socket_path, AttachGuard};

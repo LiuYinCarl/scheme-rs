@@ -47,21 +47,22 @@ asciinema + agg; see `scripts/demos/*.demo`). How to re-record or add demos:
 | SISC R5RS pitfalls (`tests/scm/r5rs_pitfall.scm`) | **22/22** (the trickiest cases: letrec+call/cc, multi-shot continuations, hygienic macros, TCO, etc.) |
 | R5RS report examples extraction suite (`tests/scm/r5rs-examples.scm`) | **253/253** |
 | Real programs (`tests/scm/programs/`: 11 Gabriel benchmarks + SICP mceval/amb/regmach + Schelog) | **15/15 pass**, including nboyer hitting exactly **95024 rewrites**, the SICP chapter-5 compiler, and an embedded Prolog |
-| Rust unit + integration tests | **172** (55 scheme_units + 20 r5rs_suites + 82 edge-case tests in 7 `*_edge.rs` files + 15 in-crate unit tests; single entry point `scripts/test.sh`) |
-| Line coverage (cargo-llvm-cov) | **82.55%** (CI gate: 70) |
+| Rust unit + integration tests | **435** (`cargo test -- --list`; includes R5RS/R6RS suites, real programs, debugger and regression suites; single entry point `scripts/test.sh`) |
+| Line coverage (cargo-llvm-cov) | CI gate: **70** lines (current value reported in the coverage artifact) |
 | CI | fmt / clippy / test (**Ubuntu + macOS**) / coverage / bench all green |
 
-Performance reference (criterion, measured 2026-08-30, Apple M5 / arm64 / 24GB / macOS 26.6,
-`cargo bench --bench interpreter`):
+Performance reference (criterion, 2026-09-09, Apple M5 / arm64 / 24GB / macOS 26.6,
+`cargo bench --bench interpreter`; details in [docs/benchmarks.md](docs/benchmarks.md)):
 
 | Case | Time | Notes |
 |---|---|---|
-| `fib_recursion_20` | 29.3 ms | plain recursive calls |
-| `tail_loop_100k` | 212.8 ms | 100k tail calls (constant stack, exercises the TCO path) |
-| `map_over_1000` | 4.9 ms | built-in map + closure calls |
-| `string_and_number_mix` | 661 µs | BigInt arithmetic + string concatenation |
-| `reader_r5rs_tests_scm` | 231 µs | reader parsing ~10KB of source |
-| **nboyer(0)** (real program, not criterion) | **3.4 s / 95024 rewrites** | ≈ 28k rewrites/s |
+| `fib_recursion_20` | 26.3 ms | plain recursive calls |
+| `tail_loop_100k` | 174.6 ms | 100k tail calls (constant stack, exercises the TCO path) |
+| `map_over_1000` | 2.49 ms | built-in map + closure calls |
+| `string_and_number_mix` | 523 µs | BigInt arithmetic + string concatenation |
+| `reader_r5rs_tests_scm` | 240 µs | reader parsing ~10KB of source |
+
+Real program nboyer(0) is measured as **3.4 s / 95024 rewrites** (≈ 28k rewrites/s); see `docs/benchmarks.md`.
 
 Details: [docs/testing.md](docs/testing.md) (test system and full results),
 [docs/benchmarks.md](docs/benchmarks.md) (performance deep-dive and how to reproduce).
@@ -89,7 +90,7 @@ make dap                                   # DAP adapter on stdio (release)
 
 ## Debugger
 
-The standalone `scheme-rs-dap` program has two modes:
+The standalone `scheme-rs-dap` program has these modes (plus remote TCP `--listen` and local PID `--attach`):
 
 - **Interactive terminal debugger** (`scheme-rs-dap program.scm`): common
   commands (`break LINE|NAME`, `tbreak`, `until`, `dprintf` logpoints,
@@ -124,13 +125,16 @@ The standalone `scheme-rs-dap` program has two modes:
   program, a remote `launch` request supplies the program. Clients connect
   directly to the TCP server (e.g. nvim-dap `type = "server"`,
   `request = "attach"`).
-  Local PID attach: every `scheme-rs program.scm` on Unix starts a
-  PID-keyed attach endpoint (`$TMPDIR/scheme-rs-attach-<pid>.sock`, mode
-  0600; opt out with `SCHEME_RS_NO_ATTACH=1`). `scheme-rs-dap --attach PID`
-  bridges a stdio DAP client to that endpoint (like GDB `attach PID` /
-  `rdbg --attach`). Attach pauses at the next safe point, breakpoints and
-  inspection work immediately, and DAP `disconnect` detaches while the target
-  keeps running. One attach session per process; REPL is not attachable yet.
+  Local PID attach: every `scheme-rs program.scm` on Unix creates a
+  PID-keyed attach endpoint (`$XDG_RUNTIME_DIR/scheme-rs-attach-<pid>.sock`,
+  or `$TMPDIR/scheme-rs-<uid>/scheme-rs-attach-<pid>.sock` in a 0700 directory,
+  socket mode 0600; opt out with `SCHEME_RS_NO_ATTACH=1`). No evaluator hooks
+  run until a client connects. `scheme-rs-dap --attach PID` bridges a stdio
+  DAP client to that endpoint (like GDB `attach PID` / `rdbg --attach`).
+  Attach creates the session at the next source-bearing evaluation, pauses
+  (reason=pause), pushes preconfigured breakpoints, and DAP `disconnect`
+  detaches while the target keeps running. One attach session per process;
+  REPL is not attachable yet.
 
 The Lisp debugger survey and the full design are in
 [docs/dap-debugger.md](docs/dap-debugger.md).

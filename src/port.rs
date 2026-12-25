@@ -1013,7 +1013,41 @@ impl Port {
         }
     }
 
+    /// Decode the next UTF-8 char from the byte stream without consuming it
+    /// (file-backed ports support both textual and binary views over the
+    /// same bytes). Returns `(char, byte_width)`.
+    fn peek_file_char_utf8(&self) -> Option<(char, usize)> {
+        let b0 = self.fetch_byte(0).ok().flatten()?;
+        let len = match utf8_leading_len(b0) {
+            Some(l) => l,
+            None => return Some(('\u{FFFD}', 1)),
+        };
+        if len == 1 {
+            return Some((b0 as char, 1));
+        }
+        let mut buf = vec![b0];
+        for i in 1..len {
+            match self.fetch_byte(i).ok().flatten() {
+                Some(b) => buf.push(b),
+                None => return Some(('\u{FFFD}', buf.len())),
+            }
+        }
+        match std::str::from_utf8(&buf) {
+            Ok(s) => s.chars().next().map(|c| (c, len)),
+            Err(_) => Some(('\u{FFFD}', 1)),
+        }
+    }
+
     fn read_char_legacy(&self) -> Option<char> {
+        let file_backed = matches!(
+            &*self.inner.borrow(),
+            PortInner::FileIn { .. } | PortInner::FileInOut { .. }
+        );
+        if file_backed {
+            let (c, width) = self.peek_file_char_utf8()?;
+            let _ = self.consume_bytes(width);
+            return Some(c);
+        }
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::Stdin { buf } => {
@@ -1021,18 +1055,6 @@ impl Port {
                     return None;
                 }
                 buf.pop_front()
-            }
-            PortInner::FileIn { reader, peeked } => {
-                if let Some(p) = peeked.take() {
-                    return p;
-                }
-                read_one_char(reader)
-            }
-            PortInner::FileInOut { file, peeked } => {
-                if let Some(p) = peeked.take() {
-                    return p;
-                }
-                read_one_char_unbuffered(file)
             }
             PortInner::StringIn { chars, pos } => {
                 let c = chars.get(*pos).copied();
@@ -1052,6 +1074,13 @@ impl Port {
     }
 
     fn peek_char_legacy(&self) -> Option<char> {
+        let file_backed = matches!(
+            &*self.inner.borrow(),
+            PortInner::FileIn { .. } | PortInner::FileInOut { .. }
+        );
+        if file_backed {
+            return self.peek_file_char_utf8().map(|(c, _)| c);
+        }
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::Stdin { buf } => {
@@ -1059,18 +1088,6 @@ impl Port {
                     return None;
                 }
                 buf.front().copied()
-            }
-            PortInner::FileIn { reader, peeked } => {
-                if peeked.is_none() {
-                    *peeked = Some(read_one_char(reader));
-                }
-                peeked.unwrap()
-            }
-            PortInner::FileInOut { file, peeked } => {
-                if peeked.is_none() {
-                    *peeked = Some(read_one_char_unbuffered(file));
-                }
-                peeked.unwrap()
             }
             PortInner::StringIn { chars, pos } => chars.get(*pos).copied(),
             PortInner::BytevectorIn { bytes, pos } => decode_utf8_at(bytes, *pos).map(|(c, _)| c),
@@ -1080,49 +1097,31 @@ impl Port {
     }
 
     pub fn read_u8(&self) -> Option<u8> {
-        let mut inner = self.inner.borrow_mut();
-        match &mut *inner {
-            PortInner::BytevectorIn { bytes, pos } => {
-                let b = bytes.get(*pos).copied();
-                if b.is_some() {
-                    *pos += 1;
-                }
-                b
+        {
+            let mut inner = self.inner.borrow_mut();
+            if let PortInner::Custom { bytes, .. } = &mut *inner {
+                return bytes.pop_front();
             }
-            PortInner::Custom { bytes, .. } => bytes.pop_front(),
-            PortInner::FileIn { reader, peeked } => {
-                if let Some(p) = peeked.take() {
-                    return p.map(|c| c as u8);
-                }
-                use std::io::Read;
-                let mut buf = [0u8; 1];
-                match reader.read(&mut buf) {
-                    Ok(0) | Err(_) => None,
-                    Ok(_) => Some(buf[0]),
-                }
-            }
-            PortInner::FileInOut { file, peeked } => {
-                if let Some(p) = peeked.take() {
-                    return p.map(|c| c as u8);
-                }
-                use std::io::Read;
-                let mut buf = [0u8; 1];
-                match file.read(&mut buf) {
-                    Ok(0) | Err(_) => None,
-                    Ok(_) => Some(buf[0]),
-                }
-            }
-            _ => None,
         }
+        if let Some(b) = self.pushback.borrow_mut().pop_front() {
+            return Some(b);
+        }
+        let b = self.fetch_byte(0).ok().flatten()?;
+        let _ = self.consume_bytes(1);
+        Some(b)
     }
 
     pub fn peek_u8(&self) -> Option<u8> {
-        let inner = self.inner.borrow();
-        match &*inner {
-            PortInner::BytevectorIn { bytes, pos } => bytes.get(*pos).copied(),
-            PortInner::Custom { bytes, .. } => bytes.front().copied(),
-            _ => None,
+        {
+            let inner = self.inner.borrow();
+            if let PortInner::Custom { bytes, .. } = &*inner {
+                return bytes.front().copied();
+            }
         }
+        if let Some(b) = self.pushback.borrow().front().copied() {
+            return Some(b);
+        }
+        self.fetch_byte(0).ok().flatten()
     }
 
     pub fn write_u8(&self, b: u8) -> Result<(), String> {
@@ -1426,81 +1425,6 @@ fn decode_utf8_at(bytes: &[u8], pos: usize) -> Option<(char, usize)> {
         .ok()
         .and_then(|s| s.chars().next())
         .map(|c| (c, len))
-}
-
-/// UTF-8 aware single-character read from an unbuffered `File` (used by
-/// read/write file ports, where the same handle must serve both directions).
-fn read_one_char_unbuffered(f: &mut File) -> Option<char> {
-    use std::io::Read;
-    let mut first = [0u8; 1];
-    match f.read(&mut first) {
-        Ok(0) | Err(_) => return None,
-        Ok(_) => {}
-    }
-    let b = first[0];
-    let len = match utf8_leading_len(b) {
-        Some(l) => l,
-        None => return Some('\u{FFFD}'),
-    };
-    if len == 1 {
-        return Some(b as char);
-    }
-    let mut buf = vec![b];
-    for _ in 1..len {
-        let mut nb = [0u8; 1];
-        match f.read(&mut nb) {
-            Ok(0) | Err(_) => return Some('\u{FFFD}'),
-            Ok(_) => buf.push(nb[0]),
-        }
-    }
-    match std::str::from_utf8(&buf) {
-        Ok(s) => s.chars().next(),
-        Err(_) => Some('\u{FFFD}'),
-    }
-}
-
-fn read_one_char(r: &mut BufReader<File>) -> Option<char> {
-    // UTF-8 aware single char read。无效字节（孤立 continuation byte、
-    // 截断序列）解成 U+FFFD 而不是当成 EOF，保证坏字节之后的内容不丢。
-    let buf = match r.fill_buf() {
-        Ok(b) => b,
-        Err(_) => return None,
-    };
-    if buf.is_empty() {
-        return None;
-    }
-    let b = buf[0];
-    let len = match utf8_leading_len(b) {
-        Some(l) => l,
-        None => {
-            // 孤立 continuation byte 或非法 leading byte：只跳过这一个字节
-            r.consume(1);
-            return Some('\u{FFFD}');
-        }
-    };
-    if len == 1 {
-        r.consume(1);
-        return Some(b as char);
-    }
-    if buf.len() < len {
-        // BufReader 缓冲空时一次 read 通常取回剩余全部内容，因此缓冲里
-        // 凑不齐 len 即序列在 EOF 处被截断；丢弃残余字节，返回 U+FFFD。
-        let n = buf.len();
-        r.consume(n);
-        return Some('\u{FFFD}');
-    }
-    match std::str::from_utf8(&buf[..len]) {
-        Ok(s) => {
-            let c = s.chars().next();
-            r.consume(len);
-            c
-        }
-        Err(_) => {
-            // continuation byte 非法：只跳过 leading byte，后续字节仍可读
-            r.consume(1);
-            Some('\u{FFFD}')
-        }
-    }
 }
 
 thread_local! {

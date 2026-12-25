@@ -19,12 +19,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
 
 use crate::dialect::Dialect;
-use crate::env::Env;
+use crate::env::{resolve, Env, Meaning};
 use crate::eval::{Cont, ContObj, Machine, WindHook, WindList};
 use crate::printer::write_to_string;
 use crate::reader::{self, ReadOptions};
@@ -41,6 +41,23 @@ pub fn abort_error() -> String {
 
 pub fn is_abort(e: &str) -> bool {
     e.starts_with(ABORT_PREFIX)
+}
+
+/// Sentinel error used by `(exit code)` when a debug session is installed, so
+/// the DAP worker / CLI can report a proper exit code instead of killing the
+/// host process from inside the interpreter worker.
+const EXIT_PREFIX: &str = "\u{2}scheme-rs-exit\u{2}";
+
+pub fn exit_error(code: i32) -> String {
+    format!("{}{}", EXIT_PREFIX, code)
+}
+
+pub fn parse_exit_error(e: &str) -> Option<i32> {
+    e.strip_prefix(EXIT_PREFIX)?.parse::<i32>().ok()
+}
+
+pub fn has_session() -> bool {
+    any_session()
 }
 
 thread_local! {
@@ -92,14 +109,26 @@ fn suppressed() -> bool {
 /// Run `f` with debug hooks disabled (used for evaluate-in-frame, breakpoint
 /// conditions, etc. so inspection never triggers another stop).
 pub fn with_suppressed<T>(f: impl FnOnce() -> T) -> T {
-    struct Guard;
+    struct Guard {
+        env: Rc<Env>,
+        saved_handlers: Option<Value>,
+    }
     impl Drop for Guard {
         fn drop(&mut self) {
+            if let Some(saved) = self.saved_handlers.take() {
+                crate::conditions::set_handler_stack(&self.env, saved);
+            }
             SUPPRESS.with(|c| c.set(c.get().saturating_sub(1)));
         }
     }
+    let env = crate::builtins::global_env();
+    let saved = crate::conditions::handler_stack(&env);
+    crate::conditions::set_handler_stack(&env, Value::Nil);
     SUPPRESS.with(|c| c.set(c.get() + 1));
-    let _g = Guard;
+    let _g = Guard {
+        env,
+        saved_handlers: Some(saved),
+    };
     f()
 }
 
@@ -259,6 +288,43 @@ struct StepState {
     base_depth: usize,
 }
 
+/// Pending breakpoint/exception configuration published from the DAP protocol
+/// thread while the evaluator is running. Consumed at the next `before_eval`
+/// safe point (so setBreakpoints takes effect immediately, not only after a
+/// future stop).
+#[derive(Clone)]
+pub struct DebugConfigUpdate {
+    pub breakpoints: Vec<Breakpoint>,
+    pub function_breakpoints: Vec<FunctionBreakpoint>,
+    pub filters: Vec<String>,
+}
+
+pub struct ConfigMailbox {
+    pending: AtomicBool,
+    update: Mutex<Option<DebugConfigUpdate>>,
+}
+
+impl ConfigMailbox {
+    pub fn new() -> Arc<ConfigMailbox> {
+        Arc::new(ConfigMailbox {
+            pending: AtomicBool::new(false),
+            update: Mutex::new(None),
+        })
+    }
+
+    pub fn publish(&self, update: DebugConfigUpdate) {
+        *self.update.lock().unwrap() = Some(update);
+        self.pending.store(true, Ordering::Release);
+    }
+
+    fn take(&self) -> Option<DebugConfigUpdate> {
+        if !self.pending.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        self.update.lock().unwrap().take()
+    }
+}
+
 pub struct DebugSession {
     pub source_map: SourceMap,
     pub root_env: Rc<Env>,
@@ -282,6 +348,7 @@ pub struct DebugSession {
     frontend: RefCell<Box<dyn DebugFrontend>>,
     pause_flag: Arc<AtomicBool>,
     abort_flag: Arc<AtomicBool>,
+    config_mailbox: RefCell<Option<Arc<ConfigMailbox>>>,
     /// Live attach starts with a passive (unarmed) pre-session that only
     /// tracks the current location and call stack; arming it activates full
     /// breakpoint/step/stack behavior. Normal sessions start armed.
@@ -326,6 +393,7 @@ impl DebugSession {
             frontend: RefCell::new(frontend),
             pause_flag,
             abort_flag,
+            config_mailbox: RefCell::new(None),
             armed: Arc::new(AtomicBool::new(true)),
             detached: Cell::new(false),
         }
@@ -333,6 +401,21 @@ impl DebugSession {
 
     pub fn arm_control(&self) -> Arc<AtomicBool> {
         self.armed.clone()
+    }
+
+    pub fn set_config_mailbox(&self, mailbox: Arc<ConfigMailbox>) {
+        *self.config_mailbox.borrow_mut() = Some(mailbox);
+    }
+
+    fn apply_config_updates(&self) {
+        let Some(mailbox) = self.config_mailbox.borrow().clone() else {
+            return;
+        };
+        if let Some(update) = mailbox.take() {
+            self.set_breakpoints(update.breakpoints);
+            self.set_function_breakpoints(update.function_breakpoints);
+            *self.exception_filters.borrow_mut() = update.filters;
+        }
     }
 
     pub fn is_armed(&self) -> bool {
@@ -663,6 +746,30 @@ fn cont_ptr(cont: &Cont) -> usize {
         .unwrap_or(0)
 }
 
+/// Name of a direct call expression only when its head identifier resolves
+/// to the closure actually being applied. Higher-order callbacks invoked by
+/// `map`/`for-each`/`apply` keep the enclosing primitive call expression in
+/// `cur_expr`, so check the binding identity before trusting the label.
+fn call_name_for(m: &Machine, callee_id: usize) -> Option<String> {
+    let expr = m.cur_expr.as_ref()?;
+    let Value::Pair(p) = expr else {
+        return None;
+    };
+    let head = p.borrow().0.clone();
+    let Value::Symbol(s) = head else {
+        return None;
+    };
+    let env = m.cur_env.as_ref()?;
+    if let Meaning::Var(loc) = resolve(env, s) {
+        if let Value::Closure(c) = &*loc.borrow() {
+            if c.id == callee_id {
+                return Some(display_name(s));
+            }
+        }
+    }
+    None
+}
+
 fn expr_name(v: &Value) -> String {
     if let Value::Pair(p) = v {
         let head = p.borrow().0.clone();
@@ -690,7 +797,11 @@ fn build_frames(session: &Rc<DebugSession>, m: &Machine, expr: &Value) -> Vec<Fr
         let id = frames.len();
         frames.push(FrameInfo {
             id,
-            name: c.name.clone(),
+            name: if c.name.is_empty() {
+                "#<procedure>".into()
+            } else {
+                c.name.clone()
+            },
             env: c
                 .caller_env
                 .clone()
@@ -707,25 +818,43 @@ pub fn before_eval(
     expr: &Value,
     env: &Rc<Env>,
 ) -> Result<Option<crate::eval::State>, String> {
-    let Some(session) = active_session() else {
+    if !any_session() {
+        if crate::attach::has_attach() && crate::attach::maybe_activate(expr) {
+            // A live-attach client just armed the endpoint; fall through and
+            // run this same evaluation event through the new session (so the
+            // attach pause has a source location).
+        } else {
+            return Ok(None);
+        }
+    }
+    // Fast passive path: update location/call-stack metadata without cloning
+    // the session Rc or touching expression snapshots.
+    let allowed = ACTIVE.with(|cell| {
+        let borrow = cell.borrow();
+        let s = borrow.as_ref()?;
+        if s.is_detached() || suppressed() {
+            return None;
+        }
+        if let Some(span) = s.source_map.span_of(expr) {
+            m.cur_span = Some(span.clone());
+        }
+        m.cur_env = Some(env.clone());
+        if m.debug_tag == 0 {
+            m.debug_tag = next_tag();
+        }
+        if !s.is_armed() {
+            return Some(None);
+        }
+        m.cur_expr = Some(expr.clone());
+        Some(Some(s.clone()))
+    });
+    let Some(session) = (match allowed {
+        Some(Some(s)) => Some(s),
+        _ => None,
+    }) else {
         return Ok(None);
     };
-    if session.is_detached() || suppressed() {
-        return Ok(None);
-    }
-    if let Some(span) = session.source_map.span_of(expr) {
-        m.cur_span = Some(span.clone());
-    }
-    m.cur_env = Some(env.clone());
-    m.cur_expr = Some(expr.clone());
-    if m.debug_tag == 0 {
-        m.debug_tag = next_tag();
-    }
-    if !session.is_armed() {
-        // Passive live-attach pre-session: keep location/call stack fresh
-        // (cheap) but skip breakpoints, stepping and frame snapshots.
-        return Ok(None);
-    }
+    session.apply_config_updates();
 
     if session.abort_flag.load(Ordering::Relaxed) {
         return Err(abort_error());
@@ -821,7 +950,7 @@ pub fn before_eval(
 /// has the same continuation pointer as the previous call and replaces its
 /// entry. Function breakpoints are evaluated here in the callee environment
 /// and stop at the first body Eval.
-pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
+pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>, callee_id: usize) {
     let Some(session) = active_session() else {
         return;
     };
@@ -835,12 +964,11 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
         session.bp_suppress.replace(None);
     }
     let cur = cont_ptr(&m.cont);
-    let name = m
-        .cur_expr
-        .as_ref()
-        .map(expr_name)
-        .filter(|n| n != "eval")
-        .unwrap_or_else(|| "#<procedure>".into());
+    let name = if armed {
+        call_name_for(m, callee_id).unwrap_or_else(|| "#<procedure>".into())
+    } else {
+        String::new()
+    };
     let tail = {
         let calls = session.calls.borrow();
         calls.last().is_some_and(|c| c.return_cont == cur)
@@ -938,6 +1066,7 @@ pub fn on_exception(m: &Machine, err: &str, unhandled: bool) -> bool {
     {
         return false;
     }
+    session.apply_config_updates();
     let want = {
         let filters = session.exception_filters.borrow();
         if unhandled {
@@ -1466,7 +1595,13 @@ impl StopContext {
         while let Some(e) = cur {
             for s in e.vars.borrow().keys() {
                 let name = display_name(*s);
-                if name.starts_with(prefix) {
+                if !name.contains(' ') && name.starts_with(prefix) {
+                    out.insert(name);
+                }
+            }
+            for s in e.macros.borrow().keys() {
+                let name = display_name(*s);
+                if !name.contains(' ') && name.starts_with(prefix) {
                     out.insert(name);
                 }
             }

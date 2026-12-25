@@ -523,6 +523,19 @@ fn dap_exception_all_stops_on_caught_error() {
     assert_eq!(ev["body"]["reason"], json!("exception"));
     let st = c.request("stackTrace", json!({"threadId": 1}));
     assert!(!st["body"]["stackFrames"].as_array().unwrap().is_empty());
+    // Evaluating a failing expression while stopped must not dispatch into
+    // the debuggee's active guard handler (handler stack is isolated).
+    let bad = c.request("evaluate", json!({"expression": "(car 1)"}));
+    assert_eq!(
+        bad["success"],
+        json!(false),
+        "evaluate should fail: {}",
+        bad
+    );
+    assert!(
+        !c.drain_outputs().contains("caught"),
+        "debugger evaluate ran program guard handler before continue"
+    );
     c.request("continue", json!({"threadId": 1}));
     let terminated = c.wait_event("terminated");
     assert_eq!(terminated["event"], json!("terminated"));
@@ -1010,4 +1023,206 @@ fn dap_attach_by_pid_to_running_scheme_rs() {
     let _ = target.kill();
     let _ = target.wait();
     let _ = std::fs::remove_file(&sock);
+}
+
+#[test]
+fn dap_set_breakpoint_while_running_applies_immediately() {
+    let path = temp_program(
+        "bp_running",
+        "(define (spin n)\n  (if (= n 0)\n      'done\n      (spin (- n 1))))\n(spin 1000000000)\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    c.wait_event("thread");
+    thread::sleep(Duration::from_millis(60));
+    let bp = c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    assert_eq!(
+        bp["body"]["breakpoints"][0]["verified"],
+        json!(true),
+        "{}",
+        bp
+    );
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["body"]["stackFrames"][0]["line"], json!(2));
+    c.request("disconnect", json!({}));
+    let _ = c.wait_event("terminated");
+}
+
+#[test]
+fn dap_exit_builtin_reports_exit_code() {
+    let path = temp_program("exit_code", "(display \"bye\\n\")\n(exit 3)\n");
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let terminated = c.wait_event("terminated");
+    assert_eq!(terminated["event"], json!("terminated"));
+    let exited = c
+        .pending
+        .iter()
+        .find(|m| m["event"] == json!("exited"))
+        .expect("exited event missing");
+    assert_eq!(exited["body"]["exitCode"], json!(3));
+    assert!(c.drain_outputs().contains("bye\n"));
+    c.disconnect();
+}
+
+#[test]
+fn dap_function_breakpoint_does_not_use_outer_primitive_name() {
+    let path = temp_program(
+        "funcbp_map",
+        "(define (cb x) x)\n(for-each cb '(1 2))\n(display \"done\\n\")\n",
+    );
+    let mut c = DapClient::spawn();
+    c.init();
+    c.request("launch", json!({"program": path}));
+    let r = c.request(
+        "setFunctionBreakpoints",
+        json!({"breakpoints": [{"name": "for-each"}]}),
+    );
+    assert_eq!(r["body"]["breakpoints"][0]["verified"], json!(true));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let terminated = c.wait_event("terminated");
+    assert_eq!(terminated["event"], json!("terminated"));
+    assert!(
+        !c.pending
+            .iter()
+            .any(|m| m.get("event").and_then(Json::as_str) == Some("stopped")),
+        "false function breakpoint stop: {:?}",
+        c.pending
+    );
+    assert!(c.drain_outputs().contains("done\n"));
+    c.disconnect();
+}
+
+#[test]
+fn dap_completions_zero_based_and_macro_hygiene() {
+    let path = temp_program(
+        "complete2",
+        "(define-syntax my-mac\n  (syntax-rules ()\n    ((_ x) x)))\n(define (add1 x)\n  (+ x 1))\n(display (my-mac (add1 5)))\n(newline)\n",
+    );
+    let mut c = DapClient::spawn();
+    let r = c.request(
+        "initialize",
+        json!({"adapterID": "scheme-rs", "linesStartAt1": true, "columnsStartAt1": false}),
+    );
+    assert_eq!(r["success"], json!(true));
+    c.wait_event("initialized");
+    c.request("launch", json!({"program": path}));
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 5}]}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    c.wait_event("stopped");
+    // 0-based column 3 means cursor after "(my".
+    let r = c.request("completions", json!({"text": "(my", "column": 3}));
+    assert_eq!(r["success"], json!(true), "completions failed: {}", r);
+    let targets = r["body"]["targets"].as_array().unwrap();
+    let labels: Vec<&str> = targets.iter().filter_map(|t| t["label"].as_str()).collect();
+    assert!(labels.contains(&"my-mac"), "labels: {:?}", labels);
+    assert!(
+        labels.iter().all(|l| !l.contains(' ')),
+        "hygienic renamed symbol leaked: {:?}",
+        labels
+    );
+    c.disconnect();
+    let _ = c.wait_event("terminated");
+}
+
+#[cfg(unix)]
+#[test]
+fn attach_socket_is_private_and_cleaned_up() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let path = temp_program(
+        "attach_lifecycle",
+        "(define (spin n)\n  (if (= n 0)\n      'done\n      (spin (- n 1))))\n(spin 400000)\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn scheme-rs");
+    let pid = child.id();
+    let sock = scheme_rs::attach::socket_path(pid);
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(sock.exists(), "attach socket missing: {}", sock.display());
+    let meta = std::fs::metadata(&sock).unwrap();
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    if let Some(dir) = sock.parent() {
+        if dir
+            .file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with("scheme-rs-"))
+        {
+            assert_eq!(std::fs::metadata(dir).unwrap().mode() & 0o777, 0o700);
+        }
+    }
+    let _ = meta.uid();
+    assert!(child.wait().unwrap().success());
+    assert!(!sock.exists(), "socket was not cleaned up on exit");
+
+    // Opt-out env var must not create an endpoint.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
+        .arg(&path)
+        .env("SCHEME_RS_NO_ATTACH", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn scheme-rs (no attach)");
+    let pid = child.id();
+    let sock = scheme_rs::attach::socket_path(pid);
+    thread::sleep(Duration::from_millis(50));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "spin program exited too fast for no-attach check"
+    );
+    assert!(!sock.exists(), "SCHEME_RS_NO_ATTACH still created socket");
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // (exit N) must propagate the exit code and still clean up the socket.
+    let exit_path = temp_program("attach_exit", "(exit 7)\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
+        .arg(&exit_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn scheme-rs exit");
+    let pid = child.id();
+    let sock = scheme_rs::attach::socket_path(pid);
+    let status = child.wait().unwrap();
+    assert_eq!(status.code(), Some(7));
+    assert!(!sock.exists(), "socket leaked after (exit 7)");
 }

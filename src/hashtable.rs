@@ -87,6 +87,25 @@ fn want_mutable(name: &str, h: &Hashtable) -> Result<(), String> {
 }
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    use crate::builtins::arity;
+    match name {
+        "%%hashtable-ref" | "%%hashtable-set!" => arity(name, args, 3)?,
+        "%%hashtable-delete!" | "%%hashtable-contains?" => arity(name, args, 2)?,
+        "%%hashtable-copy" => crate::builtins::arity_range(name, args, 1, 2)?,
+        "%%make-native-hashtable" => arity(name, args, 1)?,
+        "%%hashtable-size"
+        | "%%hashtable-keys"
+        | "%%hashtable-entries"
+        | "%%hashtable-clear!"
+        | "%%hashtable-mutable?"
+        | "%%native-hashtable-kind"
+        | "%%native-hashtable?"
+        | "equal-hash"
+        | "string-hash"
+        | "string-ci-hash"
+        | "symbol-hash" => arity(name, args, 1)?,
+        _ => {}
+    }
     match name {
         "%%native-hashtable?" => Ok(Value::Bool(matches!(&args[0], Value::Hashtable(_)))),
         "%%make-native-hashtable" => {

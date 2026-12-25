@@ -20,8 +20,10 @@ scripts/test.sh --coverage   # cargo llvm-cov（阈值 70，与 CI 一致）
 子进程）：chibi/examples 直接查套件自己的计数变量
 （`*tests-run*`/`*tests-passed*`/`*tests-failed*`），pitfall 无计数器，
 用 string port 替换 `current-output-port` 捕获全部输出后检查无
-`Failure:` 且出现完成标记 `Passed: 8.3`。仅 `cli::smoke_run_file` 一个
-子进程冒烟测试覆盖 CLI 文件执行路径：
+`Failure:` 且出现完成标记 `Passed: 8.3`。`cli::smoke_run_file` 覆盖 CLI 文件
+执行路径；调试器/回归套件（`tests/dap_debugger.rs`、`tests/debug_cli.rs`、
+`tests/debug_engine.rs`、`tests/regression_fixes.rs`）也会启动子进程覆盖
+DAP/CLI/attach 路径：
 
 | 套件 | 来源 | 覆盖点 | 结果 |
 |---|---|---|---|
@@ -160,12 +162,18 @@ Rust 栈；`src/value.rs` 的 `Pair::drop` 已改为迭代拆链（子进程方�
   `tests/value_env_edge.rs`（11 个：同一字符串对象的 eqv?、
   Int↔Rational 的 eqv?、环形/共享结构的 equal?、rename 链解析与
   深度上限）。
-- crate 内 `#[cfg(test)]`（15 个，全部在 `src/repl.rs`：datum 完整性
-  判断、补全词表与 KEYWORDS 同步、`(exit)` 识别与顺序求值、
-  `(time (load ...))` 的快照记录、untracked 名单、布尔高亮精确匹配等）。
+- 调试器/回归套件：`tests/debug_engine.rs`（8 个：源位置、断点/条件/步进、
+  call/cc 重入、顶层帧清理）、`tests/dap_debugger.rs`（22 个：DAP 生命周期、
+  断点/函数断点/日志点/异常/步进/变量/求值/restart/TCP listen/PID attach 等）、
+  `tests/debug_cli.rs`（16 个：CLI 命令、颜色/补全/上下文/重启/exit 等）、
+  `tests/regression_fixes.rs`（9 个：arity 防 panic、自定义 hashtable
+  copy/immutability、binary port 混合读写、put-string 溢出、长 quasiquote、
+  reader span 过滤、CLI 参数校验等）。
+- crate 内 `#[cfg(test)]`（27 个：`src/repl.rs` 15 个 + `src/debug_cli.rs` 5 个 +
+  `src/dap.rs` 3 个 + `src/source_map.rs` 2 个 + `src/debug.rs` 2 个）。
 
-合计 172 个测试（55 scheme_units + 20 r5rs_suites + 82 边界套件 +
-15 crate 内单元），CI 在 Ubuntu 与 macOS 双平台运行。
+合计 435 个 Rust 测试（`cargo test -- --list`；含各 R5RS/R6RS 套件与上述
+新增套件），CI 在 Ubuntu 与 macOS 双平台运行。
 
 ## R6RS 一致性（测试先行）
 
@@ -196,13 +204,12 @@ R6RS 库。
 
 ## 覆盖率
 
-- 本地实测（cargo-llvm-cov）：**行覆盖率 82.55%**（10250 行）。
-  低分项是 `main.rs`/`repl.rs`（I/O 与交互路径难单测，65–68%），
-  核心求值与数字模块在 87–88%。
+- 行覆盖率门禁：**70**（`scripts/test.sh --coverage` 与 CI 使用
+  `--fail-under-lines 70`）。当前数值以 CI 上传的 coverage HTML/lcov artifact
+  为准（本文不再固定过期数字）；历史记录见 workflow 注释。
 - CI（`.github/workflows/ci.yml` 的 coverage job）：
-  `cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info`
-  + `--summary-only` + `--fail-under-lines 70`（比实测低约 5 个百分点，
-  workflow 注释里写了实测值），HTML 报告与 lcov 上传 artifact。
+  `cargo llvm-cov --all-features --workspace --lcov --output-path lcov.info
+  --fail-under-lines 70`，HTML 报告与 lcov 上传 artifact。
 - 本地生成：
   `cargo llvm-cov --all-features --workspace --summary-only`、
   `cargo llvm-cov report --html`（报告在 `target/llvm-cov/html/`）。

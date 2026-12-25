@@ -339,6 +339,16 @@ fn project(obj: &Rc<SyntaxObj>, s: Sym, proj: &Proj) -> Result<Value, String> {
 // Syntax-object procedures
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    use crate::builtins::arity;
+    match name {
+        "identifier?"
+        | "syntax?"
+        | "syntax->datum"
+        | "%%syntax-unwrap"
+        | "generate-temporaries" => arity(name, args, 1)?,
+        "datum->syntax" | "free-identifier=?" | "bound-identifier=?" => arity(name, args, 2)?,
+        _ => {}
+    }
     match name {
         "identifier?" => Ok(Value::Bool(is_identifier(&args[0]))),
         "syntax->datum" => Ok(datum_of(&args[0])),

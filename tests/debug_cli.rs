@@ -379,3 +379,12 @@ fn cli_resume_runs_dynamic_wind_steps() {
     assert_eq!(out.matches("after").count(), 2, "out: {}", out);
     assert!(out.contains("\n99after"), "out: {}", out);
 }
+
+#[test]
+fn cli_exit_builtin_returns_exit_code() {
+    let path = temp_program("exit_code", "(display \"before\\n\")\n(exit 2)\n");
+    let (code, out, err) = run_cli(&path, "c\n");
+    assert_eq!(code, 2, "stderr: {}", err);
+    assert!(out.contains("before"), "out: {}", out);
+    assert!(out.contains("Program exited with code 2."), "out: {}", out);
+}

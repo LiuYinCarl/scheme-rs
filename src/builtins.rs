@@ -582,7 +582,7 @@ fn transcoder_codec(v: &Value) -> String {
     }
 }
 
-fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
+pub(crate) fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
     if args.len() != n {
         Err(assert_err(format!(
             "{}: expected {} args, got {}",
@@ -597,7 +597,7 @@ fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
 
 /// 参数个数需在 [lo, hi] 区间内；hi 传 usize::MAX 表示"至少 lo 个"。
 /// 措辞与 arity() 一致。
-fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> Result<(), String> {
+pub(crate) fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> Result<(), String> {
     if args.len() < lo || args.len() > hi {
         let want = if hi == usize::MAX {
             format!("at least {}", lo)
@@ -2394,7 +2394,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 chars.len().saturating_sub(start)
             };
-            if start + count > chars.len() {
+            if start > chars.len() || count > chars.len() - start {
                 return Err(assert_err("put-string: range out of bounds"));
             }
             if p.is_custom() {
@@ -2425,7 +2425,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             } else {
                 bytes.len().saturating_sub(start)
             };
-            if start + count > bytes.len() {
+            if start > bytes.len() || count > bytes.len() - start {
                 return Err(assert_err("put-bytevector: range out of bounds"));
             }
             if p.is_custom() {
@@ -3273,6 +3273,9 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 Some(Value::Int(i)) => i.to_string().parse::<i32>().unwrap_or(0),
                 Some(_) => 0,
             };
+            if crate::debug::has_session() || crate::attach::has_attach() {
+                return Err(crate::debug::exit_error(code));
+            }
             std::process::exit(code);
         }
         "pretty-print" => {

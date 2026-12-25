@@ -85,7 +85,8 @@ Python 与 Ruby 的第三方调试器把"停顿点即 REPL"做得更成熟，以
 
 - restart / 条件系统重启（需要先有 Scheme 层 restart 协议）。
 - 时间旅行/全量 trace（FlowStorm 式）、反向执行。
-- 多线程/多进程调试、远程 attach（`attach` 请求仅返回不支持/最小实现）。
+- 多线程调试与 ptrace 注入任意进程（远程 TCP attach 与本地 PID attach 已支持，
+  但目标需以对应方式启动/本身就是 scheme-rs 进程）。
 - redex 级代数 stepper（Racket 式）、宏展开步进。
 - 对 `load`/`require` 动态载入文件的源码映射（v1 只映射 launch 的主文件；
   `load` 产生的表达式继承调用点位置）。
@@ -109,19 +110,23 @@ Python 与 Ruby 的第三方调试器把"停顿点即 REPL"做得更成熟，以
               └──────────────────────────────┘
 ```
 
-- **本地 PID attach 模式**：`scheme-rs file.scm`（Unix）在启动时创建
-  `$TMPDIR/scheme-rs-attach-<pid>.sock`（0600，可通过 `SCHEME_RS_NO_ATTACH`
-  关闭），并在求值线程安装一个**被动预会话**（`armed=false`：只更新当前
-  源码位置/调用栈，不检查断点、不保存帧快照、`is_active()` 为假，因此正常
-  错误 trace 不受影响）。`scheme-rs-dap --attach PID` 把 DAP stdio 字节流
-  代理到该 Unix socket；目标进程内的监听线程用 `run_attached_io` 提供 DAP
-  服务。客户端 `attach` + `configurationDone` 后置位 `armed` 并置位 pause：
-  求值线程在下一个安全点停住（reason=pause，类似 GDB attach 停住），并把
-  预置断点通过 UpdateConfig 下发；此后复用与启动调试完全相同的
-  DebugSession/Inspect 逻辑。`disconnect`/`terminate` 在 attached 模式下
-  只 detach（发 Quit，frontend 调用 `session.detach()`；暂停中的线程被唤醒、
-  运行中的线程在下一个安全点 detach），目标程序继续执行，监听线程关闭
-  socket 结束本次会话。不依赖 ptrace，仅支持 Unix；每个进程一次 attach 会话。
+- **本地 PID attach 模式**：`scheme-rs file.scm`（Unix）在启动时创建一个
+  轻量 PID attach 端点（`$XDG_RUNTIME_DIR/scheme-rs-attach-<pid>.sock`；未设置
+  `XDG_RUNTIME_DIR` 时为 `$TMPDIR/scheme-rs-<uid>/scheme-rs-attach-<pid>.sock`，
+  私有目录 0700、socket 0600，启动时清理同用户的失效 socket；可通过
+  `SCHEME_RS_NO_ATTACH` 关闭）。客户端连接前**不安装 DebugSession/求值 hook**
+  （仅每 Eval 一次 thread-local `has_attach` 快路径），因此普通运行几乎无开销。
+  `scheme-rs-dap --attach PID` 把 DAP stdio 字节流代理到该 Unix socket；目标
+  进程内的监听线程用 `run_attached_io` 提供 DAP 服务。客户端 `attach` +
+  `configurationDone` 后，服务器把断点/过滤配置发布到 `ConfigMailbox` 并置位
+  pause/armed；求值线程在下一条带源码位置的求值处（`before_eval` 中由
+  `attach::maybe_activate`）创建 DebugSession、应用配置并停住（reason=pause，
+  类似 GDB attach 停住），此后复用与启动调试完全相同的 DebugSession/Inspect
+  逻辑。`disconnect`/`terminate` 在 attached 模式下只 detach（发 Quit，frontend
+  调用 `session.detach()`；暂停中的线程被唤醒、运行中的线程在下一个安全点
+  detach），目标程序继续执行，监听线程关闭 socket 结束本次会话。不依赖 ptrace，
+  仅支持 Unix；每个进程一次 attach 会话。首次暂停的调用栈只含当前帧，之后
+  新发生的调用会进入栈/历史。
 - **远程 TCP attach 模式**：见 4.1；`--listen` 在 TCP 上提供同一套 DAP 协议，
   target 仍是本进程内嵌的解释器 worker。
 - **独立二进制但复用库**：`src/bin/scheme-rs-dap.rs` 是独立可执行文件
@@ -286,7 +291,7 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 |---|---|---|
 | `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`supportsCompletionsRequest`、`exceptionBreakpointFilters`；遵循 `linesStartAt1`/`columnsStartAt1` |
 | `launch` | ✅ | `program`、`args`（作为 `(command-line)` 之后可忽略/传入参数环境）、`stopOnEntry`、`cwd`；`program` 必填 |
-| `attach` | ✅ | 预载程序的服务端（`--listen ... program.scm` 或进程内 PID attach 端点）直接使用；attach 后立即/首个安全点暂停；stdio 且未预载程序时报错 |
+| `attach` | ✅ | 预载程序的服务端（`--listen ... program.scm` 或进程内 PID attach 端点）直接使用；attach 后首个安全点暂停；stdio 且未预载程序时报错 |
 | `restart` | ✅ | 终止旧 worker（旧事件按 worker id 丢弃），以相同程序/断点/stopOnEntry 启动新 worker |
 | `configurationDone` | ✅ | 开始执行 |
 | `setBreakpoints` | ✅ | 按 source path 整文件替换；支持 `condition`、`hitCondition`（`N`/`==N`/`>=N`/`%N`）、`logMessage`（`{expr}` 插值）；无表达式的行自动对齐到下一条可执行行；返回 verified/实际 line/id |

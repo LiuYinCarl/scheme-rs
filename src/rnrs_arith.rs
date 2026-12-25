@@ -139,7 +139,59 @@ pub fn is_primitive(name: &str) -> bool {
     NAMES.contains(&name)
 }
 
+fn check_arity(name: &str, args: &[Value]) -> Result<(), String> {
+    use crate::builtins::{arity, arity_range};
+    let any = usize::MAX;
+    match name {
+        "fixnum-width" | "least-fixnum" | "greatest-fixnum" => arity(name, args, 0),
+        "fixnum?" | "fixnum->flonum" | "real->flonum" | "flonum?" => arity(name, args, 1),
+        "fxzero?" | "fxpositive?" | "fxnegative?" | "fxodd?" | "fxeven?" | "fxnot"
+        | "fxbit-count" | "fxlength" | "fxfirst-bit-set" => arity(name, args, 1),
+        "fxmax" | "fxmin" | "flmax" | "flmin" => arity_range(name, args, 1, any),
+        "fxdiv"
+        | "fxmod"
+        | "fxdiv-and-mod"
+        | "fxdiv0"
+        | "fxmod0"
+        | "fxdiv0-and-mod0"
+        | "fx+/carry"
+        | "fx-/carry"
+        | "fx*/carry"
+        | "fxbit-set?"
+        | "fxarithmetic-shift"
+        | "fxarithmetic-shift-left"
+        | "fxarithmetic-shift-right" => arity(name, args, 2),
+        "fxif" | "fxcopy-bit" | "fxbit-field" | "fxreverse-bit-field" => arity(name, args, 3),
+        "fxcopy-bit-field" | "fxrotate-bit-field" => arity(name, args, 4),
+        "fxand" | "fxior" | "fxxor" | "fx+" | "fx-" | "fx*" => Ok(()),
+        "bitwise-not" | "bitwise-bit-count" | "bitwise-length" | "bitwise-first-bit-set" => {
+            arity(name, args, 1)
+        }
+        "bitwise-if" => arity(name, args, 3),
+        "bitwise-bit-set?" => arity(name, args, 2),
+        "bitwise-copy-bit" | "bitwise-bit-field" | "bitwise-reverse-bit-field" => {
+            arity(name, args, 3)
+        }
+        "bitwise-copy-bit-field" | "bitwise-rotate-bit-field" => arity(name, args, 4),
+        "bitwise-arithmetic-shift"
+        | "bitwise-arithmetic-shift-left"
+        | "bitwise-arithmetic-shift-right" => arity(name, args, 2),
+        "bitwise-and" | "bitwise-ior" | "bitwise-xor" => Ok(()),
+        "flinteger?" | "flzero?" | "flpositive?" | "flnegative?" | "flodd?" | "fleven?"
+        | "flfinite?" | "flinfinite?" | "flnan?" | "flabs" | "flnumerator" | "fldenominator"
+        | "flfloor" | "flceiling" | "fltruncate" | "flround" | "flexp" | "fllog" | "flsin"
+        | "flcos" | "fltan" | "flasin" | "flacos" | "flsqrt" => arity(name, args, 1),
+        "fl+" | "fl*" | "fl-" | "fl/" | "fl=?" | "fl<?" | "fl>?" | "fl<=?" | "fl>=?"
+        | "flunordered?" => Ok(()),
+        "fldiv" | "flmod" | "fldiv-and-mod" | "fldiv0" | "flmod0" | "fldiv0-and-mod0"
+        | "flexpt" => arity(name, args, 2),
+        "flatan" => arity_range(name, args, 1, 2),
+        _ => Ok(()),
+    }
+}
+
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    check_arity(name, args)?;
     // `real->flonum`/`fixnum->flonum` are the flonum names that do not start
     // with `fl`.
     if name.starts_with("fl") || name == "real->flonum" || name == "fixnum->flonum" {

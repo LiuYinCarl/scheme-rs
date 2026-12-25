@@ -461,6 +461,12 @@ pub fn run(state: State) -> Result<Value, String> {
                 if crate::debug::is_abort(&e) {
                     return Err(e);
                 }
+                if crate::debug::parse_exit_error(&e).is_some() {
+                    // `(exit code)` under a debugger unwinds to the frontend
+                    // (DAP terminated/exitCode, CLI exit status) instead of
+                    // killing the host adapter process.
+                    return Err(e);
+                }
                 // Exception breakpoints with filter `all` stop before the
                 // Scheme condition handler runs, so caught errors are visible.
                 if crate::debug::on_exception(&m, &e, false) {
@@ -1321,7 +1327,7 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
             if let Some(r) = c.rest {
                 env2.define_loc(r, list_from_vec(args[c.fixed.len()..].to_vec()));
             }
-            crate::debug::on_closure_enter(m, &env2);
+            crate::debug::on_closure_enter(m, &env2, c.id);
             let prep = prepare_body(&c.body, &env2)?;
             Ok(kick_body(m, prep))
         }
@@ -3384,15 +3390,29 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
 // after/before。模板只是数据时 kick 直接返回 State::Return，不压帧。
 
 fn has_renamed_symbol(v: &Value) -> bool {
-    match v {
-        Value::Symbol(s) => crate::value::get_rename(*s).is_some(),
-        Value::Pair(p) => {
-            let b = p.borrow();
-            has_renamed_symbol(&b.0) || has_renamed_symbol(&b.1)
+    let mut stack = vec![v.clone()];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Symbol(s) => {
+                if crate::value::get_rename(s).is_some() {
+                    return true;
+                }
+            }
+            Value::Pair(p) => {
+                let (a, d) = {
+                    let b = p.borrow();
+                    (b.0.clone(), b.1.clone())
+                };
+                stack.push(d);
+                stack.push(a);
+            }
+            Value::Vector(items) => {
+                stack.extend(items.borrow().iter().cloned());
+            }
+            _ => {}
         }
-        Value::Vector(items) => items.borrow().iter().any(has_renamed_symbol),
-        _ => false,
     }
+    false
 }
 
 fn kick_quasi(
@@ -3651,36 +3671,35 @@ fn quasi_rename(
 }
 
 /// Does `t` contain no `quasiquote`/`unquote`/`unquote-splicing` at all?
+/// Iterative over pair/vector structure so very long templates cannot
+/// overflow the Rust stack.
 fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String> {
-    match t {
-        Value::Pair(p) => {
-            let (a, d) = {
-                let b = p.borrow();
-                (b.0.clone(), b.1.clone())
-            };
-            if let Value::Symbol(s) = &a {
-                if matches!(
-                    aux_name(env, *s)?.as_deref(),
-                    Some("quasiquote") | Some("unquote") | Some("unquote-splicing")
-                ) {
-                    return Ok(false);
+    let mut stack = vec![t.clone()];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            Value::Pair(p) => {
+                let (a, d) = {
+                    let b = p.borrow();
+                    (b.0.clone(), b.1.clone())
+                };
+                if let Value::Symbol(s) = &a {
+                    if matches!(
+                        aux_name(env, *s)?.as_deref(),
+                        Some("quasiquote") | Some("unquote") | Some("unquote-splicing")
+                    ) {
+                        return Ok(false);
+                    }
                 }
+                stack.push(d);
+                stack.push(a);
             }
-            if !is_quasi_constant(&a, env)? {
-                return Ok(false);
+            Value::Vector(items) => {
+                stack.extend(items.borrow().iter().cloned());
             }
-            is_quasi_constant(&d, env)
+            _ => {}
         }
-        Value::Vector(items) => {
-            for it in items.borrow().iter() {
-                if !is_quasi_constant(it, env)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        }
-        _ => Ok(true),
     }
+    Ok(true)
 }
 
 fn qq_append(spliced: &Value, rest: Value) -> Result<Value, String> {

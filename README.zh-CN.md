@@ -47,21 +47,22 @@ asciinema + agg；见 `scripts/demos/*.demo`）。如何重新录制或新增演
 | SISC R5RS pitfalls（`tests/scm/r5rs_pitfall.scm`） | **22/22**（letrec+call/cc、多射续延、卫生宏、TCO 等最刁钻用例） |
 | R5RS 报告示例提取套件（`tests/scm/r5rs-examples.scm`） | **253/253** |
 | 真实程序（`tests/scm/programs/`：11 个 Gabriel 基准 + SICP mceval/amb/regmach + Schelog） | **15/15 全过**，含 nboyer 精确命中 **95024 rewrites**、SICP 第 5 章编译器、Prolog 嵌入 |
-| Rust 单元 + 集成测试 | **172 个**（55 scheme_units + 20 r5rs_suites + 82 边界测试（7 个 `*_edge.rs` 文件）+ 15 crate 内单元；统一入口 `scripts/test.sh`） |
-| 行覆盖率（cargo-llvm-cov） | **82.55%**（CI 门禁 70） |
+| Rust 单元 + 集成测试 | **435 个**（`cargo test -- --list`；含 R5RS/R6RS 套件、真实程序、调试器与回归套件；统一入口 `scripts/test.sh`） |
+| 行覆盖率（cargo-llvm-cov） | CI 门禁：**70 行**（当前值见覆盖率 artifact） |
 | CI | fmt / clippy / test（**Ubuntu + macOS**）/ coverage / bench 全绿 |
 
-性能参考（criterion，2026-08-30 实测，Apple M5 / arm64 / 24GB / macOS 26.6，
-`cargo bench --bench interpreter`）：
+性能参考（criterion，2026-09-09 实测，Apple M5 / arm64 / 24GB / macOS 26.6，
+`cargo bench --bench interpreter`；详情见 [docs/benchmarks.md](docs/benchmarks.md)）：
 
 | 用例 | 耗时 | 说明 |
 |---|---|---|
-| `fib_recursion_20` | 29.3 ms | 普通递归调用 |
-| `tail_loop_100k` | 212.8 ms | 10 万次尾调用（常数栈，验证 TCO 路径） |
-| `map_over_1000` | 4.9 ms | 内建 map + 闭包调用 |
-| `string_and_number_mix` | 661 µs | BigInt 运算 + 字符串拼接 |
-| `reader_r5rs_tests_scm` | 231 µs | reader 解析 ~10KB 源码 |
-| **nboyer(0)**（实战程序，非 criterion） | **3.4 s / 95024 rewrites** | ≈ 28k rewrites/s |
+| `fib_recursion_20` | 26.3 ms | 普通递归调用 |
+| `tail_loop_100k` | 174.6 ms | 10 万次尾调用（常数栈，验证 TCO 路径） |
+| `map_over_1000` | 2.49 ms | 内建 map + 闭包调用 |
+| `string_and_number_mix` | 523 µs | BigInt 运算 + 字符串拼接 |
+| `reader_r5rs_tests_scm` | 240 µs | reader 解析 ~10KB 源码 |
+
+实战程序 nboyer(0) 实测 **3.4 s / 95024 rewrites**（≈ 28k rewrites/s），见 `docs/benchmarks.md`。
 
 详情：[docs/testing.md](docs/testing.md)（测试体系与全部结果）、
 [docs/benchmarks.md](docs/benchmarks.md)（性能专题与复现方法）。
@@ -89,7 +90,7 @@ make dap                                   # DAP 适配器（stdio，release）
 
 ## 调试器
 
-独立程序 `scheme-rs-dap` 有两种模式：
+独立程序 `scheme-rs-dap` 除了远程 TCP `--listen` 与本地 PID `--attach` 外，主要模式：
 
 - **交互式终端调试器**（`scheme-rs-dap program.scm`）：常见命令
   （`break LINE|NAME`、`tbreak`、`until`、`dprintf` 日志点、`condition`、
@@ -118,12 +119,14 @@ make dap                                   # DAP 适配器（stdio，release）
   等待客户端连接，客户端发送 `attach`（可带 `stopOnEntry`）后设置断点并
   `configurationDone`；不带程序时由远程 `launch` 请求提供程序。客户端直接
   连接 TCP 服务端（例如 nvim-dap `type = "server"`、`request = "attach"`）。
-  本地 PID attach：Unix 上每个 `scheme-rs program.scm` 进程默认启动以 PID 命名的
-  attach 端点（`$TMPDIR/scheme-rs-attach-<pid>.sock`，权限 0600；可用
-  `SCHEME_RS_NO_ATTACH=1` 关闭）。`scheme-rs-dap --attach PID` 把 stdio DAP
-  客户端桥接到该端点（类似 GDB `attach PID` / `rdbg --attach`）。attach 后在
-  下一个安全点暂停，断点/查看立即可用；DAP `disconnect` 只 detach，目标进程
-  继续运行。每个进程一次 attach 会话；REPL 暂不支持 attach。
+  本地 PID attach：Unix 上每个 `scheme-rs program.scm` 进程创建以 PID 命名的
+  attach 端点（`$XDG_RUNTIME_DIR/scheme-rs-attach-<pid>.sock`，未设置时为
+  `$TMPDIR/scheme-rs-<uid>/scheme-rs-attach-<pid>.sock`，目录 0700、socket
+  0600；可用 `SCHEME_RS_NO_ATTACH=1` 关闭）。客户端连接前不安装任何求值 hook。
+  `scheme-rs-dap --attach PID` 把 stdio DAP 客户端桥接到该端点（类似 GDB
+  `attach PID` / `rdbg --attach`）。attach 后在下一条带源码位置的求值处创建
+  会话并暂停（reason=pause），预置断点随即生效；DAP `disconnect` 只 detach，
+  目标进程继续运行。每个进程一次 attach 会话；REPL 暂不支持 attach。
 
 Lisp 系调试器调研与完整设计见 [docs/dap-debugger.md](docs/dap-debugger.md)。
 

@@ -575,6 +575,7 @@ name = "scheme-rs"
 version = "0.2.1"
 dependencies = [
  "criterion",
+ "libc",
  "num-bigint",
  "num-integer",
  "num-rational",

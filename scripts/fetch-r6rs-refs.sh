@@ -14,12 +14,21 @@ html_base="https://r6rs.org/final/html"
 
 mkdir -p "$dest"
 
+if command -v sha256sum >/dev/null 2>&1; then
+  sha256() { sha256sum "$1" | awk '{print $1}'; }
+elif command -v shasum >/dev/null 2>&1; then
+  sha256() { shasum -a 256 "$1" | awk '{print $1}'; }
+else
+  echo "fetch-r6rs-refs: need sha256sum or shasum (Perl Digest::SHA)" >&2
+  exit 1
+fi
+
 fetch() {
   local url="$1" out="$2" want="$3"
   printf 'fetch %-24s' "$(basename "$out")"
   curl -fsSL "$url" -o "$out"
   local got
-  got="$(shasum -a 256 "$out" | awk '{print $1}')"
+  got="$(sha256 "$out")"
   if [ "$got" != "$want" ]; then
     printf ' SHA256 MISMATCH\n  want %s\n  got  %s\n' "$want" "$got" >&2
     exit 1

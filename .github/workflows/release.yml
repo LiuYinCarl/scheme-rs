@@ -56,7 +56,7 @@ jobs:
       - name: cargo build --release
         run: cargo build --release --locked
 
-      # 包布局：scheme-rs[-<target>]/ 下是可执行程序 + lib/ 标准库
+      # 包布局：scheme-rs[-<target>]/ 下是 scheme-rs + scheme-rs-dap + lib/ 标准库
       - name: package (tar.gz)
         if: runner.os != 'Windows'
         shell: bash
@@ -64,6 +64,7 @@ jobs:
           pkg="scheme-rs-${{ matrix.name }}"
           mkdir -p "$pkg/lib"
           cp "target/release/scheme-rs" "$pkg/"
+          cp "target/release/scheme-rs-dap" "$pkg/"
           cp src/libs/*.scm "$pkg/lib/"
           tar -czf "$pkg.tar.gz" "$pkg"
 
@@ -74,6 +75,7 @@ jobs:
           $pkg = "scheme-rs-${{ matrix.name }}"
           New-Item -ItemType Directory -Force -Path "$pkg/lib" | Out-Null
           Copy-Item "target/release/scheme-rs.exe" "$pkg/"
+          Copy-Item "target/release/scheme-rs-dap.exe" "$pkg/"
           Copy-Item "src/libs/*.scm" "$pkg/lib/"
           Compress-Archive -Path "$pkg" -DestinationPath "$pkg.zip"
 

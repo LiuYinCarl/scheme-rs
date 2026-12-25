@@ -14,24 +14,45 @@ fn main() -> ExitCode {
     let mut hint = true;
     let mut r6rs = false;
     let mut file: Option<String> = None;
+    let mut positional_only = false;
     for a in std::env::args().skip(1) {
-        match a.as_str() {
-            "--no-highlight" => highlight = false,
-            "--no-hint" => hint = false,
-            "--r6rs" => r6rs = true,
-            "-h" | "--help" => {
-                println!("Usage: scheme-rs [--no-highlight] [--no-hint] [--r6rs] [file.scm]");
-                println!("  --no-highlight  关闭 REPL 语法高亮（默认开启）");
-                println!("  --no-hint       关闭 REPL 实时错误提示（默认开启）");
-                println!("  --r6rs          以 R6RS 模式读取/求值（.sls/.r6rs 后缀自动启用）");
-                println!("  file.scm        执行文件；缺省进入 REPL");
-                return ExitCode::SUCCESS;
+        if !positional_only {
+            match a.as_str() {
+                "--no-highlight" => highlight = false,
+                "--no-hint" => hint = false,
+                "--r6rs" => r6rs = true,
+                "--" => {
+                    positional_only = true;
+                    continue;
+                }
+                "-h" | "--help" => {
+                    println!(
+                        "Usage: scheme-rs [--no-highlight] [--no-hint] [--r6rs] [--] [file.scm]"
+                    );
+                    println!("  --no-highlight  关闭 REPL 语法高亮（默认开启）");
+                    println!("  --no-hint       关闭 REPL 实时错误提示（默认开启）");
+                    println!("  --r6rs          以 R6RS 模式读取/求值（.sls/.r6rs 后缀自动启用）");
+                    println!("  --version       打印版本");
+                    println!("  --              结束选项解析（后续参数即使以 - 开头也按文件名）");
+                    println!("  file.scm        执行文件；缺省进入 REPL");
+                    return ExitCode::SUCCESS;
+                }
+                "-V" | "--version" => {
+                    println!("scheme-rs {}", env!("CARGO_PKG_VERSION"));
+                    return ExitCode::SUCCESS;
+                }
+                other if other.starts_with('-') && other != "-" => {
+                    eprintln!("scheme-rs: unknown option: {}", other);
+                    return ExitCode::from(2);
+                }
+                _ => {}
             }
-            _ if file.is_none() => file = Some(a),
-            other => {
-                eprintln!("scheme-rs: unknown argument: {}", other);
-                return ExitCode::from(2);
-            }
+        }
+        if file.is_none() {
+            file = Some(a);
+        } else {
+            eprintln!("scheme-rs: unexpected argument: {}", a);
+            return ExitCode::from(2);
         }
     }
     let dialect = if r6rs
@@ -88,6 +109,9 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
     // 与 REPL 同一层 panic 兜底：解释器内部 bug 降级为普通错误，非零退出
     match repl::catch_internal(|| eval::eval_program(forms, env)) {
         Ok(Ok(_)) => ExitCode::SUCCESS,
+        Ok(Err(e)) if scheme_rs::debug::parse_exit_error(&e).is_some() => {
+            ExitCode::from(scheme_rs::debug::parse_exit_error(&e).unwrap_or(0) as u8)
+        }
         Ok(Err(e)) | Err(e) => {
             eprintln!("Error: {}", scheme_rs::error::strip(&e));
             ExitCode::FAILURE

@@ -121,6 +121,9 @@ struct Reader<'a> {
     col: u32,
     file: Rc<str>,
     spans: Option<&'a mut SourceMap>,
+    /// Non-zero while reading quoted/syntax data or `#;`-discarded datums:
+    /// their inner objects must not enter the executable SourceMap.
+    suppress_spans: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -133,6 +136,7 @@ impl<'a> Reader<'a> {
             col: 1,
             file: Rc::from("<string>"),
             spans: None,
+            suppress_spans: 0,
         }
     }
 
@@ -150,6 +154,7 @@ impl<'a> Reader<'a> {
             col: 1,
             file,
             spans: Some(spans),
+            suppress_spans: 0,
         }
     }
 
@@ -171,6 +176,9 @@ impl<'a> Reader<'a> {
 
     /// Record a span for a freshly read heap object (lists/vectors).
     fn record_span(&mut self, v: &Value, start: SourcePos) {
+        if self.suppress_spans > 0 {
+            return;
+        }
         if let Some(spans) = self.spans.as_deref_mut() {
             let span = SourceSpan {
                 file: self.file.clone(),
@@ -181,6 +189,13 @@ impl<'a> Reader<'a> {
             };
             spans.insert(v, span);
         }
+    }
+
+    fn read_without_spans(&mut self) -> ReadResult<Value> {
+        self.suppress_spans += 1;
+        let r = self.read_datum();
+        self.suppress_spans -= 1;
+        r
     }
 
     fn r6rs(&self) -> bool {
@@ -258,7 +273,7 @@ impl<'a> Reader<'a> {
                         self.next();
                         // Discard the commented datum (which may itself
                         // contain comments); R6RS 4.2.3.
-                        self.read_datum()?;
+                        self.read_without_spans()?;
                     }
                     _ => return Ok(()),
                 },
@@ -304,7 +319,7 @@ impl<'a> Reader<'a> {
             ')' => err("unexpected )"),
             ']' if self.r6rs() => err("unexpected ]"),
             '\'' => {
-                let inner = self.read_datum()?;
+                let inner = self.read_without_spans()?;
                 let v = list_from_vec(vec![Value::sym("quote"), inner]);
                 self.record_span(&v, start);
                 Ok(v)
@@ -550,13 +565,13 @@ impl<'a> Reader<'a> {
             // R6RS syntax quoting: #'x => (syntax x), #`x => (quasisyntax x),
             // #,x => (unsyntax x), #,@x => (unsyntax-splicing x).
             Some('\'') if self.r6rs() => {
-                let inner = self.read_datum()?;
+                let inner = self.read_without_spans()?;
                 let v = list_from_vec(vec![Value::sym("syntax"), inner]);
                 self.record_span(&v, start);
                 Ok(v)
             }
             Some('`') if self.r6rs() => {
-                let inner = self.read_datum()?;
+                let inner = self.read_without_spans()?;
                 let v = list_from_vec(vec![Value::sym("quasisyntax"), inner]);
                 self.record_span(&v, start);
                 Ok(v)

@@ -19,8 +19,8 @@ use serde_json::{json, Value as Json};
 
 use crate::builtins;
 use crate::debug::{
-    self, Breakpoint, DebugFrontend, DebugSession, FunctionBreakpoint, ResumeAction, StopContext,
-    StopReason,
+    self, Breakpoint, ConfigMailbox, DebugConfigUpdate, DebugFrontend, DebugSession,
+    FunctionBreakpoint, ResumeAction, StopContext, StopReason,
 };
 use crate::dialect::Dialect;
 use crate::eval;
@@ -29,12 +29,56 @@ use crate::reader;
 // ---------------------------------------------------------------------------
 // Wire protocol framing
 
+const MAX_CONTENT_LENGTH: usize = 16 * 1024 * 1024;
+const MAX_HEADER_LINE: usize = 8 * 1024;
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+
+fn read_header_line<R: BufRead>(r: &mut R, limit: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    loop {
+        let (consumed, done) = {
+            let buf = r.fill_buf()?;
+            if buf.is_empty() {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "EOF in DAP header",
+                ));
+            }
+            if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                if line.len() + pos + 1 > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "DAP header line too long",
+                    ));
+                }
+                line.extend_from_slice(&buf[..=pos]);
+                (pos + 1, true)
+            } else {
+                if line.len() + buf.len() > limit {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "DAP header line too long",
+                    ));
+                }
+                line.extend_from_slice(buf);
+                (buf.len(), false)
+            }
+        };
+        r.consume(consumed);
+        if done {
+            return Ok(Some(line));
+        }
+    }
+}
+
 pub fn read_message<R: BufRead>(r: &mut R) -> io::Result<Option<Json>> {
     let mut content_length: Option<usize> = None;
+    let mut header_bytes = 0usize;
     loop {
-        let mut line = String::new();
-        let n = r.read_line(&mut line)?;
-        if n == 0 {
+        let Some(raw) = read_header_line(r, MAX_HEADER_LINE)? else {
             if content_length.is_none() {
                 return Ok(None);
             }
@@ -42,14 +86,32 @@ pub fn read_message<R: BufRead>(r: &mut R) -> io::Result<Option<Json>> {
                 io::ErrorKind::UnexpectedEof,
                 "EOF in DAP header",
             ));
+        };
+        header_bytes = header_bytes.saturating_add(raw.len());
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "DAP headers too large",
+            ));
         }
+        let line =
+            String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
         }
         if let Some((name, value)) = trimmed.split_once(':') {
             if name.eq_ignore_ascii_case("Content-Length") {
-                content_length = value.trim().parse::<usize>().ok();
+                let parsed = value.trim().parse::<usize>().map_err(|_| {
+                    io::Error::new(io::ErrorKind::InvalidData, "bad Content-Length")
+                })?;
+                if parsed > MAX_CONTENT_LENGTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Content-Length too large",
+                    ));
+                }
+                content_length = Some(parsed);
             }
         }
     }
@@ -120,11 +182,6 @@ pub(crate) enum InspectRequest {
         reference: i32,
         name: String,
         value: String,
-    },
-    UpdateConfig {
-        breakpoints: Vec<Breakpoint>,
-        function_breakpoints: Vec<FunctionBreakpoint>,
-        filters: Option<Vec<String>>,
     },
     Completions {
         prefix: String,
@@ -322,18 +379,6 @@ fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String
                 "variablesReference": v.variables_reference
             }))
         }
-        InspectRequest::UpdateConfig {
-            breakpoints,
-            function_breakpoints,
-            filters,
-        } => {
-            if let Some(f) = filters {
-                ctx.session.set_exception_filters(f);
-            }
-            ctx.session.set_breakpoints(breakpoints);
-            ctx.session.set_function_breakpoints(function_breakpoints);
-            Ok(Json::Null)
-        }
         InspectRequest::Completions { prefix, frame_id } => {
             let targets: Vec<Json> = ctx
                 .completion_candidates(frame_id, &prefix)
@@ -361,6 +406,7 @@ struct WorkerConfig {
     cmd_rx: Receiver<WorkerCommand>,
     pause: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
+    mailbox: Arc<ConfigMailbox>,
 }
 
 fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
@@ -378,6 +424,7 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
             cmd_rx,
             pause,
             abort,
+            mailbox,
         } = cfg;
         let parsed = reader::read_program_with_spans(&content, default_dialect, &program);
         let (dialect, forms, spans) = match parsed {
@@ -437,6 +484,7 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
             abort,
         );
         session.set_function_breakpoints(function_breakpoints);
+        session.set_config_mailbox(mailbox);
         let session = StdRc::new(session);
         let result = debug::with_session(session, || {
             crate::repl::catch_internal(|| eval::eval_program(forms, &env))
@@ -454,6 +502,11 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
                 if debug::is_abort(&e) {
                     WorkerEvent::Terminated {
                         exit_code: 0,
+                        error: None,
+                    }
+                } else if let Some(code) = debug::parse_exit_error(&e) {
+                    WorkerEvent::Terminated {
+                        exit_code: i64::from(code),
                         error: None,
                     }
                 } else {
@@ -517,10 +570,10 @@ struct ServerState {
     cmd_tx: Option<Sender<WorkerCommand>>,
     pause: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
+    config_mailbox: Option<Arc<ConfigMailbox>>,
     stopped: bool,
     configured: bool,
     terminated: bool,
-    pending_sync: bool,
     last_exception: Option<String>,
     last_exception_mode: String,
     shutdown_after_terminate: bool,
@@ -561,10 +614,10 @@ impl ServerState {
             cmd_tx: None,
             pause: Arc::new(AtomicBool::new(false)),
             abort: Arc::new(AtomicBool::new(false)),
+            config_mailbox: None,
             stopped: false,
             configured: false,
             terminated: false,
-            pending_sync: false,
             last_exception: None,
             last_exception_mode: "unhandled".into(),
             shutdown_after_terminate: false,
@@ -599,6 +652,7 @@ impl ServerState {
         pause: Arc<AtomicBool>,
         abort: Arc<AtomicBool>,
         active: Arc<AtomicBool>,
+        mailbox: Arc<ConfigMailbox>,
     ) -> ServerState {
         let mut state = ServerState::new(
             tx,
@@ -612,6 +666,7 @@ impl ServerState {
         state.pause = pause;
         state.abort = abort;
         state.attach_active = Some(active);
+        state.config_mailbox = Some(mailbox);
         state
     }
 
@@ -735,6 +790,7 @@ impl ServerState {
         let worker_id = self.next_worker_id;
         let pause = Arc::new(AtomicBool::new(false));
         let abort = Arc::new(AtomicBool::new(false));
+        let mailbox = ConfigMailbox::new();
         let cfg = WorkerConfig {
             worker_id,
             program,
@@ -748,16 +804,17 @@ impl ServerState {
             cmd_rx,
             pause: pause.clone(),
             abort: abort.clone(),
+            mailbox: mailbox.clone(),
         };
         self.worker_id = worker_id;
         self.pause = pause;
         self.abort = abort;
+        self.config_mailbox = Some(mailbox);
         self.cmd_tx = Some(cmd_tx);
         self.worker = Some(spawn_worker(cfg));
         self.configured = true;
         self.stopped = false;
         self.terminated = false;
-        self.pending_sync = false;
         self.last_exception = None;
         self.last_exception_mode = "unhandled".into();
         Ok(worker_id)
@@ -812,31 +869,14 @@ impl ServerState {
     }
 
     fn sync_worker_config(&mut self) {
-        let breakpoints = self.engine_breakpoints();
-        let function_breakpoints = self.engine_function_breakpoints();
-        let filters = self.exception_filters.clone();
-        if !self.stopped {
-            self.pending_sync = true;
-            return;
-        }
-        let Some(cmd_tx) = self.cmd_tx.clone() else {
-            return;
+        let update = DebugConfigUpdate {
+            breakpoints: self.engine_breakpoints(),
+            function_breakpoints: self.engine_function_breakpoints(),
+            filters: self.exception_filters.clone(),
         };
-        let (rtx, rrx) = mpsc::channel();
-        if cmd_tx
-            .send(WorkerCommand::Inspect {
-                request: InspectRequest::UpdateConfig {
-                    breakpoints,
-                    function_breakpoints,
-                    filters: Some(filters),
-                },
-                reply: rtx,
-            })
-            .is_ok()
-        {
-            let _ = rrx.recv();
+        if let Some(mailbox) = &self.config_mailbox {
+            mailbox.publish(update);
         }
-        self.pending_sync = false;
     }
 
     fn abort_worker(&mut self) {
@@ -999,10 +1039,9 @@ fn handle_client(state: &mut ServerState, msg: Json) {
                 return;
             }
             if state.attached {
-                // Arm the passive live session and stop at the next safe
-                // point (GDB-style attach). Breakpoints configured before
-                // configurationDone are pushed in the first stopped event.
-                state.pending_sync = true;
+                // Publish breakpoints/filters to the passive live session,
+                // arm it, and stop at the next safe point (GDB-style attach).
+                state.sync_worker_config();
                 state.pause.store(true, Ordering::SeqCst);
                 if let Some(flag) = &state.attach_active {
                     flag.store(true, Ordering::SeqCst);
@@ -1232,7 +1271,13 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             let col = args
                 .get("column")
                 .and_then(Json::as_u64)
-                .map(|c| c.saturating_sub(1) as usize)
+                .map(|c| {
+                    if state.one_based_columns {
+                        c.saturating_sub(1) as usize
+                    } else {
+                        c as usize
+                    }
+                })
                 .unwrap_or_else(|| text.chars().count());
             let upto: String = text.chars().take(col).collect();
             let start = upto
@@ -1377,10 +1422,6 @@ fn handle_worker_event(state: &mut ServerState, msg: WorkerMessage) {
             hit_ids,
             description,
         } => {
-            if state.pending_sync {
-                state.stopped = true;
-                state.sync_worker_config();
-            }
             state.stopped = true;
             if reason == "exception" {
                 state.last_exception = description.clone();
@@ -1502,6 +1543,7 @@ pub(crate) fn run_attached_io<R, W>(
     active: Arc<AtomicBool>,
     pause: Arc<AtomicBool>,
     abort: Arc<AtomicBool>,
+    mailbox: Arc<ConfigMailbox>,
 ) -> i32
 where
     R: BufRead + Send + 'static,
@@ -1538,6 +1580,7 @@ where
         pause,
         abort,
         active,
+        mailbox,
     );
     while let Ok(ev) = rx.recv() {
         match ev {
@@ -1570,6 +1613,22 @@ mod tests {
         let mut reader = BufReader::new(text.as_bytes());
         let got = read_message(&mut reader).unwrap().unwrap();
         assert_eq!(got, msg);
+    }
+
+    #[test]
+    fn framing_rejects_oversized_frames_and_headers() {
+        let mut huge_header = vec![b'X'; 9000];
+        huge_header.extend_from_slice(b"\r\n\r\n");
+        let mut r = BufReader::new(&huge_header[..]);
+        assert!(read_message(&mut r).is_err());
+
+        let bad = b"Content-Length: 18446744073709551615\r\n\r\n";
+        let mut r = BufReader::new(&bad[..]);
+        assert!(read_message(&mut r).is_err());
+
+        let bad = b"Content-Length: 999999999999\r\n\r\n";
+        let mut r = BufReader::new(&bad[..]);
+        assert!(read_message(&mut r).is_err());
     }
 
     #[test]

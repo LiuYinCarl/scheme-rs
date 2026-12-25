@@ -263,6 +263,15 @@ fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
 }
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    use crate::builtins::arity;
+    match name {
+        "%%make-rtd" | "make-record-type-descriptor" => arity(name, args, 6)?,
+        "%%rtd-set-cd!" | "%%record-is-a?" | "record-field-mutable?" => arity(name, args, 2)?,
+        "%%make-cd" | "%%record-extend!" | "%%record-ref" => arity(name, args, 3)?,
+        "%%record-make" => arity(name, args, 2)?,
+        "%%record-set!" => arity(name, args, 4)?,
+        _ => arity(name, args, 1)?,
+    }
     match name {
         "%%make-rtd" | "make-record-type-descriptor" => make_rtd(name, args),
         "%%rtd?" | "record-type-descriptor?" => {
@@ -606,8 +615,17 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
                 }
                 protocol = Some(parts[1].clone());
             }
-            "sealed" => sealed = want_bool("define-record-type", &parts[1])?,
-            "opaque" => opaque = want_bool("define-record-type", &parts[1])?,
+            "sealed" | "opaque" => {
+                if parts.len() != 2 {
+                    return Err(format!("define-record-type: bad {} clause", key));
+                }
+                let b = want_bool("define-record-type", &parts[1])?;
+                if key == "sealed" {
+                    sealed = b;
+                } else {
+                    opaque = b;
+                }
+            }
             "nongenerative" => {
                 nongenerative = Some(match parts.get(1) {
                     Some(Value::Symbol(s)) => Some(*s),

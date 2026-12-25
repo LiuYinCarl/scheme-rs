@@ -44,6 +44,7 @@ pub fn set_handler_stack(env: &Rc<Env>, v: Value) {
 }
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    crate::builtins::arity(name, args, 1)?;
     match name {
         "%%make-compound-condition" => {
             let simples = crate::value::proper_list(&args[0])

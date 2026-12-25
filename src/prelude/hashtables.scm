@@ -12,13 +12,18 @@
 (define-record-type (%%custom-ht %%make-custom-ht %%custom-ht?)
   (fields (immutable hash %%custom-ht-hash)
           (immutable equiv %%custom-ht-equiv)
-          (mutable entries %%custom-ht-entries %%custom-ht-entries-set!)))
+          (mutable entries %%custom-ht-entries %%custom-ht-entries-set!)
+          (mutable mutable? %%custom-ht-mutable? %%custom-ht-mutable-set!)))
+
+(define (%%custom-check-mutable who ht)
+  (if (not (%%custom-ht-mutable? ht))
+      (error (string-append who ": hashtable is immutable"))))
 
 (define (make-hashtable hash equiv . k)
   (cond ((eq? equiv eq?) (make-eq-hashtable))
         ((eq? equiv eqv?) (make-eqv-hashtable))
         ((eq? equiv equal?) (make-equal-hashtable))
-        (else (%%make-custom-ht hash equiv '()))))
+        (else (%%make-custom-ht hash equiv '() #t))))
 
 (define (hashtable? obj)
   (or (%%native-hashtable? obj) (%%custom-ht? obj)))
@@ -37,23 +42,27 @@
 (define (hashtable-set! ht key obj)
   (if (%%native-hashtable? ht)
       (%%hashtable-set! ht key obj)
-      (let ((e (%%custom-assoc (%%custom-ht-entries ht) (%%custom-ht-equiv ht) key)))
-        (if e
-            (begin (set-cdr! e obj) (if #f #f))
-            (%%custom-ht-entries-set!
-             ht
-             (cons (cons key obj) (%%custom-ht-entries ht)))))))
+      (begin
+        (%%custom-check-mutable "hashtable-set!" ht)
+        (let ((e (%%custom-assoc (%%custom-ht-entries ht) (%%custom-ht-equiv ht) key)))
+          (if e
+              (begin (set-cdr! e obj) (if #f #f))
+              (%%custom-ht-entries-set!
+               ht
+               (cons (cons key obj) (%%custom-ht-entries ht))))))))
 
 (define (hashtable-delete! ht key)
   (if (%%native-hashtable? ht)
       (%%hashtable-delete! ht key)
-      (let ((equiv (%%custom-ht-equiv ht)))
-        (%%custom-ht-entries-set!
-         ht
-         (let loop ((es (%%custom-ht-entries ht)))
-           (cond ((null? es) '())
-                 ((equiv key (car (car es))) (cdr es))
-                 (else (cons (car es) (loop (cdr es))))))))))
+      (begin
+        (%%custom-check-mutable "hashtable-delete!" ht)
+        (let ((equiv (%%custom-ht-equiv ht)))
+          (%%custom-ht-entries-set!
+           ht
+           (let loop ((es (%%custom-ht-entries ht)))
+             (cond ((null? es) '())
+                   ((equiv key (car (car es))) (cdr es))
+                   (else (cons (car es) (loop (cdr es)))))))))))
 
 (define (hashtable-contains? ht key)
   (if (%%native-hashtable? ht)
@@ -84,19 +93,31 @@
 (define (hashtable-copy ht . rest)
   (if (%%native-hashtable? ht)
       (apply %%hashtable-copy ht rest)
-      (%%make-custom-ht (%%custom-ht-hash ht)
-                        (%%custom-ht-equiv ht)
-                        (%%custom-ht-entries ht))))
+      (let ((mutable (if (pair? rest) (car rest) #f)))
+        (if (not (boolean? mutable))
+            (error "hashtable-copy: expected a boolean"))
+        (if (and (pair? rest) (pair? (cdr rest)))
+            (error "hashtable-copy: expected 1 to 2 args"))
+        (%%make-custom-ht
+         (%%custom-ht-hash ht)
+         (%%custom-ht-equiv ht)
+         (map (lambda (p) (cons (car p) (cdr p)))
+              (%%custom-ht-entries ht))
+         mutable))))
 
 (define (hashtable-clear! ht . rest)
   (if (%%native-hashtable? ht)
       (apply %%hashtable-clear! ht rest)
-      (%%custom-ht-entries-set! ht '())))
+      (begin
+        (if (pair? rest)
+            (error "hashtable-clear!: expected 1 arg"))
+        (%%custom-check-mutable "hashtable-clear!" ht)
+        (%%custom-ht-entries-set! ht '()))))
 
 (define (hashtable-mutable? ht)
   (if (%%native-hashtable? ht)
       (%%hashtable-mutable? ht)
-      #t))
+      (%%custom-ht-mutable? ht)))
 
 (define (hashtable-equivalence-function ht)
   (if (%%native-hashtable? ht)
