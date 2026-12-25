@@ -47,7 +47,7 @@ asciinema + agg; see `scripts/demos/*.demo`). How to re-record or add demos:
 | SISC R5RS pitfalls (`tests/scm/r5rs_pitfall.scm`) | **22/22** (the trickiest cases: letrec+call/cc, multi-shot continuations, hygienic macros, TCO, etc.) |
 | R5RS report examples extraction suite (`tests/scm/r5rs-examples.scm`) | **253/253** |
 | Real programs (`tests/scm/programs/`: 11 Gabriel benchmarks + SICP mceval/amb/regmach + Schelog) | **15/15 pass**, including nboyer hitting exactly **95024 rewrites**, the SICP chapter-5 compiler, and an embedded Prolog |
-| Rust unit + integration tests | **435** (`cargo test -- --list`; includes R5RS/R6RS suites, real programs, debugger and regression suites; single entry point `scripts/test.sh`) |
+| Rust unit + integration tests | **447** (`cargo test -- --list`; includes R5RS/R6RS suites, real programs, debugger and regression suites; single entry point `scripts/test.sh`) |
 | Line coverage (cargo-llvm-cov) | CI gate: **70** lines (current value reported in the coverage artifact) |
 | CI | fmt / clippy / test (**Ubuntu + macOS**) / coverage / bench all green |
 

@@ -26,7 +26,6 @@ use crate::value::{
 };
 
 thread_local! {
-    static GLOBAL_ENV: RefCell<Option<Rc<Env>>> = const { RefCell::new(None) };
     /// random 的 xorshift64* 状态（扩展功能，见 docs/extensions.md）
     static RNG_STATE: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) };
     /// runtime 的计时起点（首次调用时初始化）
@@ -37,8 +36,14 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-pub fn global_env() -> Rc<Env> {
-    GLOBAL_ENV.with(|g| g.borrow().clone().expect("global env not initialized"))
+/// Standard root environment of the current evaluation Machine. Used by
+/// builtins that need the interaction/global environment (`load`, `require`,
+/// `read` dialect, `environment`, trace lookup, ...).
+fn evaluator_env(m: &Machine) -> Result<Rc<Env>, String> {
+    let root = m
+        .root_env()
+        .ok_or_else(|| "internal error: evaluator has no root environment".to_string())?;
+    Ok(root.standard_root().unwrap_or(root))
 }
 
 /// xorshift64*：无依赖的小 PRNG，(random-seed n) 可复现。
@@ -470,11 +475,10 @@ pub fn standard_env_with(dialect: Dialect) -> Rc<Env> {
     for name in crate::syntax_case::NAMES {
         env.define(intern(name), Value::Primitive(name));
     }
-    // Install the environment as the global one *before* evaluating the
-    // embedded Scheme prelude: error routing reaches for it.
-    GLOBAL_ENV.with(|g| *g.borrow_mut() = Some(env.clone()));
+    // Mark the root before evaluating the embedded Scheme prelude so that
+    // derived forms/helpers thread their standard environment explicitly.
+    env.mark_standard_root();
     crate::records::reset();
-    crate::library::clear_standard_bindings();
     crate::prelude::install(&env);
     crate::library::install_standard_libraries(&env);
     env
@@ -2002,7 +2006,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
         "scheme-report-environment" | "null-environment" => {
             // R5RS 要求带版本号参数；返回完整交互环境是文档已承认的偏差
             arity(name, &args, 1)?;
-            ret(Value::Env(global_env()))
+            ret(Value::Env(evaluator_env(m)?))
         }
         "environment" => {
             // (rnrs eval) `environment`: the arguments are import specifiers.
@@ -2017,11 +2021,11 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     "environment: expected a list of import specifiers".to_string(),
                 ));
             }
-            ret(Value::Env(global_env()))
+            ret(Value::Env(evaluator_env(m)?))
         }
         "interaction-environment" => {
             arity(name, &args, 0)?;
-            ret(Value::Env(global_env()))
+            ret(Value::Env(evaluator_env(m)?))
         }
 
         // ---- io
@@ -2074,7 +2078,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 return Err("read: port is closed".into());
             }
             let mut src = PortSource(p);
-            let opts = reader::ReadOptions::for_dialect(global_env().dialect());
+            let opts = reader::ReadOptions::for_dialect(evaluator_env(m)?.dialect());
             match reader::read_datum_with(&mut src, opts) {
                 Ok(v) => ret(v),
                 Err(reader::ReadError::Eof) => ret(Value::Eof),
@@ -2095,7 +2099,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                 return Err("get-datum: port is closed".into());
             }
             let mut src = PortSource(p);
-            let opts = reader::ReadOptions::for_dialect(global_env().dialect());
+            let opts = reader::ReadOptions::for_dialect(evaluator_env(m)?.dialect());
             match reader::read_datum_with(&mut src, opts) {
                 Ok(v) => ret(v),
                 Err(reader::ReadError::Eof) => ret(Value::Eof),
@@ -2207,7 +2211,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             let path = s.borrow().clone();
             let content =
                 std::fs::read_to_string(&path).map_err(|e| format!("load: {}: {}", path, e))?;
-            let env = global_env();
+            let env = evaluator_env(m)?;
             let (dialect, forms) =
                 reader::read_program(&content, env.dialect()).map_err(|e| match e {
                     reader::ReadError::Eof => "load: unexpected end of input".to_string(),
@@ -2872,7 +2876,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     Value::sym("%%bytevector-port-extract"),
                     Value::Port(p.clone()),
                 ])]),
-                global_env(),
+                evaluator_env(m)?,
             )));
             ret(Value::Values(Rc::new(vec![Value::Port(p), extract])))
         }
@@ -3145,7 +3149,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
                     Value::sym("%%string-port-extract"),
                     Value::Port(p.clone()),
                 ])]),
-                global_env(),
+                evaluator_env(m)?,
             )));
             ret(Value::Values(Rc::new(vec![Value::Port(p), extract])))
         }
@@ -3304,7 +3308,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             if module.contains('/') || module.contains('\\') || module.contains("..") {
                 return Err(format!("require: invalid module name: {}", module));
             }
-            let env = global_env();
+            let env = evaluator_env(m)?;
             // 记忆化：本环境已加载过的模块直接跳过，不重复求值文件
             if LOADED_MODULES.with(|l| {
                 l.borrow()
@@ -3350,7 +3354,7 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             for a in &args {
                 let (proc, label) = match a {
                     Value::Symbol(s) => {
-                        let v = lookup_var(&global_env(), *s)
+                        let v = lookup_var(&evaluator_env(m)?, *s)
                             .map(|loc| loc.borrow().clone())
                             .ok_or_else(|| crate::value::unbound_msg(*s))?;
                         (v, sym_str(*s))
@@ -3379,7 +3383,8 @@ pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, 
             ret(crate::conditions::dispatch(other, &args)?)
         }
         other if crate::syntax_case::is_primitive(other) => {
-            ret(crate::syntax_case::dispatch(other, &args)?)
+            let env = evaluator_env(m)?;
+            ret(crate::syntax_case::dispatch_with_env(other, &args, &env)?)
         }
         other if is_bytevector_primitive(other) => ret(bytevector_dispatch(other, &args)?),
         other => cxr_dispatch(other, &args),

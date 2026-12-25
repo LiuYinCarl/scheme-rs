@@ -30,7 +30,7 @@ use crate::debug::{
     StopReason,
 };
 use crate::dialect::Dialect;
-use crate::env::{resolve, Env, Meaning, KEYWORDS};
+use crate::env::{Env, KEYWORDS};
 use crate::eval::{self, ContObj};
 use crate::printer::{pretty_to_string, write_to_string};
 use crate::reader;
@@ -366,18 +366,25 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
         None => (trimmed, ""),
     };
     let cmd = word.strip_prefix(':').unwrap_or(word).to_ascii_lowercase();
-    match cmd.as_str() {
-        "h" | "help" | "?" => Ok(DebugCommand::Help(if rest.is_empty() {
+    // Resolve aliases through the single command table; parser arms below
+    // only handle canonical names.
+    let canonical = COMMANDS
+        .iter()
+        .find(|c| c.names().any(|n| n == cmd))
+        .map(|c| c.name)
+        .unwrap_or(cmd.as_str());
+    match canonical {
+        "help" => Ok(DebugCommand::Help(if rest.is_empty() {
             None
         } else {
             Some(rest.to_ascii_lowercase())
         })),
-        "c" | "continue" => Ok(DebugCommand::Continue),
-        "n" | "next" => Ok(DebugCommand::Next),
-        "s" | "step" => Ok(DebugCommand::StepIn),
-        "sx" | "step-expr" => Ok(DebugCommand::StepExpr),
-        "o" | "finish" => Ok(DebugCommand::Finish),
-        "adv" | "until" => {
+        "continue" => Ok(DebugCommand::Continue),
+        "next" => Ok(DebugCommand::Next),
+        "step" => Ok(DebugCommand::StepIn),
+        "step-expr" => Ok(DebugCommand::StepExpr),
+        "finish" => Ok(DebugCommand::Finish),
+        "until" => {
             if rest.is_empty() {
                 Ok(DebugCommand::Until(None))
             } else {
@@ -387,9 +394,9 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::Until(Some(line_no)))
             }
         }
-        "u" | "up" => Ok(DebugCommand::Up),
-        "dn" | "down" => Ok(DebugCommand::Down),
-        "b" | "break" => {
+        "up" => Ok(DebugCommand::Up),
+        "down" => Ok(DebugCommand::Down),
+        "break" => {
             let (target, condition) = parse_break_target("break", rest)?;
             if target.starts_with(|c: char| c.is_ascii_digit()) {
                 let line_no = parse_line_no("break", &target)?;
@@ -404,7 +411,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 })
             }
         }
-        "tb" | "tbreak" => {
+        "tbreak" => {
             let (target, condition) = parse_break_target("tbreak", rest)?;
             let line_no = parse_line_no("tbreak", &target)?;
             Ok(DebugCommand::TBreak {
@@ -412,7 +419,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 condition,
             })
         }
-        "cond" | "condition" => {
+        "condition" => {
             if rest.is_empty() {
                 return Err("condition: expected ID [EXPR]".into());
             }
@@ -432,7 +439,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 },
             })
         }
-        "ig" | "ignore" => {
+        "ignore" => {
             if rest.is_empty() {
                 return Err("ignore: expected ID [COUNT]".into());
             }
@@ -452,19 +459,19 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
             };
             Ok(DebugCommand::Ignore { id, count })
         }
-        "en" | "enable" => {
+        "enable" => {
             let id: i64 = rest
                 .parse()
                 .map_err(|_| format!("enable: invalid breakpoint id: {}", rest))?;
             Ok(DebugCommand::Enable(id))
         }
-        "dis" | "disable" => {
+        "disable" => {
             let id: i64 = rest
                 .parse()
                 .map_err(|_| format!("disable: invalid breakpoint id: {}", rest))?;
             Ok(DebugCommand::Disable(id))
         }
-        "dp" | "dprintf" => {
+        "dprintf" => {
             if rest.is_empty() {
                 return Err("dprintf: expected LINE FMT".into());
             }
@@ -486,7 +493,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 format: fmt.to_string(),
             })
         }
-        "d" | "delete" => Ok(DebugCommand::Delete(if rest.is_empty() {
+        "delete" => Ok(DebugCommand::Delete(if rest.is_empty() {
             None
         } else {
             Some(rest.to_string())
@@ -528,7 +535,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 value: value.to_string(),
             })
         }
-        "i" | "info" => {
+        "info" => {
             let sub = rest.to_ascii_lowercase();
             match sub.as_str() {
                 "" | "break" | "b" | "breakpoints" | "breakpoint" => {
@@ -542,56 +549,56 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 _ => Err(format!("info: unknown topic: {}", rest)),
             }
         }
-        "bt" | "backtrace" => Ok(DebugCommand::Backtrace),
-        "f" | "frame" => {
+        "backtrace" => Ok(DebugCommand::Backtrace),
+        "frame" => {
             let n: usize = rest
                 .parse()
                 .map_err(|_| format!("frame: expected a frame number, got: {}", rest))?;
             Ok(DebugCommand::Frame(n))
         }
-        "lo" | "ls" | "locals" => Ok(DebugCommand::Locals),
-        "g" | "globals" => Ok(DebugCommand::Globals),
-        "p" | "print" => {
+        "locals" => Ok(DebugCommand::Locals),
+        "globals" => Ok(DebugCommand::Globals),
+        "print" => {
             if rest.is_empty() {
                 Err("print: expected an expression".into())
             } else {
                 Ok(DebugCommand::Print(rest.to_string()))
             }
         }
-        "pp" | "pretty-print" => {
+        "pp" => {
             if rest.is_empty() {
                 Err("pp: expected an expression".into())
             } else {
                 Ok(DebugCommand::PrettyPrint(rest.to_string()))
             }
         }
-        "e" | "eval" => {
+        "eval" => {
             if rest.is_empty() {
                 Err("eval: expected an expression".into())
             } else {
                 Ok(DebugCommand::Eval(rest.to_string()))
             }
         }
-        "ex" | "expand" => Ok(DebugCommand::Expand(if rest.is_empty() {
+        "expand" => Ok(DebugCommand::Expand(if rest.is_empty() {
             None
         } else {
             Some(rest.to_string())
         })),
-        "ins" | "inspect" => {
+        "inspect" => {
             if rest.is_empty() {
                 Err("inspect: expected an expression".into())
             } else {
                 Ok(DebugCommand::Inspect(rest.to_string()))
             }
         }
-        "disp" | "display" => {
+        "display" => {
             if rest.is_empty() {
                 Err("display: expected an expression".into())
             } else {
                 Ok(DebugCommand::Display(rest.to_string()))
             }
         }
-        "undisp" | "undisplay" => {
+        "undisplay" => {
             if rest.is_empty() {
                 Ok(DebugCommand::Undisplay(None))
             } else {
@@ -601,7 +608,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::Undisplay(Some(id)))
             }
         }
-        "l" | "li" | "list" => {
+        "list" => {
             if rest.is_empty() {
                 Ok(DebugCommand::List(None))
             } else if rest == "-" || rest == "prev" {
@@ -613,7 +620,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::List(Some(line_no)))
             }
         }
-        "ll" | "longlist" => {
+        "longlist" => {
             if rest.is_empty() {
                 Ok(DebugCommand::LongList(None))
             } else {
@@ -621,10 +628,10 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 Ok(DebugCommand::LongList(Some(line_no)))
             }
         }
-        "w" | "where" => Ok(DebugCommand::Where),
-        "wind" | "winds" => Ok(DebugCommand::Winds),
-        "r" | "run" => Ok(DebugCommand::Run),
-        "q" | "quit" => Ok(DebugCommand::Quit),
+        "where" => Ok(DebugCommand::Where),
+        "winds" => Ok(DebugCommand::Winds),
+        "run" => Ok(DebugCommand::Run),
+        "quit" => Ok(DebugCommand::Quit),
         _ => Ok(DebugCommand::Expr(trimmed.to_string())),
     }
 }
@@ -805,106 +812,23 @@ pub fn completions_for(line: &str, pos: usize, env: Option<&Rc<Env>>) -> (usize,
     (start, out)
 }
 
-fn hl_paint(out: &mut String, code: &str, s: &str) {
-    out.push_str("\x1b[");
-    out.push_str(code);
-    out.push('m');
-    out.push_str(s);
-    out.push_str("\x1b[0m");
-}
-
-fn highlight_debug_line(line: &str, env: Option<&Rc<Env>>) -> String {
+fn highlight_debug_line(line: &str, env: Option<&Rc<Env>>, dialect: Dialect) -> String {
     let trimmed = line.trim_start();
-    let leading_len = line.len() - trimmed.len();
     if trimmed.is_empty() {
         return line.to_string();
     }
     let first = trimmed.split_whitespace().next().unwrap_or("");
     if is_command_name(first.strip_prefix(':').unwrap_or(first)) || trimmed.starts_with(':') {
+        let leading_len = line.len() - trimmed.len();
         let mut out = String::new();
         out.push_str(&line[..leading_len]);
         // Paint only the command word cyan; leave arguments plain.
         let word_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
-        hl_paint(&mut out, "1;36", &trimmed[..word_end]);
+        crate::highlight::paint(&mut out, "1;36", &trimmed[..word_end]);
         out.push_str(&trimmed[word_end..]);
         return out;
     }
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            ';' => {
-                let rest: String = chars[i..].iter().collect();
-                hl_paint(&mut out, "90", &rest);
-                break;
-            }
-            '"' => {
-                let start = i;
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                if i < chars.len() {
-                    i += 1;
-                }
-                let s: String = chars[start..i.min(chars.len())].iter().collect();
-                hl_paint(&mut out, "32", &s);
-            }
-            '(' | ')' => {
-                hl_paint(&mut out, "90", &c.to_string());
-                i += 1;
-            }
-            '\'' | '`' | ',' => {
-                hl_paint(&mut out, "35", &c.to_string());
-                i += 1;
-            }
-            c if c.is_whitespace() => {
-                out.push(c);
-                i += 1;
-            }
-            _ => {
-                let start = i;
-                while i < chars.len()
-                    && !chars[i].is_whitespace()
-                    && !matches!(chars[i], '(' | ')' | ';' | '"' | '\'' | '`' | ',')
-                {
-                    i += 1;
-                }
-                let tok: String = chars[start..i].iter().collect();
-                if crate::number::parse_number(&tok).is_some()
-                    || tok == "#t"
-                    || tok == "#f"
-                    || tok.starts_with("#\\")
-                {
-                    hl_paint(&mut out, "33", &tok);
-                } else if let Some(env) = env {
-                    // Same convention as the scheme-rs REPL: keywords/macros
-                    // magenta, bound variables/procedures cyan, unbound plain.
-                    let folded = if env.dialect().folds_case() {
-                        tok.to_lowercase()
-                    } else {
-                        tok.clone()
-                    };
-                    let sym = crate::value::intern(&folded);
-                    match resolve(env, sym) {
-                        Meaning::Keyword(_) | Meaning::Macro(_) => hl_paint(&mut out, "35", &tok),
-                        Meaning::Var(_) => hl_paint(&mut out, "36", &tok),
-                        Meaning::Unbound => out.push_str(&tok),
-                    }
-                } else if KEYWORDS.contains(&tok.to_lowercase().as_str()) {
-                    hl_paint(&mut out, "35", &tok);
-                } else {
-                    out.push_str(&tok);
-                }
-            }
-        }
-    }
-    out
+    crate::highlight::highlight_scheme_line(line, env, dialect, &[])
 }
 
 fn history_file() -> Option<PathBuf> {
@@ -962,7 +886,7 @@ impl Highlighter for DebugHelper {
     fn highlight<'l>(&self, line: &'l str, _pos: usize) -> Cow<'l, str> {
         if self.highlight {
             let env = self.env.borrow().clone();
-            Cow::Owned(highlight_debug_line(line, env.as_ref()))
+            Cow::Owned(highlight_debug_line(line, env.as_ref(), self.dialect))
         } else {
             Cow::Borrowed(line)
         }
@@ -1256,7 +1180,7 @@ impl CliFrontend {
         if line > 0 {
             if let Some(text) = self.source_lines.get((line - 1) as usize) {
                 let shown = if self.colors.0 {
-                    highlight_debug_line(text, Some(&frame.env))
+                    highlight_debug_line(text, Some(&frame.env), frame.env.dialect())
                 } else {
                     text.to_string()
                 };
@@ -2085,7 +2009,11 @@ impl CliFrontend {
                 .unwrap_or("");
             let is_mark = marker == Some(n);
             let shown = if self.colors.0 {
-                highlight_debug_line(text, env.as_ref())
+                highlight_debug_line(
+                    text,
+                    env.as_ref(),
+                    env.as_ref().map(|e| e.dialect()).unwrap_or(Dialect::R5rs),
+                )
             } else {
                 text.to_string()
             };
@@ -2683,6 +2611,20 @@ mod tests {
     }
 
     #[test]
+    fn every_table_command_and_alias_is_recognized() {
+        for spec in COMMANDS {
+            for name in spec.names() {
+                if let Ok(DebugCommand::Expr(_)) = parse_command(name) {
+                    panic!(
+                        "command table name/alias {:?} fell through to expression",
+                        name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn command_hints() {
         assert_eq!(
             hint_for_input("b").as_deref(),
@@ -2716,21 +2658,21 @@ mod tests {
 
     #[test]
     fn highlight_toggles() {
-        let s = highlight_debug_line("continue", None);
+        let s = highlight_debug_line("continue", None, Dialect::R5rs);
         assert!(s.contains("\x1b["));
-        let s = highlight_debug_line("(+ 1 2)", None);
+        let s = highlight_debug_line("(+ 1 2)", None, Dialect::R5rs);
         assert!(s.contains("1"));
         let env = builtins::standard_env_with(Dialect::R5rs);
         // Bound procedure `display` gets the REPL's cyan, special form
         // `lambda` magenta, and numbers yellow.
-        let s = highlight_debug_line("(display (lambda (x) 1))", Some(&env));
+        let s = highlight_debug_line("(display (lambda (x) 1))", Some(&env), Dialect::R5rs);
         assert!(s.contains("\x1b[36mdisplay\x1b[0m"), "s: {:?}", s);
         assert!(s.contains("\x1b[35mlambda\x1b[0m"), "s: {:?}", s);
         assert!(s.contains("\x1b[33m1\x1b[0m"), "s: {:?}", s);
         // Comments gray, strings green.
-        let s = highlight_debug_line("; hi", Some(&env));
+        let s = highlight_debug_line("; hi", Some(&env), Dialect::R5rs);
         assert!(s.contains("\x1b[90m; hi\x1b[0m"), "s: {:?}", s);
-        let s = highlight_debug_line("\"abc\"", Some(&env));
+        let s = highlight_debug_line("\"abc\"", Some(&env), Dialect::R5rs);
         assert!(s.contains("\x1b[32m\"abc\"\x1b[0m"), "s: {:?}", s);
     }
 

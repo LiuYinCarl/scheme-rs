@@ -282,3 +282,26 @@ fn all_delegated_dispatch_names_reject_wrong_arity_without_panicking() {
         }
     }
 }
+
+#[test]
+fn multiple_standard_environments_stay_isolated() {
+    // A second standard environment used to overwrite thread-local
+    // GLOBAL_ENV, breaking error handlers and reader dialect in the first.
+    let e1 = standard_env_with(Dialect::R5rs);
+    let e2 = standard_env_with(Dialect::R6rs);
+    let handler = "(with-exception-handler (lambda (e) 'caught) (lambda () (car 5)))";
+    assert_eq!(
+        write_to_string(&eval_str(handler, &e1).expect("e1 handler")),
+        "caught"
+    );
+    assert_eq!(
+        write_to_string(&eval_str(handler, &e2).expect("e2 handler")),
+        "caught"
+    );
+    // e1 remains R5RS: R6RS hex character syntax must not leak into its reader.
+    assert!(eval_str("(read (open-input-string \"#\\\\x41\"))", &e1).is_err());
+    assert_eq!(
+        write_to_string(&eval_str("(read (open-input-string \"#\\\\x41\"))", &e2).unwrap()),
+        "#\\A"
+    );
+}

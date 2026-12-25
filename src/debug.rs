@@ -108,7 +108,7 @@ fn suppressed() -> bool {
 
 /// Run `f` with debug hooks disabled (used for evaluate-in-frame, breakpoint
 /// conditions, etc. so inspection never triggers another stop).
-pub fn with_suppressed<T>(f: impl FnOnce() -> T) -> T {
+pub fn with_suppressed<T>(env: &Rc<Env>, f: impl FnOnce() -> T) -> T {
     struct Guard {
         env: Rc<Env>,
         saved_handlers: Option<Value>,
@@ -121,12 +121,11 @@ pub fn with_suppressed<T>(f: impl FnOnce() -> T) -> T {
             SUPPRESS.with(|c| c.set(c.get().saturating_sub(1)));
         }
     }
-    let env = crate::builtins::global_env();
-    let saved = crate::conditions::handler_stack(&env);
-    crate::conditions::set_handler_stack(&env, Value::Nil);
+    let saved = crate::conditions::handler_stack(env);
+    crate::conditions::set_handler_stack(env, Value::Nil);
     SUPPRESS.with(|c| c.set(c.get() + 1));
     let _g = Guard {
-        env,
+        env: env.clone(),
         saved_handlers: Some(saved),
     };
     f()
@@ -674,7 +673,7 @@ fn eval_condition(cond: &str, env: &Rc<Env>, dialect: Dialect) -> Result<Value, 
     if forms.is_empty() {
         return Err("empty condition".into());
     }
-    with_suppressed(|| crate::eval::eval_program(forms, env))
+    with_suppressed(env, || crate::eval::eval_program(forms, env))
 }
 
 /// Expand `{expr}` placeholders in a logpoint message (like VS Code
@@ -1338,7 +1337,7 @@ impl StopContext {
         if forms.is_empty() {
             return Err("empty expression".into());
         }
-        with_suppressed(|| crate::eval::eval_program(forms, env))
+        with_suppressed(env, || crate::eval::eval_program(forms, env))
     }
 
     pub fn scopes(&self, frame_id: usize) -> Result<Vec<ScopeInfo>, String> {

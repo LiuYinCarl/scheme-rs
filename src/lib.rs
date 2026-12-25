@@ -9,6 +9,7 @@ pub mod env;
 pub mod error;
 pub mod eval;
 pub mod hashtable;
+mod highlight;
 pub mod library;
 pub mod library_exports;
 pub mod number;

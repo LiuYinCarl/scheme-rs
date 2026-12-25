@@ -339,6 +339,11 @@ fn project(obj: &Rc<SyntaxObj>, s: Sym, proj: &Proj) -> Result<Value, String> {
 // Syntax-object procedures
 
 pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+    let env = Env::new(None);
+    dispatch_with_env(name, args, &env)
+}
+
+pub fn dispatch_with_env(name: &str, args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     use crate::builtins::arity;
     match name {
         "identifier?"
@@ -369,13 +374,13 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             })))
         }
         "free-identifier=?" => {
-            let (s1, e1) = identifier_parts("free-identifier=?", &args[0])?;
-            let (s2, e2) = identifier_parts("free-identifier=?", &args[1])?;
+            let (s1, e1) = identifier_parts("free-identifier=?", &args[0], env)?;
+            let (s2, e2) = identifier_parts("free-identifier=?", &args[1], env)?;
             Ok(Value::Bool(free_id_eq(s1, &e1, s2, &e2)))
         }
         "bound-identifier=?" => {
-            let (s1, _) = identifier_parts("bound-identifier=?", &args[0])?;
-            let (s2, _) = identifier_parts("bound-identifier=?", &args[1])?;
+            let (s1, _) = identifier_parts("bound-identifier=?", &args[0], env)?;
+            let (s2, _) = identifier_parts("bound-identifier=?", &args[1], env)?;
             // Identifiers introduced by a template get a fresh (renamed)
             // symbol per expansion, so symbol identity already captures the
             // "same binding marks" relation; two same-named identifiers from
@@ -397,7 +402,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                     let g = gensym("t");
                     Value::Syntax(Rc::new(SyntaxObj {
                         datum: Value::Symbol(g),
-                        env: crate::builtins::global_env(),
+                        env: env.clone(),
                         multi: None,
                     }))
                 })
@@ -485,7 +490,11 @@ fn as_syntax(name: &str, v: &Value) -> Result<Rc<SyntaxObj>, String> {
     }
 }
 
-fn identifier_parts(name: &str, v: &Value) -> Result<(Sym, Rc<Env>), String> {
+fn identifier_parts(
+    name: &str,
+    v: &Value,
+    fallback_env: &Rc<Env>,
+) -> Result<(Sym, Rc<Env>), String> {
     let mut cur = v;
     let mut env: Option<Rc<Env>> = None;
     while let Value::Syntax(s) = cur {
@@ -493,7 +502,7 @@ fn identifier_parts(name: &str, v: &Value) -> Result<(Sym, Rc<Env>), String> {
         cur = &s.datum;
     }
     match cur {
-        Value::Symbol(sym) => Ok((*sym, env.unwrap_or_else(crate::builtins::global_env))),
+        Value::Symbol(sym) => Ok((*sym, env.unwrap_or_else(|| fallback_env.clone()))),
         _ => Err(format!("{}: not an identifier", name)),
     }
 }

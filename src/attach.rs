@@ -3,10 +3,10 @@
 //! GDB uses ptrace; a language-level debugger instead needs the target
 //! interpreter to expose an endpoint. `scheme-rs` starts a tiny Unix-socket
 //! DAP endpoint for its own PID; `scheme-rs-dap --attach PID` pipes a DAP
-//! stdio client to that socket. A passive (unarmed) debug pre-session is
-//! installed on the evaluator thread from the start so breakpoints and the
-//! call stack work immediately after attach, while normal runs pay only for
-//! location/call-stack tracking and keep normal error tracing.
+//! stdio client to that socket. Until a client arms the endpoint, `install`
+//! only binds the PID socket and keeps a pending endpoint; `maybe_activate`
+//! creates the DebugSession on the evaluator thread at the next `Eval` event,
+//! so normal runs pay only a thread-local `has_attach` check per evaluation.
 //!
 //! Unix only (falls back to a no-op elsewhere).
 

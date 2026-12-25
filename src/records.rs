@@ -491,7 +491,7 @@ fn define_form(name: Sym, expr: Value) -> Value {
 /// definitions (R6RS 6.2). The protocol is an ordinary expression: the
 /// expansion calls `make-record-constructor-descriptor` and
 /// `record-constructor`, both defined in Scheme in the builtin prelude.
-pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value, String> {
+pub fn expand_define_record_type(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.is_empty() {
         return Err("define-record-type: malformed".into());
     }
@@ -695,7 +695,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
         define_form(
             cd_var,
             list_from_vec(vec![
-                crate::eval::core_ref("make-record-constructor-descriptor"),
+                crate::eval::core_ref("make-record-constructor-descriptor", env),
                 Value::Symbol(rtd_var),
                 parent_cd_expr,
                 protocol_expr,
@@ -705,7 +705,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
         define_form(
             ctor_name,
             list_from_vec(vec![
-                crate::eval::core_ref("record-constructor"),
+                crate::eval::core_ref("record-constructor", env),
                 Value::Symbol(cd_var),
             ]),
         ),
@@ -718,7 +718,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
         forms.push(define_form(
             f.accessor,
             list_from_vec(vec![
-                crate::eval::core_ref("record-accessor"),
+                crate::eval::core_ref("record-accessor", env),
                 Value::Symbol(rtd_var),
                 Value::Int(num_bigint::BigInt::from(i)),
             ]),
@@ -730,7 +730,7 @@ pub fn expand_define_record_type(args: &[Value], _env: &Rc<Env>) -> Result<Value
             forms.push(define_form(
                 m,
                 list_from_vec(vec![
-                    crate::eval::core_ref("record-mutator"),
+                    crate::eval::core_ref("record-mutator", env),
                     Value::Symbol(rtd_var),
                     Value::Int(num_bigint::BigInt::from(i)),
                 ]),

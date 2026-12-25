@@ -22,6 +22,15 @@ use serde_json::{json, Value as Json};
 pub const WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
 
+/// Killed instrumented child binaries leave corrupt `.profraw` files that
+/// break `cargo llvm-cov` merging. When running under coverage, discard child
+/// profiles; the test binary itself still records library coverage.
+pub fn disable_child_coverage(cmd: &mut Command) {
+    if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
+        cmd.env("LLVM_PROFILE_FILE", "/dev/null");
+    }
+}
+
 pub fn temp_program(name: &str, src: &str) -> String {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/tmp");
     std::fs::create_dir_all(&dir).unwrap();
@@ -115,6 +124,7 @@ pub fn spawn_scheme_rs_target(
             None => cmd.env_remove(key),
         };
     }
+    disable_child_coverage(&mut cmd);
     let guard = ChildGuard::new(cmd.spawn().expect("spawn scheme-rs target"));
     let pid = guard.id();
     let sock = wait_for_socket(pid, timeout).unwrap_or_else(|| {
@@ -482,6 +492,13 @@ impl Drop for DapClient {
     fn drop(&mut self) {
         self.stdin.take();
         if let Some(mut child) = self.child.take() {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(300) {
+                if let Ok(Some(_)) = child.try_wait() {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
             let _ = child.kill();
             let _ = child.wait();
         }

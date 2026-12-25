@@ -7,9 +7,9 @@
 //! separately yet — documented in docs/r6rs-plan.md).
 //!
 //! The built-in `(rnrs)` library is the standard environment itself. The
-//! `(rnrs ...)` sub-libraries currently resolve to the same export set; that
-//! is an approximation to be refined once each library's export list is
-//! extracted from the report (P4 follow-up).
+//! `(rnrs ...)` sub-libraries use the report export lists in
+//! `src/library_exports.rs`; unknown or shape-recognized bindings are simply
+//! skipped when the list is registered.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -45,21 +45,6 @@ thread_local! {
     static LOADING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     /// Extra library search directories (test/embedding hook).
     static EXTRA_DIRS: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
-    /// Names bound by the standard environment (including the built-in
-    /// prelude). R6RS forbids redefining imported bindings; the check lives
-    /// here so `eval` can consult it without knowing about libraries.
-    static STD_BINDINGS: RefCell<std::collections::HashSet<Sym>> =
-        RefCell::new(std::collections::HashSet::new());
-}
-
-pub fn is_standard_binding(s: Sym) -> bool {
-    STD_BINDINGS.with(|b| b.borrow().contains(&s))
-}
-
-/// Forget the previous environment's standard bindings (called before a new
-/// environment's prelude is evaluated, which redefines those names itself).
-pub fn clear_standard_bindings() {
-    STD_BINDINGS.with(|b| b.borrow_mut().clear());
 }
 
 /// Add a directory searched (first) when resolving a library from disk.
@@ -69,8 +54,7 @@ pub fn add_search_dir(dir: std::path::PathBuf) {
     EXTRA_DIRS.with(|d| d.borrow_mut().push(dir));
 }
 
-/// R6RS standard library names. All currently re-export the whole standard
-/// environment; splitting them is a P4 follow-up.
+/// R6RS standard library names (export lists live in `library_exports.rs`).
 pub const STANDARD_LIBRARIES: &[&str] = &[
     "rnrs",
     "rnrs base",
@@ -130,13 +114,7 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
         let s = intern(k);
         exports.insert(s, Binding::Keyword(s));
     }
-    STD_BINDINGS.with(|b| {
-        let mut b = b.borrow_mut();
-        b.clear();
-        for k in exports.keys() {
-            b.insert(*k);
-        }
-    });
+    env.set_standard_names(exports.keys().copied());
     let full = Rc::new(Library {
         name: "rnrs".to_string(),
         env: env.clone(),
@@ -228,7 +206,11 @@ fn binding_of(env: &Rc<Env>, s: Sym) -> Result<Binding, String> {
 }
 
 /// `(library <name> (export ...) (import ...) body ...)`.
-pub fn eval_library_form(args: &[Value], dialect: Dialect) -> Result<(), String> {
+pub fn eval_library_form(
+    args: &[Value],
+    dialect: Dialect,
+    caller_std: &Rc<Env>,
+) -> Result<(), String> {
     if args.len() < 3 {
         return Err("library: malformed".into());
     }
@@ -265,6 +247,7 @@ pub fn eval_library_form(args: &[Value], dialect: Dialect) -> Result<(), String>
     let lib_env = Env::new(None);
     lib_env.set_dialect(dialect);
     lib_env.set_library();
+    lib_env.set_standard_root(caller_std);
     for spec in &import_specs {
         import_into(&lib_env, spec)?;
     }
@@ -334,7 +317,7 @@ pub fn eval_library_form(args: &[Value], dialect: Dialect) -> Result<(), String>
 // ---------------------------------------------------------------------------
 // Import sets
 
-fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
+fn import_set(spec: &Value, std_env: &Rc<Env>) -> Result<HashMap<Sym, Binding>, String> {
     let items = proper_list(spec)
         .ok_or_else(|| format!("import: bad import set: {}", write_to_string(spec)))?;
     let head = match items.first() {
@@ -346,7 +329,7 @@ fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
             if items.len() < 2 {
                 return Err("import: bad only".into());
             }
-            let base = import_set(&items[1])?;
+            let base = import_set(&items[1], std_env)?;
             let mut out = HashMap::new();
             for id in &items[2..] {
                 let s = as_identifier(id, "only")?;
@@ -361,7 +344,7 @@ fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
             if items.len() < 2 {
                 return Err("import: bad except".into());
             }
-            let mut base = import_set(&items[1])?;
+            let mut base = import_set(&items[1], std_env)?;
             for id in &items[2..] {
                 let s = as_identifier(id, "except")?;
                 base.remove(&s);
@@ -372,7 +355,7 @@ fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
             if items.len() != 3 {
                 return Err("import: bad prefix".into());
             }
-            let base = import_set(&items[1])?;
+            let base = import_set(&items[1], std_env)?;
             let p = as_identifier(&items[2], "prefix")?;
             let p = sym_str(p);
             Ok(base
@@ -384,7 +367,7 @@ fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
             if items.len() < 2 {
                 return Err("import: bad rename".into());
             }
-            let mut base = import_set(&items[1])?;
+            let mut base = import_set(&items[1], std_env)?;
             for r in &items[2..] {
                 let pair = proper_list(r)
                     .ok_or_else(|| format!("import: bad rename: {}", write_to_string(r)))?;
@@ -407,12 +390,12 @@ fn import_set(spec: &Value) -> Result<HashMap<Sym, Binding>, String> {
             if items.len() < 2 {
                 return Err("import: bad for".into());
             }
-            import_set(&items[1])
+            import_set(&items[1], std_env)
         }
         _ => {
             // A reference to a library by name.
             let name = library_name(spec)?;
-            let lib = resolve_library(&name)?;
+            let lib = resolve_library(&name, std_env)?;
             let exports = lib.exports.borrow().clone();
             Ok(exports)
         }
@@ -432,7 +415,10 @@ fn as_identifier(v: &Value, what: &str) -> Result<Sym, String> {
 
 /// Import every spec into `env`.
 pub fn import_into(env: &Rc<Env>, spec: &Value) -> Result<(), String> {
-    let bindings = import_set(spec)?;
+    let std_env = env
+        .standard_root()
+        .unwrap_or_else(|| crate::env::root_of(env));
+    let bindings = import_set(spec, &std_env)?;
     for (name, b) in bindings {
         match b {
             Binding::Var(loc) => env.define_alias(name, loc),
@@ -465,7 +451,7 @@ fn search_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-fn resolve_library(name: &str) -> Result<Rc<Library>, String> {
+fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, String> {
     if let Some(lib) = lookup(name) {
         return Ok(lib);
     }
@@ -514,12 +500,13 @@ fn resolve_library(name: &str) -> Result<Rc<Library>, String> {
     let result = (|| -> Result<(), String> {
         let host = Env::new(None);
         host.set_dialect(Dialect::R6rs);
+        host.set_standard_root(std_env);
         // The host environment needs the standard bindings so that the
         // `library` special form itself is recognised.
-        for (k, v) in crate::builtins::global_env().vars.borrow().iter() {
+        for (k, v) in std_env.vars.borrow().iter() {
             host.define_alias(*k, v.clone());
         }
-        crate::library::install_host_syntax(&host)?;
+        crate::library::install_host_syntax(&host, std_env)?;
         eval_program(forms, &host).map(|_| ())
     })();
     LOADING.with(|l| l.borrow_mut().pop());
@@ -529,9 +516,8 @@ fn resolve_library(name: &str) -> Result<Rc<Library>, String> {
 
 /// Copy the standard environment's macro bindings into a host environment so
 /// that a disk-loaded library can use `define-syntax` etc.
-pub fn install_host_syntax(host: &Rc<Env>) -> Result<(), String> {
-    let global = crate::builtins::global_env();
-    for (k, t) in global.macros.borrow().iter() {
+pub fn install_host_syntax(host: &Rc<Env>, std_env: &Rc<Env>) -> Result<(), String> {
+    for (k, t) in std_env.macros.borrow().iter() {
         host.define_macro(*k, t.clone());
     }
     Ok(())

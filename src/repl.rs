@@ -27,10 +27,9 @@ use rustyline::{Context, Editor, Helper};
 use crate::dialect::Dialect;
 use crate::env::{resolve, Env, Meaning};
 use crate::eval;
-use crate::number;
 use crate::printer::write_to_string;
 use crate::reader::{self, ReadError};
-use crate::value::{intern, list_from_vec, list_to_vec, sym_str, Sym, Value};
+use crate::value::{list_from_vec, list_to_vec, sym_str, Sym, Value};
 
 // ---------------------------------------------------------------------------
 // 纯逻辑部分（可单元测试）
@@ -470,92 +469,10 @@ impl Colors {
 // 逐字符扫描输入行并插入 ANSI 颜色。词法刻意与 reader 解耦：高亮只是
 // 视觉提示，即使个别 token 判错也不影响求值。
 
-const HL_RESET: &str = "\x1b[0m";
-
-fn hl_paint(out: &mut String, code: &str, s: &str) {
-    out.push_str("\x1b[");
-    out.push_str(code);
-    out.push('m');
-    out.push_str(s);
-    out.push_str(HL_RESET);
-}
-
 /// 高亮一行源码。配色：注释/括号 灰、字符串 绿、数字/布尔/字符 黄、
 /// 特殊形式 品红、已绑定符号 青、quote 系列 品红。
 fn highlight_line(line: &str, env: &Rc<Env>) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            ';' => {
-                hl_paint(&mut out, "90", &chars[i..].iter().collect::<String>());
-                break;
-            }
-            '"' => {
-                let start = i;
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
-                        i += 1; // 跳过转义字符
-                    }
-                    i += 1;
-                }
-                if i < chars.len() {
-                    i += 1; // 收尾引号
-                }
-                hl_paint(&mut out, "32", &chars[start..i].iter().collect::<String>());
-            }
-            '(' | ')' => {
-                hl_paint(&mut out, "90", &c.to_string());
-                i += 1;
-            }
-            '\'' | '`' | ',' => {
-                hl_paint(&mut out, "35", &c.to_string());
-                i += 1;
-            }
-            c if c.is_whitespace() => {
-                out.push(c);
-                i += 1;
-            }
-            _ => {
-                let start = i;
-                while i < chars.len()
-                    && !chars[i].is_whitespace()
-                    && !matches!(chars[i], '(' | ')' | ';' | '"' | '\'' | '`' | ',')
-                {
-                    i += 1;
-                }
-                let tok: String = chars[start..i].iter().collect();
-                highlight_token(&mut out, &tok, env);
-            }
-        }
-    }
-    out
-}
-
-fn highlight_token(out: &mut String, tok: &str, env: &Rc<Env>) {
-    if number::parse_number(tok).is_some() || tok == "#t" || tok == "#f" {
-        hl_paint(out, "33", tok); // 数字、布尔
-        return;
-    }
-    if tok.starts_with("#\\") {
-        hl_paint(out, "33", tok); // 字符字面量
-        return;
-    }
-    // reader 会把标识符折叠为小写，查环境前保持一致
-    let sym = intern(&tok.to_lowercase());
-    if is_repl_command(sym) {
-        hl_paint(out, "35", tok); // REPL 层伪指令按特殊形式配色
-        return;
-    }
-    // 与求值器同一套解析逻辑（resolve 逐帧先查变量再查宏，最后内建关键字）
-    match resolve(env, sym) {
-        Meaning::Macro(_) | Meaning::Keyword(_) => hl_paint(out, "35", tok), // 特殊形式/宏
-        Meaning::Var(_) => hl_paint(out, "36", tok), // 已绑定符号（内建过程/用户定义）
-        Meaning::Unbound => out.push_str(tok),
-    }
+    crate::highlight::highlight_scheme_line(line, Some(env), env.dialect(), REPL_COMMANDS)
 }
 
 /// REPL 层伪指令（不经求值器）：hint/高亮把它们当作已解析，避免误报。
@@ -684,7 +601,7 @@ fn history_file() -> Option<PathBuf> {
 // 求值与打印
 
 /// 兜底：解释器内部的任何 panic 都降级为普通错误，REPL 不退出。
-/// panic hook（见 run）会在 stderr 留下位置信息，便于报告 bug。
+/// 入口二进制安装简洁的 panic hook（见 `install_panic_hook`），在 stderr 留下位置信息。
 /// 文件执行模式（main.rs）也复用同一层兜底。
 pub fn catch_internal<T>(f: impl FnOnce() -> T) -> Result<T, String> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
@@ -830,9 +747,9 @@ fn print_banner() {
 // ---------------------------------------------------------------------------
 // 主入口
 
-pub fn run(env: &Rc<Env>, highlight: bool, hint: bool) {
-    // panic 会被 catch_internal 降级为普通错误；hook 只留一行位置信息，
-    // 替换默认的 "thread 'main' panicked" 长输出（看起来像崩溃）
+/// Install the concise process panic hook used by the CLI entry points.
+/// Kept out of `run` so library callers do not mutate the host panic hook.
+pub fn install_panic_hook() {
     std::panic::set_hook(Box::new(|info| {
         if let Some(loc) = info.location() {
             eprintln!(
@@ -841,6 +758,9 @@ pub fn run(env: &Rc<Env>, highlight: bool, hint: bool) {
             );
         }
     }));
+}
+
+pub fn run(env: &Rc<Env>, highlight: bool, hint: bool) {
     if std::io::stdin().is_terminal() {
         run_interactive(env, highlight, hint);
     } else {
@@ -979,6 +899,7 @@ fn run_plain(env: &Rc<Env>) {
 mod tests {
     use super::*;
     use crate::builtins::standard_env;
+    use crate::value::intern;
 
     fn complete(src: &str) -> bool {
         matches!(check_input(src), InputStatus::Complete(_))

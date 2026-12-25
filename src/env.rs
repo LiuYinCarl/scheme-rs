@@ -19,8 +19,8 @@
 //! 始终按宏定义处的绑定解释，不会被使用处的局部绑定捕获。
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
-use std::rc::Rc;
+use std::collections::{HashMap, HashSet};
+use std::rc::{Rc, Weak};
 
 use crate::dialect::Dialect;
 use crate::syntax_rules::Transformer;
@@ -43,18 +43,58 @@ pub struct Env {
     /// libraries can shadow standard bindings (the corpora — and Ypsilon they
     /// come from — rely on this, e.g. an alternate `define-values`).
     library: Cell<bool>,
+    /// Weak link back to the standard root environment this frame belongs to
+    /// (if any). Threading this explicitly avoids the old thread-local
+    /// "latest standard_env" singleton that broke multiple environments on
+    /// one thread. Isolated library/loader environments install the caller's
+    /// standard root explicitly.
+    std_root: RefCell<Option<Weak<Env>>>,
+    /// Names bound by the standard environment, used by R6RS's
+    /// "cannot redefine an imported binding" check. Stored on the standard
+    /// root so multiple environments do not overwrite each other.
+    standard_names: RefCell<HashSet<Sym>>,
 }
 
 impl Env {
     pub fn new(parent: Option<Rc<Env>>) -> Rc<Env> {
         let dialect = parent.as_ref().map(|p| p.dialect.get()).unwrap_or_default();
+        let std_root = parent.as_ref().and_then(|p| p.std_root.borrow().clone());
         Rc::new(Env {
             vars: RefCell::new(HashMap::new()),
             macros: RefCell::new(HashMap::new()),
             parent,
             dialect: Cell::new(dialect),
             library: Cell::new(false),
+            std_root: RefCell::new(std_root),
+            standard_names: RefCell::new(HashSet::new()),
         })
+    }
+
+    /// Mark this root environment as a standard environment root.
+    pub fn mark_standard_root(self: &Rc<Self>) {
+        *self.std_root.borrow_mut() = Some(Rc::downgrade(self));
+    }
+
+    /// Associate an isolated root (library/loader environment) with the
+    /// standard environment it was built from.
+    pub fn set_standard_root(&self, root: &Rc<Env>) {
+        *self.std_root.borrow_mut() = Some(Rc::downgrade(root));
+    }
+
+    pub fn standard_root(&self) -> Option<Rc<Env>> {
+        self.std_root.borrow().as_ref().and_then(Weak::upgrade)
+    }
+
+    pub fn set_standard_names(&self, names: impl IntoIterator<Item = Sym>) {
+        *self.standard_names.borrow_mut() = names.into_iter().collect();
+    }
+
+    pub fn is_standard_name(&self, s: Sym) -> bool {
+        if self.standard_names.borrow().contains(&s) {
+            return true;
+        }
+        self.standard_root()
+            .is_some_and(|root| root.standard_names.borrow().contains(&s))
     }
 
     pub fn dialect(&self) -> Dialect {
@@ -114,6 +154,15 @@ impl Env {
         self.macros.borrow_mut().remove(&s);
         self.vars.borrow_mut().insert(s, loc);
     }
+}
+
+/// Walk parent links to the root environment (`Env::new(None)`).
+pub fn root_of(env: &Rc<Env>) -> Rc<Env> {
+    let mut cur = env.clone();
+    while let Some(parent) = &cur.parent {
+        cur = parent.clone();
+    }
+    cur
 }
 
 pub enum Meaning {

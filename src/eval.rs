@@ -364,6 +364,11 @@ pub struct Machine {
     pub cur_span: Option<crate::source_map::SourceSpan>,
     pub cur_env: Option<Rc<Env>>,
     pub cur_expr: Option<Value>,
+    /// Root environment of the evaluation this Machine is running. Routed
+    /// through builtins/debug/condition code instead of a thread-local
+    /// singleton, so multiple standard environments on one thread stay
+    /// isolated.
+    root_env: Option<Rc<Env>>,
     /// Identifies this Machine/run for the debugger's shadow call stack
     /// (top-level forms use a fresh Machine).
     pub debug_tag: u64,
@@ -383,8 +388,13 @@ impl Machine {
             cur_span: None,
             cur_env: None,
             cur_expr: None,
+            root_env: None,
             debug_tag: 0,
         }
+    }
+
+    pub fn root_env(&self) -> Option<Rc<Env>> {
+        self.root_env.clone()
     }
 
     pub fn push(&mut self, kind: ContKind) {
@@ -406,7 +416,17 @@ impl Machine {
 // 所以 Scheme 的尾递归只消耗堆上的帧对象，不消耗 Rust 栈。
 
 pub fn run(state: State) -> Result<Value, String> {
+    let root_env = match &state {
+        State::Eval(_, env) => Some(crate::env::root_of(env)),
+        State::Apply(Value::Closure(c), _) => Some(crate::env::root_of(&c.env)),
+        _ => None,
+    };
+    run_with_root(state, root_env)
+}
+
+pub(crate) fn run_with_root(state: State, root_env: Option<Rc<Env>>) -> Result<Value, String> {
     let mut m = Machine::new();
+    m.root_env = root_env;
     let mut state = state;
     loop {
         let step = match state {
@@ -476,8 +496,14 @@ pub fn run(state: State) -> Result<Value, String> {
                 // if any. A `guard` handler always escapes through its
                 // continuation, so the nested evaluation returns the value of
                 // the continuation the escape reached.
-                if let Some(result) = crate::conditions::handle_runtime_error(&e) {
-                    return result;
+                let cond_env = m
+                    .root_env
+                    .clone()
+                    .or_else(|| m.cur_env.as_ref().map(crate::env::root_of));
+                if let Some(env) = cond_env.as_ref() {
+                    if let Some(result) = crate::conditions::handle_runtime_error(&e, env) {
+                        return result;
+                    }
                 }
                 if crate::debug::on_exception(&m, &e, true) {
                     return Err(crate::debug::abort_error());
@@ -1683,7 +1709,7 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 if !rest.is_nil() {
                                     return Err("define-values: malformed".into());
                                 }
-                                let d = desugar_define_values(&items)?;
+                                let d = desugar_define_values(&items, &body_env)?;
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
@@ -1707,7 +1733,7 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 if !rest.is_nil() {
                                     return Err("define-enumeration: malformed".into());
                                 }
-                                let d = desugar_define_enumeration(&items)?;
+                                let d = desugar_define_enumeration(&items, &body_env)?;
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
@@ -1717,7 +1743,7 @@ pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> 
                                 if !rest.is_nil() {
                                     return Err("define-condition-type: malformed".into());
                                 }
-                                let d = desugar_define_condition_type(&items)?;
+                                let d = desugar_define_condition_type(&items, &body_env)?;
                                 forms.splice(i..=i, std::iter::once(d));
                                 action_taken = true;
                             }
@@ -1922,13 +1948,13 @@ fn is_syntax_rules_spec(v: &Value) -> bool {
 /// in R6RS mode (R5RS keeps the historical "redefinition mutates the binding"
 /// behavior).
 fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<(), String> {
-    // R6RS forbids redefining an *imported* binding. `is_standard_binding`
+    // R6RS forbids redefining an *imported* binding. `Env::is_standard_name`
     // says the name belongs to a standard library; requiring that it is also
     // actually reachable here lets a library exclude it via `(except ...)`
     // and then define its own (r6rs-more's `Check issue 18`).
     if env.dialect().is_r6rs()
         && !env.is_library()
-        && crate::library::is_standard_binding(name)
+        && env.is_standard_name(name)
         && !matches!(resolve(env, name), Meaning::Unbound)
     {
         return Err(crate::error::tag(
@@ -1944,7 +1970,7 @@ fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<()
 }
 
 /// `(with-syntax ((pattern expr) ...) body ...)` is nested `syntax-case`.
-fn desugar_with_syntax(args: &[Value]) -> Result<Value, String> {
+fn desugar_with_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.is_empty() {
         return Err("with-syntax: malformed".into());
     }
@@ -1955,7 +1981,7 @@ fn desugar_with_syntax(args: &[Value]) -> Result<Value, String> {
     // `let`/`syntax-case`/`list` are referenced hygienically: a library may
     // rebind `let` (chez-srfi's `(srfi :5 let)` does).
     let mut patterns = Vec::with_capacity(bindings.len());
-    let mut exprs = vec![core_ref("list")];
+    let mut exprs = vec![core_ref("list", env)];
     for b in &bindings {
         let p = proper_list(b).ok_or_else(|| "with-syntax: bad binding".to_string())?;
         if p.len() != 2 {
@@ -1976,7 +2002,7 @@ fn desugar_with_syntax(args: &[Value]) -> Result<Value, String> {
 /// R6RS `identifier-syntax` (11.19): expands to a procedure transformer (the
 /// two-operand form wraps it in `make-variable-transformer` so `set!` is
 /// handled).
-fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
+fn desugar_identifier_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     let x = gensym("stx");
     let id = gensym("id");
     let rest = gensym("rest");
@@ -1986,7 +2012,7 @@ fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
             let reference = vl(vec![
                 Value::Symbol(id),
                 vl(vec![
-                    core_ref("identifier?"),
+                    core_ref("identifier?", env),
                     vl(vec![vs("syntax"), Value::Symbol(id)]),
                 ]),
                 vl(vec![vs("syntax"), e.clone()]),
@@ -2040,7 +2066,7 @@ fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
             let reference = vl(vec![
                 Value::Symbol(id),
                 vl(vec![
-                    core_ref("identifier?"),
+                    core_ref("identifier?", env),
                     vl(vec![vs("syntax"), Value::Symbol(id)]),
                 ]),
                 vl(vec![vs("syntax"), exp1]),
@@ -2054,7 +2080,7 @@ fn desugar_identifier_syntax(args: &[Value]) -> Result<Value, String> {
                 reference,
             ]);
             let lam = vl(vec![vs("lambda"), vl(vec![Value::Symbol(x)]), sc]);
-            Ok(vl(vec![core_ref("make-variable-transformer"), lam]))
+            Ok(vl(vec![core_ref("make-variable-transformer", env), lam]))
         }
         _ => Err("identifier-syntax: malformed".into()),
     }
@@ -2218,15 +2244,15 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             Ok(State::Eval(d, env))
         }
         "let-values" => {
-            let d = desugar_let_values(&args, false)?;
+            let d = desugar_let_values(&args, false, &env)?;
             Ok(State::Eval(d, env))
         }
         "let*-values" => {
-            let d = desugar_let_values(&args, true)?;
+            let d = desugar_let_values(&args, true, &env)?;
             Ok(State::Eval(d, env))
         }
         "define-values" => {
-            let d = desugar_define_values(&args)?;
+            let d = desugar_define_values(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "when" | "unless" => {
@@ -2251,14 +2277,14 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 args[0].clone(),
                 Value::Unspecified,
                 vl(vec![
-                    core_ref("error"),
+                    core_ref("error", &env),
                     Value::Str(Rc::new(RefCell::new("assertion failed".to_string()))),
                 ]),
             ]);
             Ok(State::Eval(d, env))
         }
         "case-lambda" => {
-            let d = desugar_case_lambda(&args)?;
+            let d = desugar_case_lambda(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "import" => {
@@ -2268,7 +2294,10 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             Ok(State::Return(Value::Unspecified))
         }
         "library" => {
-            crate::library::eval_library_form(&args, env.dialect())?;
+            let std_root = env
+                .standard_root()
+                .unwrap_or_else(|| crate::env::root_of(&env));
+            crate::library::eval_library_form(&args, env.dialect(), &std_root)?;
             Ok(State::Return(Value::Unspecified))
         }
         "define-record-type" => {
@@ -2276,11 +2305,11 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             Ok(State::Eval(d, env))
         }
         "define-enumeration" => {
-            let d = desugar_define_enumeration(&args)?;
+            let d = desugar_define_enumeration(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "define-condition-type" => {
-            let d = desugar_define_condition_type(&args)?;
+            let d = desugar_define_condition_type(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "guard" => {
@@ -2399,11 +2428,11 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
             Ok(State::Eval(args[0].clone(), env))
         }
         "with-syntax" => {
-            let d = desugar_with_syntax(&args)?;
+            let d = desugar_with_syntax(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "identifier-syntax" => {
-            let d = desugar_identifier_syntax(&args)?;
+            let d = desugar_identifier_syntax(&args, &env)?;
             Ok(State::Eval(d, env))
         }
         "let-syntax" => let_syntax(m, &args, env, false),
@@ -2538,10 +2567,13 @@ fn vs(s: &str) -> Value {
 /// Builtin derived forms (with-syntax, let-values, …) use this so their
 /// expansions keep meaning the core `let`/`list`/… even when a library
 /// redefines those names (R6RS report: derived forms are library macros).
-pub(crate) fn core_ref(name: &str) -> Value {
+pub(crate) fn core_ref(name: &str, env: &Rc<Env>) -> Value {
     let orig = intern(name);
     let fresh = gensym(name);
-    crate::value::register_rename(fresh, orig, crate::builtins::global_env());
+    let std_env = env
+        .standard_root()
+        .unwrap_or_else(|| crate::env::root_of(env));
+    crate::value::register_rename(fresh, orig, std_env);
     Value::Symbol(fresh)
 }
 
@@ -2638,7 +2670,7 @@ fn fresh_formals(formals: &Value) -> Result<(Value, Vec<(Sym, Sym)>), String> {
 /// variant, both desugared to nested `call-with-values`. `let-values`
 /// evaluates all inits in the outer scope (gensym temporaries); `let*-values`
 /// binds each clause's real variables before evaluating the next init.
-fn desugar_let_values(args: &[Value], sequential: bool) -> Result<Value, String> {
+fn desugar_let_values(args: &[Value], sequential: bool, env: &Rc<Env>) -> Result<Value, String> {
     let name = if sequential {
         "let*-values"
     } else {
@@ -2685,7 +2717,7 @@ fn desugar_let_values(args: &[Value], sequential: bool) -> Result<Value, String>
     };
     for ((_, init), lam_formals) in parsed.into_iter().zip(lam_formals_list).rev() {
         inner = vl(vec![
-            core_ref("call-with-values"),
+            core_ref("call-with-values", env),
             make_lambda_value(Value::Nil, vec![init]),
             make_lambda_value(lam_formals, vec![inner]),
         ]);
@@ -2704,7 +2736,7 @@ fn desugar_let_values(args: &[Value], sequential: bool) -> Result<Value, String>
 ///
 /// Spliced into the enclosing body by `prepare_body`, so the inner `define`s
 /// go through the normal internal-definition path (letrec* in R6RS).
-fn desugar_define_values(args: &[Value]) -> Result<Value, String> {
+fn desugar_define_values(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.len() != 2 {
         return Err("define-values: malformed".into());
     }
@@ -2729,7 +2761,7 @@ fn desugar_define_values(args: &[Value]) -> Result<Value, String> {
         sets.push(Value::Unspecified);
     }
     forms.push(vl(vec![
-        core_ref("call-with-values"),
+        core_ref("call-with-values", env),
         make_lambda_value(Value::Nil, vec![expr]),
         make_lambda_value(temps, sets),
     ]));
@@ -2738,7 +2770,7 @@ fn desugar_define_values(args: &[Value]) -> Result<Value, String> {
 
 /// `(case-lambda (formals body ...) ...)`: a dispatch lambda that tries each
 /// clause in order and applies the first one whose arity matches.
-fn desugar_case_lambda(args: &[Value]) -> Result<Value, String> {
+fn desugar_case_lambda(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.is_empty() {
         return Err("case-lambda: needs at least one clause".into());
     }
@@ -2769,13 +2801,13 @@ fn desugar_case_lambda(args: &[Value]) -> Result<Value, String> {
             ])
         } else {
             vl(vec![
-                core_ref("="),
+                core_ref("=", env),
                 Value::Symbol(len_sym),
                 Value::Int(BigInt::from(n)),
             ])
         };
         let apply = vl(vec![
-            core_ref("apply"),
+            core_ref("apply", env),
             make_lambda_value(formals, body),
             Value::Symbol(rest_sym),
         ]);
@@ -2804,7 +2836,7 @@ fn desugar_case_lambda(args: &[Value]) -> Result<Value, String> {
 /// `(define-enumeration <type-name> (<symbol> ...) <constructor>)` expands to
 /// the enumeration value plus a syntax-rules constructor that maps a symbol
 /// (or several) to the corresponding quoted symbol(s).
-fn desugar_define_enumeration(args: &[Value]) -> Result<Value, String> {
+fn desugar_define_enumeration(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.len() != 3 {
         return Err("define-enumeration: malformed".into());
     }
@@ -2828,7 +2860,7 @@ fn desugar_define_enumeration(args: &[Value]) -> Result<Value, String> {
         vs("define"),
         Value::Symbol(type_name),
         vl(vec![
-            core_ref("make-enumeration"),
+            core_ref("make-enumeration", env),
             list_from_vec(quoted_enum),
         ]),
     ]);
@@ -2902,7 +2934,7 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
         vs("lambda"),
         vl(vec![Value::Symbol(c)]),
         vl(vec![
-            core_ref("call-with-current-continuation"),
+            core_ref("call-with-current-continuation", env),
             vl(vec![
                 vs("lambda"),
                 vl(vec![Value::Symbol(hk)]),
@@ -2912,7 +2944,7 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     ]);
     let body_seq = vl(vec![vs("begin")]).append_body(body);
     let cwv = vl(vec![
-        core_ref("call-with-values"),
+        core_ref("call-with-values", env),
         vl(vec![vs("lambda"), Value::Nil, body_seq]),
         vl(vec![
             vs("lambda"),
@@ -2923,8 +2955,8 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
                     vs("lambda"),
                     Value::Nil,
                     vl(vec![
-                        core_ref("apply"),
-                        core_ref("values"),
+                        core_ref("apply", env),
+                        core_ref("values", env),
                         Value::Symbol(rest),
                     ]),
                 ]),
@@ -2933,12 +2965,12 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     ]);
     let body_thunk = vl(vec![vs("lambda"), Value::Nil, cwv]);
     let weh = vl(vec![
-        core_ref("with-exception-handler"),
+        core_ref("with-exception-handler", env),
         handler,
         body_thunk,
     ]);
     let outer = vl(vec![
-        core_ref("call-with-current-continuation"),
+        core_ref("call-with-current-continuation", env),
         vl(vec![vs("lambda"), vl(vec![Value::Symbol(gk)]), weh]),
     ]);
     Ok(vl(vec![outer]))
@@ -2947,7 +2979,7 @@ fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
 /// `(define-condition-type <type> <parent> <constructor> <predicate>
 /// (field accessor) ...)` (R6RS 11.4.7): a record type deriving from
 /// `&condition`, with condition-aware predicate and accessors.
-fn desugar_define_condition_type(args: &[Value]) -> Result<Value, String> {
+fn desugar_define_condition_type(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
     if args.len() < 4 {
         return Err("define-condition-type: malformed".into());
     }
@@ -3008,9 +3040,9 @@ fn desugar_define_condition_type(args: &[Value]) -> Result<Value, String> {
             vs("define"),
             Value::Symbol(pred),
             vl(vec![
-                core_ref("condition-predicate"),
+                core_ref("condition-predicate", env),
                 vl(vec![
-                    core_ref("record-type-descriptor"),
+                    core_ref("record-type-descriptor", env),
                     Value::Symbol(type_name),
                 ]),
             ]),
@@ -3021,9 +3053,9 @@ fn desugar_define_condition_type(args: &[Value]) -> Result<Value, String> {
             vs("define"),
             Value::Symbol(accessor),
             vl(vec![
-                core_ref("condition-accessor"),
+                core_ref("condition-accessor", env),
                 vl(vec![
-                    core_ref("record-type-descriptor"),
+                    core_ref("record-type-descriptor", env),
                     Value::Symbol(type_name),
                 ]),
                 Value::Symbol(internal),
@@ -3352,7 +3384,7 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
                     rest = vl(vec![
                         vs("if"),
                         vl(vec![
-                            core_ref("memv"),
+                            core_ref("memv", env),
                             k.clone(),
                             vl(vec![vs("quote"), datums.clone()]),
                         ]),
@@ -3367,7 +3399,7 @@ fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, Stri
             rest = vl(vec![
                 vs("if"),
                 vl(vec![
-                    core_ref("memv"),
+                    core_ref("memv", env),
                     k.clone(),
                     vl(vec![vs("quote"), datums]),
                 ]),

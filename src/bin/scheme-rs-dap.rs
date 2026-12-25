@@ -49,6 +49,7 @@ fn listen_addr(s: &str) -> String {
 }
 
 fn main() -> ExitCode {
+    scheme_rs::repl::install_panic_hook();
     let mut highlight = true;
     let mut hint = true;
     let mut color = true;

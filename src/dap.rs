@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use serde_json::{json, Value as Json};
 
@@ -1325,7 +1326,18 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             // Stop the old worker; its events carry the old worker id and are
             // ignored while the fresh worker starts with the same config.
             state.abort_worker();
-            let _ = state.worker.take();
+            if let Some(handle) = state.worker.take() {
+                // Best-effort bounded wait so the old evaluator normally
+                // unwinds before the replacement starts running; a worker
+                // stuck in a long native builtin is still detached after the
+                // timeout instead of blocking restart forever.
+                let (done_tx, done_rx) = mpsc::channel();
+                thread::spawn(move || {
+                    let _ = handle.join();
+                    let _ = done_tx.send(());
+                });
+                let _ = done_rx.recv_timeout(Duration::from_millis(500));
+            }
             match state.start_worker() {
                 Ok(_) => {
                     state.respond_ok(&msg, None);

@@ -205,15 +205,15 @@ scheme-rs 的对应分层：
   call/cc 重入、顶层帧清理）、`tests/dap_debugger.rs`（23 个：DAP 生命周期、
   断点/函数断点/日志点/异常/步进/变量/求值/restart/TCP listen/PID attach 等）、
   `tests/debug_cli.rs`（16 个：CLI 命令、颜色/补全/上下文/重启/exit 等）、
-  `tests/debugger_e2e.rs`（8 个：带 timeout/cleanup 的正式端到端调试器回归，
+  `tests/debugger_e2e.rs`（9 个：带 timeout/cleanup 的正式端到端调试器回归，
   覆盖 CLI 脚本会话、DAP launch/step/exception、TCP attach、PID attach 与
-  socket 回退/参数校验）、`tests/regression_fixes.rs`（9 个：arity 防 panic、
+  socket 回退/参数校验）、`tests/regression_fixes.rs`（10 个：arity 防 panic、
   自定义 hashtable copy/immutability、binary port 混合读写、put-string 溢出、
   长 quasiquote、reader span 过滤、CLI 参数校验等）。
-- crate 内 `#[cfg(test)]`（27 个：`src/repl.rs` 15 个 + `src/debug_cli.rs` 5 个 +
+- crate 内 `#[cfg(test)]`（28 个：`src/repl.rs` 15 个 + `src/debug_cli.rs` 6 个 +
   `src/dap.rs` 3 个 + `src/source_map.rs` 2 个 + `src/debug.rs` 2 个）。
 
-合计 435 个 Rust 测试（`cargo test -- --list`；含各 R5RS/R6RS 套件与上述
+合计 447 个 Rust 测试（`cargo test -- --list`；含各 R5RS/R6RS 套件与上述
 新增套件），CI 在 Ubuntu 与 macOS 双平台运行。
 
 ## R6RS 一致性（测试先行）

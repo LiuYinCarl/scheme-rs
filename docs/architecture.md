@@ -7,12 +7,12 @@
 
 ```
 源码文本
-   │  src/reader.rs        read_datum / read_all_strict (reader.rs:79,282)
+   │  src/reader.rs        read_datum / read_all_strict (src/reader.rs)
    ▼
 Vec<Value>（datum：Pair/Symbol/Int/...，src/value.rs）
-   │  src/eval.rs          eval_program (eval.rs:1433)
+   │  src/eval.rs          eval_program (src/eval.rs)
    │     ├─ 顶层 begin 拼接、宏展开（syntax_rules.rs）
-   │     └─ run(State::Eval(form, env)) (eval.rs:250)
+   │     └─ run(State::Eval(form, env)) (src/eval.rs)
    ▼
 trampoline 求值器 ──► Value
    │  src/printer.rs       write_to_string (printer.rs:39)
@@ -31,7 +31,7 @@ trampoline 求值器 ──► Value
 | `eval.rs` | trampoline 求值器、特殊形式、派生形式脱糖、quasiquote、body 扫描 |
 | `syntax_rules.rs` | 宏的模式匹配与模板展开、卫生重命名 |
 | `number.rs` | 数字塔（精确整数/有理数 + inexact f64） |
-| `builtins.rs` | 全部内建过程，按名字分派 (builtins.rs:314) |
+| `builtins.rs` | 全部内建过程，按名字分派 (src/builtins.rs) |
 | `port.rs` | 端口抽象（stdin/文件/字符串端口） |
 | `repl.rs` / `main.rs` | Jupyter 风格 REPL / CLI 入口 |
 
@@ -45,10 +45,10 @@ R5RS 有两个硬性要求，决定了求值器的形态：
 2. **一等续延（call/cc）**：捕获续延必须便宜，且捕获后不可被后续
    求值破坏（要能多次重入）。
 
-因此求值被压平成一个循环（`run`，src/eval.rs:250），机器状态只有三样：
+因此求值被压平成一个循环（`run`，src/eval.rs），机器状态只有三样：
 当前 `State`、续延栈 `cont`、dynamic-wind 链 `winds`。
 
-### State 状态机（src/eval.rs:207）
+### State 状态机（src/eval.rs）
 
 ```rust
 pub enum State {
@@ -60,15 +60,15 @@ pub enum State {
 
 - **Eval**：`eval_step` 分派——符号查环境；自求值 datum 直接 `Return`；
   组合式先压 `OpDone` 帧再求值运算符（之后逐个压 `ArgDone` 帧求值操作数）。
-- **Return**：弹出栈顶帧，把值交给 `resume`（src/eval.rs:330）——
+- **Return**：弹出栈顶帧，把值交给 `resume`（src/eval.rs）——
   每种帧（If/Begin/ArgDone/Map/...）在这里决定下一步。
 - **Apply**：进入它时，驱动参数求值的帧**已经被弹出**了，所以闭包体的
   求值直接发生在调用者的续延之下——这是尾调用不耗栈的关键
-  （src/eval.rs:595 的 `Value::Closure` 分支）。
+  （src/eval.rs 的 `Value::Closure` 分支）。
 
 ### 续延帧链表为什么是 persistent 的
 
-续延栈是 `Option<Rc<ContFrame>>` 单链表（src/eval.rs:117 定义全部帧种类）。
+续延栈是 `Option<Rc<ContFrame>>` 单链表（src/eval.rs 定义全部帧种类）。
 核心不变量：**被续延快照引用的帧永远不被修改**。但"当前机器独占的帧"
 （没有任何存活快照引用它）可以原地消耗——run 的 Return 分支弹帧时用
 `Rc::try_unwrap` 区分这两种情形：
@@ -80,7 +80,7 @@ pub enum State {
 
 这个"共享即不可变"性质换来两样东西：
 
-- **捕获续延是 O(1)**：`ContObj { cont, winds }`（src/eval.rs:62）只是两个
+- **捕获续延是 O(1)**：`ContObj { cont, winds }`（src/eval.rs）只是两个
   Rc 克隆。快照之后，无论求值怎么推进，旧栈永远不变。
 - **multi-shot 天然成立**：同一个续延可以被调用任意多次、任意交错，
   因为恢复续延 = 把机器的 `cont` 指针换成快照里的那根，谁也不欠谁
@@ -98,7 +98,7 @@ pub enum State {
 
 两个配合点：
 
-1. `seq`（src/eval.rs:314）求值序列时，**最后一个形式不压 Begin 帧**，
+1. `seq`（src/eval.rs）求值序列时，**最后一个形式不压 Begin 帧**，
    直接以当前续延 `State::Eval`——帧被"替换"而不是"叠加"。
    `if`/`cond`/`and`/`or`/`begin`/闭包体的尾位置同理（resume 里尾位置
    分支都是直接返回 `State::Eval`，不再压帧）。
@@ -124,7 +124,7 @@ Machine 里嵌套 `run`。因此 unquote 内 call/cc 捕获的续延天然包含
 `call/cc`（builtins.rs 分派）把当前 `m.cont` 与 `m.winds` 包成
 `Value::Continuation(ContObj)` 传给用户过程——Rc 克隆，O(1)。
 
-调用续延（src/eval.rs:595 的 `Value::Continuation` 分支）分两步：
+调用续延（src/eval.rs 的 `Value::Continuation` 分支）分两步：
 
 1. 用 `wind_diff` 算出当前 wind 链到目标 wind 链的"离开/进入"序列，
    按序执行 after/before thunk（见下节）。
@@ -143,7 +143,7 @@ R5RS 6.4 还允许续延接受多个参数（交付为多值），所以
 每个 dynamic-wind 节点是 `{before, after}`，wind 链同样是 persistent
 链表且每个节点记录深度（src/eval.rs 的 `WindNode`）。
 
-`wind_diff`（src/eval.rs:95）的核心观察：两条 wind 链都从同一根
+`wind_diff`（src/eval.rs）的核心观察：两条 wind 链都从同一根
 （`None`）长出来，必有**共享的尾部**（指针相等）。于是：
 
 ```
@@ -202,7 +202,7 @@ body"。之后 `(set! x 1)` 改了 x，再 `(c 0)` 重入：写回动作必须�
 如果环境存的是值（或续延帧里存的是值拷贝），重入者看到的就是旧世界。
 存储模型上这与 R5RS 3.4 节"变量 denotes 一个 location"的语义一致。
 
-配套的 letrec 编译方式（src/eval.rs:1137 `desugar_letrec`）也服务于
+配套的 letrec 编译方式（src/eval.rs `desugar_letrec`）也服务于
 同一语义：所有 init 先求值到**临时变量**，再统一 `set!` 回各变量——
 即"先求值完全部 init，再统一赋值"，这正是 R5RS 4.2.2 的措辞顺序，
 也是 pitfall 1.1/1.2 通过的必要条件（顺序 set! 展开会给错答案）。

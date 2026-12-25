@@ -84,9 +84,8 @@ fn take_io_data() -> Option<Vec<Value>> {
 /// Returns `None` when no handler is installed (the caller then propagates the
 /// error as before). When a handler escapes (as `guard`'s always does) the
 /// nested evaluation returns the value the escape produced.
-pub fn handle_runtime_error(msg: &str) -> Option<Result<Value, String>> {
-    let env = crate::builtins::global_env();
-    let stack = handler_stack(&env);
+pub fn handle_runtime_error(msg: &str, env: &Rc<Env>) -> Option<Result<Value, String>> {
+    let stack = handler_stack(env);
     let (handler, rest) = match &stack {
         Value::Pair(p) => {
             let b = p.borrow();
@@ -95,12 +94,12 @@ pub fn handle_runtime_error(msg: &str) -> Option<Result<Value, String>> {
         _ => return None,
     };
     // The handler runs with the outer handler stack installed.
-    set_handler_stack(&env, rest);
-    let condition = error_condition(msg, &env);
-    Some(crate::eval::run(crate::eval::State::Apply(
-        handler,
-        vec![condition],
-    )))
+    set_handler_stack(env, rest);
+    let condition = error_condition(msg, env);
+    Some(crate::eval::run_with_root(
+        crate::eval::State::Apply(handler, vec![condition]),
+        Some(crate::env::root_of(env)),
+    ))
 }
 
 /// Build `(condition <typed> &message)` for an internal error message.
@@ -152,14 +151,20 @@ fn error_condition(msg: &str, env: &Rc<Env>) -> Value {
     };
     if let Some(ctor_loc) = lookup_var(env, intern(type_ctor)) {
         let ctor = ctor_loc.borrow().clone();
-        if let Ok(v) = crate::eval::run(crate::eval::State::Apply(ctor, ctor_args)) {
+        if let Ok(v) = crate::eval::run_with_root(
+            crate::eval::State::Apply(ctor, ctor_args),
+            Some(crate::env::root_of(env)),
+        ) {
             simples.push(v);
         }
     }
     if let Some(make_message) = lookup_var(env, intern("make-message-condition")) {
         let ctor = make_message.borrow().clone();
         let text = Value::Str(Rc::new(RefCell::new(text.to_string())));
-        if let Ok(v) = crate::eval::run(crate::eval::State::Apply(ctor, vec![text])) {
+        if let Ok(v) = crate::eval::run_with_root(
+            crate::eval::State::Apply(ctor, vec![text]),
+            Some(crate::env::root_of(env)),
+        ) {
             simples.push(v);
         }
     }

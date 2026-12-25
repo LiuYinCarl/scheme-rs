@@ -1,5 +1,5 @@
 //! Numeric tower: exact integers (BigInt), exact rationals (BigRational),
-//! inexact reals (f64). Complex numbers are intentionally omitted.
+//! inexact reals (f64), and rectangular complex numbers (`Value::Complex`).
 //!
 //! # 设计要点（规则出处均为 R5RS 6.2 节）
 //!

@@ -10,6 +10,7 @@ use scheme_rs::reader;
 use scheme_rs::repl;
 
 fn main() -> ExitCode {
+    repl::install_panic_hook();
     let mut highlight = true;
     let mut hint = true;
     let mut r6rs = false;

@@ -370,3 +370,58 @@ fn attach_nonexistent_pid_fails_fast_with_diagnostic() {
         run.stderr
     );
 }
+
+#[test]
+fn dap_threads_source_modules_next_and_terminate() {
+    let path = temp_program(
+        "dap_misc",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 5))\n(newline)\n",
+    );
+    let mut c = DapClient::stdio();
+    c.initialize(true);
+    assert_eq!(
+        c.request("launch", json!({"program": path}))["success"],
+        json!(true)
+    );
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"), "{}", ev);
+
+    let threads = c.request("threads", json!({}));
+    assert_eq!(threads["body"]["threads"][0]["id"], json!(1), "{}", threads);
+    let modules = c.request("modules", json!({}));
+    assert_eq!(modules["success"], json!(true), "{}", modules);
+    assert_eq!(modules["body"]["modules"], json!([]));
+    let source = c.request("source", json!({"source": {"path": path}}));
+    assert_eq!(source["success"], json!(true), "{}", source);
+    assert!(
+        source["body"]["content"]
+            .as_str()
+            .is_some_and(|s| s.contains("add1")),
+        "{}",
+        source
+    );
+
+    assert_eq!(
+        c.request("next", json!({"threadId": 1}))["success"],
+        json!(true)
+    );
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("step"), "{}", ev);
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert!(
+        st["body"]["stackFrames"][0]["line"].as_i64().unwrap() >= 2,
+        "{}",
+        st
+    );
+
+    let term = c.request("terminate", json!({}));
+    assert_eq!(term["success"], json!(true), "{}", term);
+    let _ = c.wait_event("terminated");
+    assert!(c.wait_exit(WAIT_TIMEOUT).success());
+}
