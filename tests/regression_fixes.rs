@@ -209,6 +209,38 @@ fn cli_argument_validation() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+
+    let out = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Usage:"));
+
+    let cases: [(&[&str], &str); 8] = [
+        (&["--listen"], "--listen expects"),
+        (&["--listen", "1234", "--stdio"], "mutually exclusive"),
+        (&["--attach", "abc"], "invalid PID"),
+        (&["--attach=abc"], "invalid PID"),
+        (&["--bogus"], "unknown option"),
+        (&["a.scm", "b.scm"], "unexpected argument"),
+        (&["--listen", "0", "missing-file.scm"], "cannot read"),
+        (&["--stdio", "x.scm"], "does not take a program"),
+    ];
+    for (args, needle) in cases {
+        let out = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "args: {:?}", args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(needle),
+            "args {:?}, stderr: {}",
+            args,
+            stderr
+        );
+    }
 }
 
 #[test]

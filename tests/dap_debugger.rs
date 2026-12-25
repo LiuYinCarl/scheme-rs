@@ -8,10 +8,6 @@ use std::time::Duration;
 use common::{temp_program, DapClient, TcpDap};
 use serde_json::{json, Value as Json};
 
-fn test_command(program: &str) -> Command {
-    Command::new(program)
-}
-
 /// Long-running test targets are terminated by the test instead of exiting
 /// normally; discard their coverage profiles to avoid truncated `.profraw`
 /// files breaking `cargo llvm-cov` merging.
@@ -633,7 +629,7 @@ fn dap_tcp_listen_and_attach() {
         "attach",
         "(define (add1 x)\n  (+ x 1))\n(display (add1 5))\n(newline)\n",
     );
-    let mut child = test_command(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
         .args(["--listen", "127.0.0.1:0", &path])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -691,7 +687,7 @@ fn dap_tcp_listen_and_attach() {
 #[test]
 fn dap_tcp_listen_remote_launch() {
     let path = temp_program("remote_launch", "(display \"remote\\n\")\n(newline)\n");
-    let mut child = test_command(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
         .args(["--listen", "127.0.0.1:0"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -943,7 +939,7 @@ fn attach_socket_is_private_and_cleaned_up() {
         "attach_lifecycle",
         "(define (spin n)\n  (if (= n 0)\n      'done\n      (spin (- n 1))))\n(spin 400000)\n",
     );
-    let mut child = test_command(env!("CARGO_BIN_EXE_scheme-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
         .arg(&path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -995,7 +991,7 @@ fn attach_socket_is_private_and_cleaned_up() {
 
     // (exit N) must propagate the exit code and still clean up the socket.
     let exit_path = temp_program("attach_exit", "(exit 7)\n");
-    let mut child = test_command(env!("CARGO_BIN_EXE_scheme-rs"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
         .arg(&exit_path)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

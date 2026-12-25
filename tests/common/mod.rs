@@ -1,9 +1,12 @@
-#![allow(dead_code)]
 //! Shared process/DAP test harness for the debugger end-to-end suite.
 //!
 //! Every blocking operation goes through a bounded timeout and every spawned
 //! process has a `Drop` guard, so a regression fails fast with captured stderr
 //! instead of hanging CI.
+//!
+//! This module is compiled into each integration-test crate, so helpers used
+//! by only some suites carry targeted `dead_code` allowances instead of a
+//! module-wide allow.
 
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -25,6 +28,7 @@ static NEXT_TMP: AtomicUsize = AtomicUsize::new(0);
 /// Killed instrumented child binaries leave corrupt `.profraw` files that
 /// break `cargo llvm-cov` merging. When running under coverage, discard child
 /// profiles; the test binary itself still records library coverage.
+#[allow(dead_code)]
 pub fn disable_child_coverage(cmd: &mut Command) {
     if std::env::var_os("LLVM_PROFILE_FILE").is_some() {
         cmd.env("LLVM_PROFILE_FILE", "/dev/null");
@@ -43,10 +47,12 @@ pub fn temp_program(name: &str, src: &str) -> String {
         .to_string()
 }
 
+#[allow(dead_code)]
 pub struct ChildGuard {
     pub child: Child,
 }
 
+#[allow(dead_code)]
 impl ChildGuard {
     pub fn new(child: Child) -> Self {
         ChildGuard { child }
@@ -79,6 +85,7 @@ impl Drop for ChildGuard {
     }
 }
 
+#[allow(dead_code)]
 pub fn wait_for_socket(pid: u32, timeout: Duration) -> Option<PathBuf> {
     let name = format!("scheme-rs-attach-{}.sock", pid);
     let start = Instant::now();
@@ -108,6 +115,7 @@ pub fn wait_for_socket(pid: u32, timeout: Duration) -> Option<PathBuf> {
     None
 }
 
+#[allow(dead_code)]
 pub fn spawn_scheme_rs_target(
     path: &str,
     env: &[(&str, Option<&str>)],
@@ -133,6 +141,7 @@ pub fn spawn_scheme_rs_target(
     (guard, sock)
 }
 
+#[allow(dead_code)]
 pub fn spawn_listen_server(program: Option<&str>) -> (ChildGuard, String) {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"));
     cmd.args(["--listen", "127.0.0.1:0"])
@@ -163,6 +172,7 @@ pub fn spawn_listen_server(program: Option<&str>) -> (ChildGuard, String) {
     (guard, addr)
 }
 
+#[allow(dead_code)]
 pub struct CliRun {
     pub code: Option<i32>,
     pub stdout: String,
@@ -171,6 +181,7 @@ pub struct CliRun {
 }
 
 impl CliRun {
+    #[allow(dead_code)]
     pub fn assert_success(&self, context: &str) {
         assert!(
             !self.timed_out,
@@ -188,6 +199,7 @@ impl CliRun {
     }
 }
 
+#[allow(dead_code)]
 pub fn run_command_with_input(mut cmd: Command, input: &str, timeout: Duration) -> CliRun {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -237,6 +249,7 @@ pub fn run_command_with_input(mut cmd: Command, input: &str, timeout: Duration) 
     }
 }
 
+#[allow(dead_code)]
 pub fn run_cli_debugger(path: &str, input: &str) -> CliRun {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"));
     cmd.arg(path);
@@ -248,6 +261,7 @@ enum ReaderEvent {
     Err(String),
 }
 
+#[allow(dead_code)]
 pub struct DapClient {
     label: String,
     child: Option<Child>,
@@ -261,6 +275,7 @@ pub struct DapClient {
     stderr_thread: Option<JoinHandle<()>>,
 }
 
+#[allow(dead_code)]
 impl DapClient {
     pub fn spawn() -> DapClient {
         DapClient::stdio()
@@ -529,6 +544,7 @@ impl Drop for DapClient {
     }
 }
 
+#[allow(dead_code)]
 pub struct TcpDap {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -537,6 +553,7 @@ pub struct TcpDap {
     timeout: Duration,
 }
 
+#[allow(dead_code)]
 impl TcpDap {
     pub fn connect(addr: &str) -> TcpDap {
         let stream = TcpStream::connect(addr).expect("connect DAP TCP server");

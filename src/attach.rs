@@ -290,6 +290,91 @@ mod imp {
 
         Some(AttachGuard { path })
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn pending(active: bool) -> PendingAttach {
+            let (event_tx, _event_rx) = mpsc::channel::<Event>();
+            let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCommand>();
+            let _ = cmd_tx;
+            PendingAttach {
+                source_map: None,
+                root_env: crate::builtins::standard_env(),
+                dialect: Dialect::R5rs,
+                cmd_rx,
+                event_tx,
+                pause: Arc::new(AtomicBool::new(false)),
+                abort: Arc::new(AtomicBool::new(false)),
+                active: Arc::new(AtomicBool::new(active)),
+                mailbox: ConfigMailbox::new(),
+            }
+        }
+
+        #[test]
+        fn attach_helpers_cleanup_and_activation_branches() {
+            assert!(!has_attach());
+            PENDING.with(|p| *p.borrow_mut() = None);
+            assert!(!maybe_activate(&Value::Unspecified));
+
+            let pid = 12345;
+            let path = socket_path(pid);
+            assert_eq!(
+                path.file_name().unwrap().to_string_lossy(),
+                format!("scheme-rs-attach-{}.sock", pid)
+            );
+            let candidates = socket_candidates(pid);
+            assert!(!candidates.is_empty());
+            assert_eq!(candidates[0], path);
+
+            // Pending but not yet armed: no session is created.
+            PENDING.with(|p| *p.borrow_mut() = Some(pending(false)));
+            assert!(!maybe_activate(&Value::Unspecified));
+            assert!(!crate::debug::has_session());
+
+            // Armed pending endpoint: the next Eval activates the session.
+            PENDING.with(|p| *p.borrow_mut() = Some(pending(true)));
+            assert!(maybe_activate(&Value::Unspecified));
+            assert!(crate::debug::has_session());
+            crate::debug::uninstall_session();
+            PENDING.with(|p| *p.borrow_mut() = None);
+
+            // Stale-socket cleanup removes only dead PID files.
+            let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("target/tmp/attach-clean-test");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let dead_pid = 2_147_483_647i32;
+            let stale = dir.join(format!("scheme-rs-attach-{}.sock", dead_pid));
+            let other = dir.join("not-a-socket.sock");
+            let bad = dir.join("scheme-rs-attach-notpid.sock");
+            let current = dir.join(format!("scheme-rs-attach-{}.sock", std::process::id()));
+            let zero = dir.join("scheme-rs-attach-0.sock");
+            for f in [&stale, &other, &bad, &current, &zero] {
+                std::fs::write(f, b"").unwrap();
+            }
+            cleanup_stale_sockets(&dir);
+            assert!(!stale.exists());
+            assert!(other.exists());
+            assert!(bad.exists());
+            assert!(current.exists());
+            assert!(zero.exists());
+
+            // Dropping the guard clears the pending state and removes its socket.
+            HAS_ATTACH.with(|c| c.set(true));
+            let guard_path = dir.join("guard.sock");
+            std::fs::write(&guard_path, b"").unwrap();
+            {
+                let _g = AttachGuard {
+                    path: guard_path.clone(),
+                };
+            }
+            assert!(!guard_path.exists());
+            assert!(!has_attach());
+            PENDING.with(|p| assert!(p.borrow().is_none()));
+        }
+    }
 }
 
 #[cfg(unix)]
