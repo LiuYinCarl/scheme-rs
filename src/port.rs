@@ -2,7 +2,8 @@
 //!
 //! 端口统一抽象为"可读字符/可写字符串"的对象，reader 通过 CharSource
 //! 挂在任意输入端口上实现 `read`。当前输入/输出端口是动态绑定
-//! （thread_local），`with-input-from-file` 等通过替换它们生效。
+//! （thread_local），`with-input-from-file` 等通过替换它们生效；它们和
+//! `OUTPUT_HOOK` 一样是线程级状态，同一线程上的环境共享当前端口。
 //!
 //! R6RS 转码层：bytevector/文件端口附带 transcoder 时按 codec
 //! （UTF-8/UTF-16/Latin-1）解码/编码字节，并按 eol-style 折叠/展开行尾，

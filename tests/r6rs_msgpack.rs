@@ -15,8 +15,8 @@ fn ev(src: &str) -> String {
         "{}/tests/scm/r6rs/upstream-msgpack",
         env!("CARGO_MANIFEST_DIR")
     );
-    library::add_search_dir(dir.into());
     let env = standard_env_with(Dialect::R6rs);
+    library::add_search_dir(&env, dir.into());
     match eval_str(src, &env) {
         Ok(v) => write_to_string(&v),
         Err(e) => panic!(

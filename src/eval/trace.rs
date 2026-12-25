@@ -18,6 +18,8 @@ enum TraceKey {
 
 thread_local! {
     /// 被跟踪的过程：key 为过程的稳定标识，value 为展示名。
+    /// `trace`/`untrace` 是线程级调试开关，不按 Env 隔离；同一线程上的
+    /// 多个环境共享这张表。
     static TRACED: RefCell<HashMap<TraceKey, String>> = RefCell::new(HashMap::new());
 }
 

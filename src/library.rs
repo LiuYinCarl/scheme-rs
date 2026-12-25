@@ -10,6 +10,10 @@
 //! `(rnrs ...)` sub-libraries use the report export lists in
 //! `src/library_exports.rs`; unknown or shape-recognized bindings are simply
 //! skipped when the list is registered.
+//!
+//! Library registries, the disk-loading stack and extra search directories
+//! live on the standard root `Env` (via [`crate::env::Env::library_ctx`]),
+//! so multiple standard environments on one thread remain isolated.
 
 use crate::error::EvalError;
 use std::cell::RefCell;
@@ -35,24 +39,34 @@ pub enum Binding {
 
 pub struct Library {
     pub name: String,
-    #[allow(dead_code)]
-    pub env: Rc<Env>,
     pub exports: RefCell<HashMap<Sym, Binding>>,
 }
 
-thread_local! {
-    static REGISTRY: RefCell<HashMap<String, Rc<Library>>> = RefCell::new(HashMap::new());
+/// Per-standard-environment library state. Stored on the standard root
+/// environment; frames reach it through `Env::standard_root`.
+#[derive(Default)]
+pub struct LibraryContext {
+    registry: HashMap<String, Rc<Library>>,
     /// Library names currently being loaded from disk (cycle detection).
-    static LOADING: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    loading: Vec<String>,
     /// Extra library search directories (test/embedding hook).
-    static EXTRA_DIRS: RefCell<Vec<std::path::PathBuf>> = const { RefCell::new(Vec::new()) };
+    search_dirs: Vec<std::path::PathBuf>,
+}
+
+fn library_root(env: &Rc<Env>) -> Rc<Env> {
+    env.standard_root()
+        .unwrap_or_else(|| crate::env::root_of(env))
 }
 
 /// Add a directory searched (first) when resolving a library from disk.
-/// Thread-local so parallel tests do not interfere; intended for tests and
-/// embedding hosts rather than Scheme-level code.
-pub fn add_search_dir(dir: std::path::PathBuf) {
-    EXTRA_DIRS.with(|d| d.borrow_mut().push(dir));
+/// The directory belongs to the standard root of `env`, so separate
+/// environments and parallel tests do not interfere.
+pub fn add_search_dir(env: &Rc<Env>, dir: std::path::PathBuf) {
+    library_root(env)
+        .library_ctx
+        .borrow_mut()
+        .search_dirs
+        .push(dir);
 }
 
 /// R6RS standard library names (export lists live in `library_exports.rs`).
@@ -90,8 +104,8 @@ pub const STANDARD_LIBRARIES: &[&str] = &[
 pub const AUX_SYNTAX: &[&str] = &["else", "=>", "_", "...", "unquote", "unquote-splicing"];
 
 /// Register `(rnrs ...)` as the bindings of `env`. Called whenever a fresh
-/// standard environment is created; the registry is per-thread and is reset
-/// so tests with separate environments do not leak libraries into each other.
+/// standard environment is created; only this root environment's registry
+/// is reset, so other standard environments keep their own libraries.
 pub fn install_standard_libraries(env: &Rc<Env>) {
     let mut exports: HashMap<Sym, Binding> = HashMap::new();
     for (k, v) in env.vars.borrow().iter() {
@@ -118,13 +132,14 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
     env.set_standard_names(exports.keys().copied());
     let full = Rc::new(Library {
         name: "rnrs".to_string(),
-        env: env.clone(),
         exports: RefCell::new(exports),
     });
-    REGISTRY.with(|r| {
-        let mut reg = r.borrow_mut();
-        reg.clear();
-        reg.insert("rnrs".to_string(), full);
+    let root = library_root(env);
+    {
+        let mut ctx = root.library_ctx.borrow_mut();
+        ctx.registry.clear();
+        ctx.loading.clear();
+        ctx.registry.insert("rnrs".to_string(), full);
         // Sublibraries export only what the report gives them; names the
         // implementation does not define (or recognizes only by shape, like
         // `syntax-rules`) resolve to nothing at import time.
@@ -143,39 +158,46 @@ pub fn install_standard_libraries(env: &Rc<Env>) {
                     exports.insert(s, Binding::Keyword(s));
                 }
             }
-            reg.insert(
+            ctx.registry.insert(
                 (*name).to_string(),
                 Rc::new(Library {
                     name: (*name).to_string(),
-                    env: env.clone(),
                     exports: RefCell::new(exports),
                 }),
             );
         }
-    });
-    LOADING.with(|l| l.borrow_mut().clear());
+    }
 }
 
-/// Register a library built by the caller (used by the test harness).
-pub fn register(lib: Rc<Library>) {
-    REGISTRY.with(|r| {
-        r.borrow_mut().insert(lib.name.clone(), lib);
-    });
+/// Register a library in the standard root of `env`.
+pub fn register(env: &Rc<Env>, lib: Rc<Library>) {
+    library_root(env)
+        .library_ctx
+        .borrow_mut()
+        .registry
+        .insert(lib.name.clone(), lib);
 }
 
-/// Register `alias` as another name for an already-registered library.
-/// Used by the test harness to expose Ypsilon's `(core)` as the standard
-/// environment.
-pub fn register_alias(alias: &str, target: &str) -> Result<(), EvalError> {
-    let lib = lookup(target).ok_or_else(|| format!("library alias: unknown {}", target))?;
-    REGISTRY.with(|r| {
-        r.borrow_mut().insert(alias.to_string(), lib);
-    });
+/// Register `alias` as another name for an already-registered library in the
+/// standard root of `env`. Used by the test harness to expose Ypsilon's
+/// `(core)` as the standard environment.
+pub fn register_alias(env: &Rc<Env>, alias: &str, target: &str) -> Result<(), EvalError> {
+    let lib = lookup(env, target).ok_or_else(|| format!("library alias: unknown {}", target))?;
+    library_root(env)
+        .library_ctx
+        .borrow_mut()
+        .registry
+        .insert(alias.to_string(), lib);
     Ok(())
 }
 
-pub fn lookup(name: &str) -> Option<Rc<Library>> {
-    REGISTRY.with(|r| r.borrow().get(name).cloned())
+pub fn lookup(env: &Rc<Env>, name: &str) -> Option<Rc<Library>> {
+    library_root(env)
+        .library_ctx
+        .borrow()
+        .registry
+        .get(name)
+        .cloned()
 }
 
 fn library_name(v: &Value) -> Result<String, EvalError> {
@@ -304,11 +326,13 @@ pub fn eval_library_form(
         }
     }
 
-    register(Rc::new(Library {
-        name,
-        env: lib_env,
-        exports: RefCell::new(exports),
-    }));
+    register(
+        caller_std,
+        Rc::new(Library {
+            name,
+            exports: RefCell::new(exports),
+        }),
+    );
     Ok(())
 }
 
@@ -436,9 +460,16 @@ pub fn import_into(env: &Rc<Env>, spec: &Value) -> Result<(), EvalError> {
 // ---------------------------------------------------------------------------
 // Disk libraries
 
-fn search_dirs() -> Vec<std::path::PathBuf> {
+fn search_dirs(std_env: &Rc<Env>) -> Vec<std::path::PathBuf> {
     let mut dirs = Vec::new();
-    EXTRA_DIRS.with(|d| dirs.extend(d.borrow().iter().cloned()));
+    dirs.extend(
+        library_root(std_env)
+            .library_ctx
+            .borrow()
+            .search_dirs
+            .iter()
+            .cloned(),
+    );
     if let Ok(exe) = std::env::current_exe() {
         if let Some(d) = exe.parent() {
             dirs.push(d.join("lib"));
@@ -451,10 +482,11 @@ fn search_dirs() -> Vec<std::path::PathBuf> {
 }
 
 fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, EvalError> {
-    if let Some(lib) = lookup(name) {
+    if let Some(lib) = lookup(std_env, name) {
         return Ok(lib);
     }
-    if LOADING.with(|l| l.borrow().iter().any(|n| n == name)) {
+    let root = library_root(std_env);
+    if root.library_ctx.borrow().loading.iter().any(|n| n == name) {
         return Err(format!("import: cyclic library dependency: {}", name).into());
     }
     // Try both the plain path (`srfi/:1/lists.sls`) and the scheme-libraries
@@ -472,7 +504,7 @@ fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, EvalErr
         })
         .collect();
     let mut found = None;
-    for dir in search_dirs() {
+    for dir in search_dirs(std_env) {
         for rel in &rels {
             for ext in ["sls", "scm"] {
                 let p = dir.join(rel).with_extension(ext);
@@ -495,7 +527,7 @@ fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, EvalErr
     let (_dialect, forms) = reader::read_program(&src, Dialect::R6rs)
         .map_err(|e| format!("import: {}: {:?}", path.display(), e))?;
 
-    LOADING.with(|l| l.borrow_mut().push(name.to_string()));
+    root.library_ctx.borrow_mut().loading.push(name.to_string());
     let result = (|| -> Result<(), EvalError> {
         let host = Env::new(None);
         host.set_dialect(Dialect::R6rs);
@@ -508,9 +540,10 @@ fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, EvalErr
         crate::library::install_host_syntax(&host, std_env)?;
         eval_program(forms, &host).map(|_| ())
     })();
-    LOADING.with(|l| l.borrow_mut().pop());
+    root.library_ctx.borrow_mut().loading.pop();
     result?;
-    Ok(lookup(name).ok_or_else(|| format!("import: {}: no library defined in file", name))?)
+    lookup(std_env, name)
+        .ok_or_else(|| format!("import: {}: no library defined in file", name).into())
 }
 
 /// Copy the standard environment's macro bindings into a host environment so

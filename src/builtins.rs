@@ -30,7 +30,8 @@ mod bytevector;
 use bytevector::{want_bytevector, want_octet};
 
 thread_local! {
-    /// random 的 xorshift64* 状态（扩展功能，见 docs/extensions.md）
+    /// random 的 xorshift64* 状态（扩展功能，见 docs/extensions.md）。
+    /// 与 `runtime` 的计时起点一样属于线程级进程状态，不随 Env 隔离。
     static RNG_STATE: Cell<u64> = const { Cell::new(0x9E37_79B9_7F4A_7C15) };
     /// runtime 的计时起点（首次调用时初始化）
     static T0: RefCell<Option<Instant>> = const { RefCell::new(None) };

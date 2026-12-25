@@ -68,7 +68,10 @@ pub struct ConstructorDescriptor {
 }
 
 thread_local! {
-    /// Nongenerative record types, keyed by uid.
+    /// Nongenerative record types, keyed by uid. This registry is shared by
+    /// every environment on the thread (R6RS nongenerative uids are
+    /// program-wide); `reset()` clears it when a fresh standard environment
+    /// is created.
     static NG: RefCell<HashMap<Sym, Rc<RecordType>>> = RefCell::new(HashMap::new());
 }
 

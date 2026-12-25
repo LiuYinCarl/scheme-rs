@@ -54,6 +54,10 @@ pub struct Env {
     /// "cannot redefine an imported binding" check. Stored on the standard
     /// root so multiple environments do not overwrite each other.
     standard_names: RefCell<HashSet<Sym>>,
+    /// Per-root library registry, disk-loading stack and extra search dirs.
+    /// Frames use the state of their `std_root`, so separate standard
+    /// environments do not share libraries or search paths.
+    pub(crate) library_ctx: RefCell<crate::library::LibraryContext>,
 }
 
 impl Env {
@@ -68,6 +72,7 @@ impl Env {
             library: Cell::new(false),
             std_root: RefCell::new(std_root),
             standard_names: RefCell::new(HashSet::new()),
+            library_ctx: RefCell::new(crate::library::LibraryContext::default()),
         })
     }
 

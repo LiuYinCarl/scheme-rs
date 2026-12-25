@@ -104,8 +104,52 @@ fn library_loaded_from_disk() {
            (define (double x) (* x 2)))",
     )
     .unwrap();
-    library::add_search_dir(std::path::PathBuf::from(&dir));
-    assert_eq!(ev("(import (foo bar)) (double 21)"), "42");
+    let env = standard_env_with(Dialect::R6rs);
+    library::add_search_dir(&env, std::path::PathBuf::from(&dir));
+    let v = eval_str("(import (foo bar)) (double 21)", &env).unwrap();
+    assert_eq!(write_to_string(&v), "42");
+}
+
+#[test]
+fn libraries_and_search_dirs_are_isolated_between_environments() {
+    let env1 = standard_env_with(Dialect::R6rs);
+    eval_str(
+        "(library (one) (export x) (import (rnrs)) (define x 1))",
+        &env1,
+    )
+    .unwrap();
+    let env2 = standard_env_with(Dialect::R6rs);
+    // Creating env2 must not clear env1's library registry.
+    let v = eval_str("(import (one)) x", &env1).unwrap();
+    assert_eq!(write_to_string(&v), "1");
+    assert!(eval_str("(import (one)) x", &env2).is_err());
+
+    let base = format!(
+        "{}/target/tmp/r6rs-lib-isolation",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let dir1 = format!("{}/d1", base);
+    let dir2 = format!("{}/d2", base);
+    std::fs::create_dir_all(format!("{}/alpha", dir1)).unwrap();
+    std::fs::create_dir_all(format!("{}/beta", dir2)).unwrap();
+    std::fs::write(
+        format!("{}/alpha/only1.sls", dir1),
+        "(library (alpha only1) (export a) (import (rnrs)) (define a 11))",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{}/beta/only2.sls", dir2),
+        "(library (beta only2) (export b) (import (rnrs)) (define b 22))",
+    )
+    .unwrap();
+    library::add_search_dir(&env1, std::path::PathBuf::from(&dir1));
+    library::add_search_dir(&env2, std::path::PathBuf::from(&dir2));
+    let v = eval_str("(import (alpha only1)) a", &env1).unwrap();
+    assert_eq!(write_to_string(&v), "11");
+    let v = eval_str("(import (beta only2)) b", &env2).unwrap();
+    assert_eq!(write_to_string(&v), "22");
+    assert!(eval_str("(import (beta only2)) b", &env1).is_err());
+    assert!(eval_str("(import (alpha only1)) a", &env2).is_err());
 }
 
 #[test]
