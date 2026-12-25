@@ -2,12 +2,13 @@
 
 use super::super::*;
 use super::dispatch_vectors;
+use crate::error::EvalError;
 
 pub(super) fn dispatch_strings(
     m: &mut Machine,
     name: &str,
     args: Vec<Value>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     match name {
         // ---- strings
         "string?" => {

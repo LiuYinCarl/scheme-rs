@@ -5,6 +5,7 @@
 //! the main thread owns the protocol stream, forwards inspection requests to
 //! the worker while stopped, and translates worker events into DAP events.
 
+use crate::error::EvalError;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
@@ -94,7 +95,7 @@ pub(crate) enum InspectRequest {
 pub(crate) enum WorkerCommand {
     Inspect {
         request: InspectRequest,
-        reply: Sender<Result<Json, String>>,
+        reply: Sender<Result<Json, EvalError>>,
     },
     Resume(ResumeAction),
     Quit,
@@ -297,13 +298,13 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
                 } else {
                     WorkerEvent::Terminated {
                         exit_code: 1,
-                        error: Some(e),
+                        error: Some(e.to_string()),
                     }
                 }
             }
             Err(e) => WorkerEvent::Terminated {
                 exit_code: 1,
-                error: Some(e),
+                error: Some(e.to_string()),
             },
         };
         let _ = event_tx.send(Event::Worker(WorkerMessage {
@@ -563,7 +564,7 @@ impl ServerState {
 
     /// Spawn a fresh evaluator worker for the current program/config. The old
     /// worker (if any) must already have been aborted by the caller.
-    fn start_worker(&mut self) -> Result<u64, String> {
+    fn start_worker(&mut self) -> Result<u64, EvalError> {
         let Some(program) = self.program.clone() else {
             return Err("launch first".into());
         };

@@ -100,7 +100,8 @@ fn run_program(
         pause,
         abort,
     ));
-    let value = scheme_rs::debug::with_session(session, || eval::eval_program(forms, &env));
+    let value = scheme_rs::debug::with_session(session, || eval::eval_program(forms, &env))
+        .map_err(|e| e.to_string());
     let stops = stops.borrow().clone();
     RunResult { value, stops }
 }

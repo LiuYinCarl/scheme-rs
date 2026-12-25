@@ -1,12 +1,13 @@
 //! Primitive dispatch group: extensions.
 
 use super::super::*;
+use crate::error::EvalError;
 
 pub(super) fn dispatch_extensions(
     m: &mut Machine,
     name: &str,
     args: Vec<Value>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     match name {
         // ---- extensions（非 R5RS，见 docs/extensions.md）
         "runtime" => {
@@ -34,9 +35,10 @@ pub(super) fn dispatch_extensions(
                 other => Err(format!(
                     "random: not a positive exact integer: {}",
                     write_to_string(other)
-                )),
+                )
+                .into()),
             },
-            _ => Err(format!("random: expected 0 or 1 args, got {}", args.len())),
+            _ => Err(format!("random: expected 0 or 1 args, got {}", args.len()).into()),
         },
         "random-seed" => {
             arity(name, &args, 1)?;
@@ -48,10 +50,9 @@ pub(super) fn dispatch_extensions(
                     RNG_STATE.with(|r| r.set(if s == 0 { 1 } else { s }));
                     ret(Value::Unspecified)
                 }
-                other => Err(format!(
-                    "random-seed: not an integer: {}",
-                    write_to_string(other)
-                )),
+                other => {
+                    Err(format!("random-seed: not an integer: {}", write_to_string(other)).into())
+                }
             }
         }
         "cd" => {
@@ -114,12 +115,13 @@ pub(super) fn dispatch_extensions(
                     return Err(format!(
                         "require: not a symbol: {} (用法: (require 'list))",
                         write_to_string(&args[0])
-                    ))
+                    )
+                    .into())
                 }
             };
             // 模块名会拼成文件路径，拒绝路径穿越
             if module.contains('/') || module.contains('\\') || module.contains("..") {
-                return Err(format!("require: invalid module name: {}", module));
+                return Err(format!("require: invalid module name: {}", module).into());
             }
             let env = evaluator_env(m)?;
             // 记忆化：本环境已加载过的模块直接跳过，不重复求值文件

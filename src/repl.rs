@@ -10,6 +10,7 @@
 //!
 //! 文件执行模式不走这里（见 main.rs）。
 
+use crate::error::EvalError;
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -351,9 +352,9 @@ fn unload_file(
     env: &Rc<Env>,
     loads: &mut HashMap<String, LoadRecord>,
     defs: &mut Vec<(Sym, String)>,
-) -> Result<usize, String> {
+) -> Result<usize, EvalError> {
     let Some(rec) = loads.remove(path) else {
-        return Err(format!("unload: {} 没有加载记录", path));
+        return Err(format!("unload: {} 没有加载记录", path).into());
     };
     let root = global_root(env);
     for (name, old) in rec.saved_vars {
@@ -603,17 +604,19 @@ fn history_file() -> Option<PathBuf> {
 /// 兜底：解释器内部的任何 panic 都降级为普通错误，REPL 不退出。
 /// 入口二进制安装简洁的 panic hook（见 `install_panic_hook`），在 stderr 留下位置信息。
 /// 文件执行模式（main.rs）也复用同一层兜底。
-pub fn catch_internal<T>(f: impl FnOnce() -> T) -> Result<T, String> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
-        let msg = if let Some(s) = p.downcast_ref::<&str>() {
-            (*s).to_string()
-        } else if let Some(s) = p.downcast_ref::<String>() {
-            s.clone()
-        } else {
-            "unknown panic".into()
-        };
-        format!("internal error (this is a bug, please report): {}", msg)
-    })
+pub fn catch_internal<T>(f: impl FnOnce() -> T) -> Result<T, EvalError> {
+    Ok(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+            let msg = if let Some(s) = p.downcast_ref::<&str>() {
+                (*s).to_string()
+            } else if let Some(s) = p.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "unknown panic".into()
+            };
+            format!("internal error (this is a bug, please report): {}", msg)
+        })?,
+    )
 }
 
 /// 求值一个完整输入里的全部 datum；返回最后一个非 unspecified 的结果。
@@ -807,7 +810,7 @@ fn run_interactive(env: &Rc<Env>, highlight: bool, hint: bool) {
                 let _ = rl.add_history_entry(line.as_str());
                 let status = match catch_internal(|| check_input_with(&line, env.dialect())) {
                     Ok(s) => s,
-                    Err(e) => InputStatus::Error(e),
+                    Err(e) => InputStatus::Error(e.to_string()),
                 };
                 match status {
                     InputStatus::Complete(forms) => {
@@ -870,7 +873,7 @@ fn run_plain(env: &Rc<Env>) {
                 buffer.push_str(&line);
                 let status = match catch_internal(|| check_input_with(&buffer, env.dialect())) {
                     Ok(s) => s,
-                    Err(e) => InputStatus::Error(e),
+                    Err(e) => InputStatus::Error(e.to_string()),
                 };
                 match status {
                     InputStatus::Incomplete => {}

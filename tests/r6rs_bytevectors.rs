@@ -20,7 +20,7 @@ fn ev(src: &str) -> String {
 fn ev_err(src: &str) -> String {
     let env = standard_env_with(Dialect::R6rs);
     match eval_str(src, &env) {
-        Err(e) => e,
+        Err(e) => e.to_string(),
         Ok(v) => panic!(
             "expected an error for {:?}, got {}",
             src,

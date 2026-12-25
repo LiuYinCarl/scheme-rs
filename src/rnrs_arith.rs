@@ -9,6 +9,7 @@
 //! arbitrary-precision exact integers with two's-complement semantics, which
 //! is what `num-bigint`'s bit operations implement.
 
+use crate::error::EvalError;
 use num_bigint::BigInt;
 use num_rational::BigRational;
 use num_traits::{One, Signed, ToPrimitive, Zero};
@@ -139,7 +140,7 @@ pub fn is_primitive(name: &str) -> bool {
     NAMES.contains(&name)
 }
 
-fn check_arity(name: &str, args: &[Value]) -> Result<(), String> {
+fn check_arity(name: &str, args: &[Value]) -> Result<(), EvalError> {
     use crate::builtins::{arity, arity_range};
     let any = usize::MAX;
     match name {
@@ -190,7 +191,7 @@ fn check_arity(name: &str, args: &[Value]) -> Result<(), String> {
     }
 }
 
-pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     check_arity(name, args)?;
     // `real->flonum`/`fixnum->flonum` are the flonum names that do not start
     // with `fl`.
@@ -206,23 +207,19 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 // Shared helpers
 
-fn want_big(name: &str, v: &Value) -> Result<BigInt, String> {
+fn want_big(name: &str, v: &Value) -> Result<BigInt, EvalError> {
     match v {
         Value::Int(i) => Ok(i.clone()),
-        _ => Err(format!(
-            "{}: not an exact integer: {}",
-            name,
-            write_to_string(v)
-        )),
+        _ => Err(format!("{}: not an exact integer: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_fx(name: &str, v: &Value) -> Result<i64, String> {
+fn want_fx(name: &str, v: &Value) -> Result<i64, EvalError> {
     match v {
-        Value::Int(i) => i
+        Value::Int(i) => Ok(i
             .to_i64()
-            .ok_or_else(|| format!("{}: not a fixnum: {}", name, i)),
-        _ => Err(format!("{}: not a fixnum: {}", name, write_to_string(v))),
+            .ok_or_else(|| format!("{}: not a fixnum: {}", name, i))?),
+        _ => Err(format!("{}: not a fixnum: {}", name, write_to_string(v)).into()),
     }
 }
 
@@ -230,23 +227,23 @@ fn fx(i: i64) -> Value {
     Value::Int(BigInt::from(i))
 }
 
-fn fx_of_big(name: &str, x: BigInt) -> Result<Value, String> {
-    x.to_i64()
+fn fx_of_big(name: &str, x: BigInt) -> Result<Value, EvalError> {
+    Ok(x.to_i64()
         .map(fx)
-        .ok_or_else(|| format!("{}: fixnum overflow", name))
+        .ok_or_else(|| format!("{}: fixnum overflow", name))?)
 }
 
-fn want_index(name: &str, v: &Value) -> Result<usize, String> {
+fn want_index(name: &str, v: &Value) -> Result<usize, EvalError> {
     match v {
-        Value::Int(i) => i
+        Value::Int(i) => Ok(i
             .to_usize()
-            .ok_or_else(|| format!("{}: bad index: {}", name, i)),
-        _ => Err(format!("{}: bad index: {}", name, write_to_string(v))),
+            .ok_or_else(|| format!("{}: bad index: {}", name, i))?),
+        _ => Err(format!("{}: bad index: {}", name, write_to_string(v)).into()),
     }
 }
 
 /// R6RS 11.4: only exact integers are accepted by the bitwise library.
-fn want_bit_index(name: &str, v: &Value) -> Result<usize, String> {
+fn want_bit_index(name: &str, v: &Value) -> Result<usize, EvalError> {
     want_index(name, v)
 }
 
@@ -272,7 +269,7 @@ fn field_mask(width: usize) -> BigInt {
 // ---------------------------------------------------------------------------
 // (rnrs arithmetic bitwise)
 
-fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
         "bitwise-not" => Ok(Value::Int(!want_big(name, &args[0])?)),
         "bitwise-and" => {
@@ -334,7 +331,7 @@ fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let out = match bit {
                 0 => x & !mask,
                 1 => x | mask,
-                b => return Err(format!("{}: bit must be 0 or 1, got {}", name, b)),
+                b => return Err(format!("{}: bit must be 0 or 1, got {}", name, b).into()),
             };
             Ok(Value::Int(out))
         }
@@ -343,7 +340,7 @@ fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let start = want_bit_index(name, &args[1])?;
             let end = want_bit_index(name, &args[2])?;
             if end < start {
-                return Err(format!("{}: end < start", name));
+                return Err(format!("{}: end < start", name).into());
             }
             Ok(Value::Int((&x >> start) & field_mask(end - start)))
         }
@@ -353,7 +350,7 @@ fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let end = want_bit_index(name, &args[2])?;
             let from = want_big(name, &args[3])?;
             if end < start {
-                return Err(format!("{}: end < start", name));
+                return Err(format!("{}: end < start", name).into());
             }
             let mask = field_mask(end - start) << start;
             let from_field = (&from & field_mask(end - start)) << start;
@@ -368,7 +365,7 @@ fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let x = want_big(name, &args[0])?;
             let k = want_fx(name, &args[1])?;
             if k < 0 {
-                return Err(format!("{}: negative shift", name));
+                return Err(format!("{}: negative shift", name).into());
             }
             shift(&x, k).map(Value::Int)
         }
@@ -376,7 +373,7 @@ fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let x = want_big(name, &args[0])?;
             let k = want_fx(name, &args[1])?;
             if k < 0 {
-                return Err(format!("{}: negative shift", name));
+                return Err(format!("{}: negative shift", name).into());
             }
             shift(&x, -k).map(Value::Int)
         }
@@ -393,11 +390,11 @@ fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let end = want_bit_index(name, &args[2])?;
             reverse_field(&x, start, end).map(Value::Int)
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }
 
-fn shift(x: &BigInt, k: i64) -> Result<BigInt, String> {
+fn shift(x: &BigInt, k: i64) -> Result<BigInt, EvalError> {
     if k >= 0 {
         let k = usize::try_from(k).map_err(|_| "shift: too large".to_string())?;
         if k > MAX_SHIFT {
@@ -410,7 +407,7 @@ fn shift(x: &BigInt, k: i64) -> Result<BigInt, String> {
     }
 }
 
-fn rotate_field(x: &BigInt, start: usize, end: usize, count: usize) -> Result<BigInt, String> {
+fn rotate_field(x: &BigInt, start: usize, end: usize, count: usize) -> Result<BigInt, EvalError> {
     if end < start {
         return Err("rotate-bit-field: end < start".into());
     }
@@ -429,7 +426,7 @@ fn rotate_field(x: &BigInt, start: usize, end: usize, count: usize) -> Result<Bi
     Ok((x & !(&mask << start)) | (rotated << start))
 }
 
-fn reverse_field(x: &BigInt, start: usize, end: usize) -> Result<BigInt, String> {
+fn reverse_field(x: &BigInt, start: usize, end: usize) -> Result<BigInt, EvalError> {
     if end < start {
         return Err("reverse-bit-field: end < start".into());
     }
@@ -450,7 +447,7 @@ fn reverse_field(x: &BigInt, start: usize, end: usize) -> Result<BigInt, String>
 // ---------------------------------------------------------------------------
 // (rnrs arithmetic fixnums)
 
-fn fixnum_compare(name: &str, args: &[Value], op: &str) -> Result<Value, String> {
+fn fixnum_compare(name: &str, args: &[Value], op: &str) -> Result<Value, EvalError> {
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(want_fx(name, a)?);
@@ -501,7 +498,7 @@ fn div_mod_i64(x: i64, y: i64) -> (i64, i64) {
     (d as i64, m as i64)
 }
 
-fn fixnum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+fn fixnum_dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
         "fixnum?" => Ok(Value::Bool(
             matches!(&args[0], Value::Int(i) if i.to_i64().is_some()),
@@ -553,10 +550,10 @@ fn fixnum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             }
             let first = want_fx(name, &args[0])?;
             if args.len() == 1 {
-                return first
+                return Ok(first
                     .checked_neg()
                     .map(fx)
-                    .ok_or_else(|| format!("{}: fixnum overflow", name));
+                    .ok_or_else(|| format!("{}: fixnum overflow", name))?);
             }
             let mut acc = first;
             for a in &args[1..] {
@@ -570,7 +567,7 @@ fn fixnum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let x = want_fx(name, &args[0])?;
             let y = want_fx(name, &args[1])?;
             if y == 0 {
-                return Err(format!("{}: division by zero", name));
+                return Err(format!("{}: division by zero", name).into());
             }
             let (d, m) = div_mod_i64(x, y);
             match name {
@@ -583,7 +580,7 @@ fn fixnum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let x = want_fx(name, &args[0])?;
             let y = want_fx(name, &args[1])?;
             if y == 0 {
-                return Err(format!("{}: division by zero", name));
+                return Err(format!("{}: division by zero", name).into());
             }
             let (d, m) = div0_i64(x, y);
             match name {
@@ -655,7 +652,7 @@ fn fixnum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                 ((&BigInt::from(x) >> i) & BigInt::one()) == BigInt::one(),
             ))
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }
 
@@ -678,16 +675,16 @@ fn is_fx_operand(bitwise: &str) -> bool {
 // ---------------------------------------------------------------------------
 // (rnrs arithmetic flonums)
 
-fn want_fl(name: &str, v: &Value) -> Result<f64, String> {
+fn want_fl(name: &str, v: &Value) -> Result<f64, EvalError> {
     match v {
         Value::Real(f) => Ok(*f),
-        Value::Int(i) => i
+        Value::Int(i) => Ok(i
             .to_f64()
-            .ok_or_else(|| format!("{}: not a flonum: {}", name, i)),
-        Value::Rational(r) => r
+            .ok_or_else(|| format!("{}: not a flonum: {}", name, i))?),
+        Value::Rational(r) => Ok(r
             .to_f64()
-            .ok_or_else(|| format!("{}: not a flonum: {}", name, write_to_string(v))),
-        _ => Err(format!("{}: not a flonum: {}", name, write_to_string(v))),
+            .ok_or_else(|| format!("{}: not a flonum: {}", name, write_to_string(v)))?),
+        _ => Err(format!("{}: not a flonum: {}", name, write_to_string(v)).into()),
     }
 }
 
@@ -695,7 +692,7 @@ fn fl(f: f64) -> Value {
     Value::Real(f)
 }
 
-fn fl_compare(name: &str, args: &[Value], op: &str) -> Result<Value, String> {
+fn fl_compare(name: &str, args: &[Value], op: &str) -> Result<Value, EvalError> {
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(want_fl(name, a)?);
@@ -719,7 +716,7 @@ fn fl_div0(x: f64, y: f64) -> (f64, f64) {
     (q, x - y * q)
 }
 
-fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
         "flonum?" => Ok(Value::Bool(matches!(&args[0], Value::Real(_)))),
         "fixnum->flonum" => {
@@ -749,7 +746,7 @@ fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "flodd?" | "fleven?" => {
             let f = want_fl(name, &args[0])?;
             if !f.is_finite() || f.fract() != 0.0 {
-                return Err(format!("{}: not an integer", name));
+                return Err(format!("{}: not an integer", name).into());
             }
             let odd = (f % 2.0).abs() == 1.0;
             Ok(Value::Bool(if name == "flodd?" { odd } else { !odd }))
@@ -814,7 +811,7 @@ fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let x = want_fl(name, &args[0])?;
             let y = want_fl(name, &args[1])?;
             if y == 0.0 {
-                return Err(format!("{}: division by zero", name));
+                return Err(format!("{}: division by zero", name).into());
             }
             let d = (x / y).floor();
             let m = x - y * d;
@@ -828,7 +825,7 @@ fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let x = want_fl(name, &args[0])?;
             let y = want_fl(name, &args[1])?;
             if y == 0.0 {
-                return Err(format!("{}: division by zero", name));
+                return Err(format!("{}: division by zero", name).into());
             }
             let (d, m) = fl_div0(x, y);
             match name {
@@ -880,6 +877,6 @@ fn flonum_dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let y = want_fl(name, &args[1])?;
             Ok(fl(x.powf(y)))
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }

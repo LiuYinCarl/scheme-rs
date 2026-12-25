@@ -2,12 +2,13 @@
 
 use super::super::*;
 use super::dispatch_symbols;
+use crate::error::EvalError;
 
 pub(super) fn dispatch_pairs(
     m: &mut Machine,
     name: &str,
     args: Vec<Value>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     match name {
         // ---- pairs / lists
         "cons" => {
@@ -126,7 +127,7 @@ pub(super) fn dispatch_pairs(
                 match cur {
                     Value::Pair(p) => {
                         if !seen.insert(Rc::as_ptr(&p) as usize) {
-                            return Err(format!("{}: circular list", name));
+                            return Err(format!("{}: circular list", name).into());
                         }
                         let (a, d) = {
                             let b = p.borrow();
@@ -155,7 +156,7 @@ pub(super) fn dispatch_pairs(
                 match cur {
                     Value::Pair(p) => {
                         if !seen.insert(Rc::as_ptr(&p) as usize) {
-                            return Err(format!("{}: circular list", name));
+                            return Err(format!("{}: circular list", name).into());
                         }
                         let (a, d) = {
                             let b = p.borrow();

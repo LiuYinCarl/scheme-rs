@@ -9,6 +9,7 @@
 //! `define-record-type` is expanded to a `begin` of definitions by
 //! [`expand_define_record_type`].
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -110,59 +111,62 @@ pub fn is_primitive(name: &str) -> bool {
     NAMES.contains(&name)
 }
 
-fn want_rtd(name: &str, v: &Value) -> Result<Rc<RecordType>, String> {
+fn want_rtd(name: &str, v: &Value) -> Result<Rc<RecordType>, EvalError> {
     match v {
         Value::RecordType(t) => Ok(t.clone()),
         _ => Err(format!(
             "{}: not a record-type descriptor: {}",
             name,
             write_to_string(v)
-        )),
+        )
+        .into()),
     }
 }
 
-fn want_record(name: &str, v: &Value) -> Result<Rc<Record>, String> {
+fn want_record(name: &str, v: &Value) -> Result<Rc<Record>, EvalError> {
     match v {
         Value::Record(r) => Ok(r.clone()),
-        _ => Err(format!("{}: not a record: {}", name, write_to_string(v))),
+        _ => Err(format!("{}: not a record: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_cd(name: &str, v: &Value) -> Result<Rc<ConstructorDescriptor>, String> {
+fn want_cd(name: &str, v: &Value) -> Result<Rc<ConstructorDescriptor>, EvalError> {
     match v {
         Value::ConstructorDescriptor(cd) => Ok(cd.clone()),
         _ => Err(format!(
             "{}: not a record-constructor descriptor: {}",
             name,
             write_to_string(v)
-        )),
+        )
+        .into()),
     }
 }
 
-fn want_index(name: &str, v: &Value) -> Result<usize, String> {
+fn want_index(name: &str, v: &Value) -> Result<usize, EvalError> {
     match v {
-        Value::Int(i) => i
+        Value::Int(i) => Ok(i
             .to_usize()
-            .ok_or_else(|| format!("{}: bad field index: {}", name, i)),
-        _ => Err(format!("{}: bad field index: {}", name, write_to_string(v))),
+            .ok_or_else(|| format!("{}: bad field index: {}", name, i))?),
+        _ => Err(format!("{}: bad field index: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_bool(name: &str, v: &Value) -> Result<bool, String> {
+fn want_bool(name: &str, v: &Value) -> Result<bool, EvalError> {
     match v {
         Value::Bool(b) => Ok(*b),
-        _ => Err(format!("{}: not a boolean: {}", name, write_to_string(v))),
+        _ => Err(format!("{}: not a boolean: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_fields_vector(v: &Value) -> Result<(Vec<Sym>, Vec<bool>), String> {
+fn want_fields_vector(v: &Value) -> Result<(Vec<Sym>, Vec<bool>), EvalError> {
     let items = match v {
         Value::Vector(items) => items.borrow().clone(),
         _ => {
             return Err(format!(
                 "make-record-type-descriptor: fields must be a vector: {}",
                 write_to_string(v)
-            ))
+            )
+            .into())
         }
     };
     let mut names = Vec::new();
@@ -178,7 +182,8 @@ fn want_fields_vector(v: &Value) -> Result<(Vec<Sym>, Vec<bool>), String> {
                 return Err(format!(
                     "make-record-type-descriptor: bad field spec: {}",
                     write_to_string(&spec)
-                ))
+                )
+                .into())
             }
         };
         names.push(name);
@@ -187,9 +192,9 @@ fn want_fields_vector(v: &Value) -> Result<(Vec<Sym>, Vec<bool>), String> {
     Ok((names, mutable))
 }
 
-fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
+fn make_rtd(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     if args.len() != 6 {
-        return Err(format!("{}: expected 6 arguments", name));
+        return Err(format!("{}: expected 6 arguments", name).into());
     }
     let type_name = match &args[0] {
         Value::Symbol(s) => *s,
@@ -198,7 +203,8 @@ fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
                 "{}: name must be a symbol: {}",
                 name,
                 write_to_string(other)
-            ))
+            )
+            .into())
         }
     };
     let parent = match &args[1] {
@@ -207,7 +213,7 @@ fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
     };
     if let Some(p) = &parent {
         if p.sealed {
-            return Err(format!("{}: parent record type is sealed", name));
+            return Err(format!("{}: parent record type is sealed", name).into());
         }
     }
     let uid = match &args[2] {
@@ -218,7 +224,8 @@ fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
                 "{}: uid must be #f or an identifier: {}",
                 name,
                 write_to_string(other)
-            ))
+            )
+            .into())
         }
     };
     let sealed = want_bool(name, &args[3])?;
@@ -240,7 +247,8 @@ fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
                     "{}: nongenerative uid {} reused with a different definition",
                     name,
                     sym_str(u)
-                ));
+                )
+                .into());
             }
             return Ok(Value::RecordType(rtd));
         }
@@ -262,7 +270,7 @@ fn make_rtd(name: &str, args: &[Value]) -> Result<Value, String> {
     Ok(Value::RecordType(rtd))
 }
 
-pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     use crate::builtins::arity;
     match name {
         "%%make-rtd" | "make-record-type-descriptor" => arity(name, args, 6)?,
@@ -282,7 +290,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let cd = rtd.cd.borrow().clone();
             match cd {
                 Some(cd) => Ok(Value::ConstructorDescriptor(cd)),
-                None => Err(format!("{}: no constructor descriptor", name)),
+                None => Err(format!("{}: no constructor descriptor", name).into()),
             }
         }
         "%%rtd-set-cd!" => {
@@ -293,7 +301,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         }
         "%%make-cd" => {
             if args.len() != 3 {
-                return Err(format!("{}: expected 3 arguments", name));
+                return Err(format!("{}: expected 3 arguments", name).into());
             }
             let rtd = want_rtd(name, &args[0])?;
             let parent = match &args[1] {
@@ -329,7 +337,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         }
         "%%record-make" => {
             if args.len() != 2 {
-                return Err(format!("{}: expected 2 arguments", name));
+                return Err(format!("{}: expected 2 arguments", name).into());
             }
             let rtd = want_rtd(name, &args[0])?;
             let values = proper_list(&args[1])
@@ -340,7 +348,8 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                     name,
                     rtd.total_fields(),
                     values.len()
-                ));
+                )
+                .into());
             }
             Ok(Value::Record(Rc::new(Record {
                 rtd: RefCell::new(rtd),
@@ -349,7 +358,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         }
         "%%record-extend!" => {
             if args.len() != 3 {
-                return Err(format!("{}: expected 3 arguments", name));
+                return Err(format!("{}: expected 3 arguments", name).into());
             }
             let rec = want_record(name, &args[0])?;
             let rtd = want_rtd(name, &args[1])?;
@@ -357,11 +366,11 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                 .ok_or_else(|| format!("{}: field values must be a list", name))?;
             let cur = rec.rtd.borrow().clone();
             if !rtd.is_a(&cur) && !std::ptr::eq(rtd.as_ref(), cur.as_ref()) {
-                return Err(format!("{}: record type is not a subtype", name));
+                return Err(format!("{}: record type is not a subtype", name).into());
             }
             if values.len() != rtd.fields.len() || rec.fields.borrow().len() != rtd.parent_fields()
             {
-                return Err(format!("{}: field count mismatch", name));
+                return Err(format!("{}: field count mismatch", name).into());
             }
             rec.fields.borrow_mut().extend(values);
             *rec.rtd.borrow_mut() = rtd;
@@ -379,17 +388,17 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         }
         "%%record-ref" => {
             if args.len() != 3 {
-                return Err(format!("{}: expected 3 arguments", name));
+                return Err(format!("{}: expected 3 arguments", name).into());
             }
             let rtd = want_rtd(name, &args[0])?;
             let k = want_index(name, &args[1])?;
             let rec = want_record(name, &args[2])?;
             let cur = rec.rtd.borrow().clone();
             if !cur.is_a(&rtd) {
-                return Err(format!("{}: record is not of the requested type", name));
+                return Err(format!("{}: record is not of the requested type", name).into());
             }
             if k >= rtd.fields.len() {
-                return Err(format!("{}: field index out of range", name));
+                return Err(format!("{}: field index out of range", name).into());
             }
             let abs = rtd.parent_fields() + k;
             let out = rec.fields.borrow()[abs].clone();
@@ -397,17 +406,17 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         }
         "%%record-set!" => {
             if args.len() != 4 {
-                return Err(format!("{}: expected 4 arguments", name));
+                return Err(format!("{}: expected 4 arguments", name).into());
             }
             let rtd = want_rtd(name, &args[0])?;
             let k = want_index(name, &args[1])?;
             let rec = want_record(name, &args[2])?;
             let cur = rec.rtd.borrow().clone();
             if !cur.is_a(&rtd) {
-                return Err(format!("{}: record is not of the requested type", name));
+                return Err(format!("{}: record is not of the requested type", name).into());
             }
             if k >= rtd.fields.len() || !rtd.mutable[k] {
-                return Err(format!("{}: field is not mutable", name));
+                return Err(format!("{}: field is not mutable", name).into());
             }
             let abs = rtd.parent_fields() + k;
             rec.fields.borrow_mut()[abs] = args[3].clone();
@@ -421,7 +430,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let rec = want_record(name, &args[0])?;
             let rtd = rec.rtd.borrow().clone();
             if rtd.is_opaque() {
-                return Err("record-rtd: record type is opaque".to_string());
+                return Err("record-rtd: record type is opaque".to_string().into());
             }
             Ok(Value::RecordType(rtd))
         }
@@ -465,11 +474,11 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let rtd = want_rtd(name, &args[0])?;
             let k = want_index(name, &args[1])?;
             if k >= rtd.mutable.len() {
-                return Err(format!("{}: field index out of range", name));
+                return Err(format!("{}: field index out of range", name).into());
             }
             Ok(Value::Bool(rtd.mutable[k]))
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }
 
@@ -491,7 +500,7 @@ fn define_form(name: Sym, expr: Value) -> Value {
 /// definitions (R6RS 6.2). The protocol is an ordinary expression: the
 /// expansion calls `make-record-constructor-descriptor` and
 /// `record-constructor`, both defined in Scheme in the builtin prelude.
-pub fn expand_define_record_type(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub fn expand_define_record_type(args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("define-record-type: malformed".into());
     }
@@ -583,7 +592,8 @@ pub fn expand_define_record_type(args: &[Value], env: &Rc<Env>) -> Result<Value,
                                     return Err(format!(
                                         "define-record-type: bad field: {}",
                                         write_to_string(spec)
-                                    ))
+                                    )
+                                    .into())
                                 }
                             }
                         }
@@ -617,7 +627,7 @@ pub fn expand_define_record_type(args: &[Value], env: &Rc<Env>) -> Result<Value,
             }
             "sealed" | "opaque" => {
                 if parts.len() != 2 {
-                    return Err(format!("define-record-type: bad {} clause", key));
+                    return Err(format!("define-record-type: bad {} clause", key).into());
                 }
                 let b = want_bool("define-record-type", &parts[1])?;
                 if key == "sealed" {
@@ -633,7 +643,7 @@ pub fn expand_define_record_type(args: &[Value], env: &Rc<Env>) -> Result<Value,
                     None => None,
                 });
             }
-            other => return Err(format!("define-record-type: unknown clause: {}", other)),
+            other => return Err(format!("define-record-type: unknown clause: {}", other).into()),
         }
     }
     if parent.is_some() && parent_rtd.is_some() {

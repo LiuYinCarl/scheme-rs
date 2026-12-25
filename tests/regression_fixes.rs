@@ -13,7 +13,7 @@ fn try_eval(src: &str) -> Result<String, String> {
     let r = catch_unwind(AssertUnwindSafe(|| eval_str(src, &env)));
     match r {
         Ok(Ok(v)) => Ok(write_to_string(&v)),
-        Ok(Err(e)) => Err(e),
+        Ok(Err(e)) => Err(e.to_string()),
         Err(_) => panic!("interpreter panicked on {:?}", src),
     }
 }
@@ -304,4 +304,25 @@ fn multiple_standard_environments_stay_isolated() {
         write_to_string(&eval_str("(read (open-input-string \"#\\\\x41\"))", &e2).unwrap()),
         "#\\A"
     );
+}
+
+#[test]
+fn errors_are_typed_without_string_sentinels() {
+    use scheme_rs::error::ErrorKind;
+    let env = standard_env_with(Dialect::R6rs);
+    let err = match eval_str("(car 5)", &env) {
+        Err(e) => e,
+        Ok(_) => panic!("expected an assertion error"),
+    };
+    assert_eq!(err.kind(), ErrorKind::Assertion);
+    assert_eq!(err.to_string(), "car: not a pair: 5");
+    assert!(!err.contains('\u{1}'));
+    let err2 = eval_str("(read (open-input-string \"#\\\\x41\"))", &env);
+    assert!(err2.is_ok());
+    let abort = scheme_rs::debug::abort_error();
+    assert!(scheme_rs::debug::is_abort(&abort));
+    assert_eq!(scheme_rs::debug::parse_exit_error(&abort), None);
+    let exit = scheme_rs::debug::exit_error(7);
+    assert!(!scheme_rs::debug::is_abort(&exit));
+    assert_eq!(scheme_rs::debug::parse_exit_error(&exit), Some(7));
 }

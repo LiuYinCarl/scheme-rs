@@ -6,6 +6,7 @@
 //! 通过往 Machine 上压续延帧、返回 `State::Apply`/`State::Eval` 来完成，
 //! 因此它们同样享受尾调用与续延语义（map 因而是 call/cc 安全的）。
 
+use crate::error::EvalError;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -42,7 +43,7 @@ thread_local! {
 /// Standard root environment of the current evaluation Machine. Used by
 /// builtins that need the interaction/global environment (`load`, `require`,
 /// `read` dialect, `environment`, trace lookup, ...).
-fn evaluator_env(m: &Machine) -> Result<Rc<Env>, String> {
+fn evaluator_env(m: &Machine) -> Result<Rc<Env>, EvalError> {
     let root = m
         .root_env()
         .ok_or_else(|| "internal error: evaluator has no root environment".to_string())?;
@@ -512,13 +513,13 @@ fn module_search_dirs() -> Vec<std::path::PathBuf> {
 }
 
 /// 在搜索路径里找 <名字>.scm 并读入；找不到时报错并列出可用模块。
-fn load_module(module: &str) -> Result<String, String> {
+fn load_module(module: &str) -> Result<String, EvalError> {
     let file = format!("{}.scm", module);
     for dir in module_search_dirs() {
         let p = dir.join(&file);
         if p.is_file() {
-            return std::fs::read_to_string(&p)
-                .map_err(|e| format!("require: {}: {}", p.display(), e));
+            return Ok(std::fs::read_to_string(&p)
+                .map_err(|e| format!("require: {}: {}", p.display(), e))?);
         }
     }
     let mut available: Vec<String> = Vec::new();
@@ -545,19 +546,21 @@ fn load_module(module: &str) -> Result<String, String> {
             "require: unknown module: {} (未找到标准库目录，搜索过: {})",
             module,
             searched.join(", ")
-        ))
+        )
+        .into())
     } else {
         Err(format!(
             "require: unknown module: {} (可用: {})",
             module,
             available.join(" ")
-        ))
+        )
+        .into())
     }
 }
 
 /// Errors caused by a bad call (wrong arity or argument type) map to the
 /// R6RS `&assertion` condition type.
-fn assert_err(msg: impl Into<String>) -> String {
+fn assert_err(msg: impl Into<String>) -> EvalError {
     crate::error::tag("assertion", msg)
 }
 
@@ -589,7 +592,7 @@ fn transcoder_codec(v: &Value) -> String {
     }
 }
 
-pub(crate) fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> {
+pub(crate) fn arity(name: &str, args: &[Value], n: usize) -> Result<(), EvalError> {
     if args.len() != n {
         Err(assert_err(format!(
             "{}: expected {} args, got {}",
@@ -604,7 +607,12 @@ pub(crate) fn arity(name: &str, args: &[Value], n: usize) -> Result<(), String> 
 
 /// 参数个数需在 [lo, hi] 区间内；hi 传 usize::MAX 表示"至少 lo 个"。
 /// 措辞与 arity() 一致。
-pub(crate) fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> Result<(), String> {
+pub(crate) fn arity_range(
+    name: &str,
+    args: &[Value],
+    lo: usize,
+    hi: usize,
+) -> Result<(), EvalError> {
     if args.len() < lo || args.len() > hi {
         let want = if hi == usize::MAX {
             format!("at least {}", lo)
@@ -624,7 +632,7 @@ pub(crate) fn arity_range(name: &str, args: &[Value], lo: usize, hi: usize) -> R
     }
 }
 
-fn want_pair(name: &str, v: &Value) -> Result<Rc<RefCell<Pair>>, String> {
+fn want_pair(name: &str, v: &Value) -> Result<Rc<RefCell<Pair>>, EvalError> {
     match v {
         Value::Pair(p) => Ok(p.clone()),
         _ => Err(assert_err(format!(
@@ -635,7 +643,7 @@ fn want_pair(name: &str, v: &Value) -> Result<Rc<RefCell<Pair>>, String> {
     }
 }
 
-fn want_str(name: &str, v: &Value) -> Result<Rc<RefCell<String>>, String> {
+fn want_str(name: &str, v: &Value) -> Result<Rc<RefCell<String>>, EvalError> {
     match v {
         Value::Str(s) => Ok(s.clone()),
         _ => Err(assert_err(format!(
@@ -646,7 +654,7 @@ fn want_str(name: &str, v: &Value) -> Result<Rc<RefCell<String>>, String> {
     }
 }
 
-fn want_char(name: &str, v: &Value) -> Result<char, String> {
+fn want_char(name: &str, v: &Value) -> Result<char, EvalError> {
     match v {
         Value::Char(c) => Ok(*c),
         _ => Err(assert_err(format!(
@@ -657,13 +665,13 @@ fn want_char(name: &str, v: &Value) -> Result<char, String> {
     }
 }
 
-fn want_usize(name: &str, v: &Value) -> Result<usize, String> {
+fn want_usize(name: &str, v: &Value) -> Result<usize, EvalError> {
     want_usize_as(name, "bad index", v)
 }
 
 /// 转 usize；what 是失败措辞（"bad index"/"bad length"/"bad code point" 等），
 /// 让调用点报出与语义相符的错误。
-fn want_usize_as(name: &str, what: &str, v: &Value) -> Result<usize, String> {
+fn want_usize_as(name: &str, what: &str, v: &Value) -> Result<usize, EvalError> {
     match v {
         Value::Int(i) => num_traits::ToPrimitive::to_usize(i)
             .ok_or_else(|| assert_err(format!("{}: {}: {}", name, what, i))),
@@ -675,7 +683,7 @@ fn want_usize_as(name: &str, what: &str, v: &Value) -> Result<usize, String> {
     }
 }
 
-fn want_radix(name: &str, v: &Value) -> Result<u32, String> {
+fn want_radix(name: &str, v: &Value) -> Result<u32, EvalError> {
     let n = want_usize(name, v)?;
     if !(2..=36).contains(&n) {
         return Err(assert_err(format!(
@@ -686,7 +694,7 @@ fn want_radix(name: &str, v: &Value) -> Result<u32, String> {
     Ok(n as u32)
 }
 
-fn want_vec(name: &str, v: &Value) -> Result<Rc<crate::value::VectorObj>, String> {
+fn want_vec(name: &str, v: &Value) -> Result<Rc<crate::value::VectorObj>, EvalError> {
     match v {
         Value::Vector(x) => Ok(x.clone()),
         _ => Err(assert_err(format!(
@@ -697,14 +705,14 @@ fn want_vec(name: &str, v: &Value) -> Result<Rc<crate::value::VectorObj>, String
     }
 }
 
-fn want_port_in(name: &str, v: &Value) -> Result<Rc<Port>, String> {
+fn want_port_in(name: &str, v: &Value) -> Result<Rc<Port>, EvalError> {
     match v {
         Value::Port(p) if p.input => Ok(p.clone()),
         _ => Err(assert_err(format!("{}: not an input port", name))),
     }
 }
 
-fn want_port_out(name: &str, v: &Value) -> Result<Rc<Port>, String> {
+fn want_port_out(name: &str, v: &Value) -> Result<Rc<Port>, EvalError> {
     match v {
         Value::Port(p) if p.output => Ok(p.clone()),
         _ => Err(assert_err(format!("{}: not an output port", name))),
@@ -755,7 +763,7 @@ fn custom_write_step(
     obj: Value,
     start: usize,
     count: usize,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     let Some(w) = p.custom_write_proc() else {
         return Err(assert_err("custom port: no write! procedure"));
     };
@@ -904,7 +912,11 @@ fn custom_answer(p: &Rc<Port>, op: &mut CustomOp) -> Option<State> {
 
 /// Drive a custom-port read: answer from the buffer, or apply the port's
 /// `read!` procedure (pushing a [`ContKind::CustomPort`] frame).
-pub fn custom_read_step(m: &mut Machine, p: Rc<Port>, mut op: CustomOp) -> Result<State, String> {
+pub fn custom_read_step(
+    m: &mut Machine,
+    p: Rc<Port>,
+    mut op: CustomOp,
+) -> Result<State, EvalError> {
     if let Some(st) = custom_answer(&p, &mut op) {
         return Ok(st);
     }
@@ -941,7 +953,7 @@ pub fn custom_resume(
     op: CustomOp,
     temp: &Option<Value>,
     v: &Value,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     match op {
         CustomOp::Write => ret(Value::Unspecified),
         CustomOp::GetPos => match v {
@@ -975,7 +987,7 @@ pub fn custom_resume(
 /// Wrap a port-level decoding/encoding failure into the R6RS `&i/o-*`
 /// condition tag. `bad_char` carries the unencodable character for
 /// `&i/o-encoding` when known.
-fn io_kind_error_str(msg: &str, who: &str) -> String {
+fn io_kind_error_str(msg: &str, who: &str) -> EvalError {
     let (kind, text) = if msg.starts_with("decoding error") {
         ("i/o-decoding", msg.to_string())
     } else if msg.starts_with("encoding error") {
@@ -1003,7 +1015,7 @@ fn extract_char_from_encoding_error(msg: &str) -> Option<char> {
     }
 }
 
-fn io_kind_error(p: &Rc<Port>, msg: &str, who: &str, bad_char: Option<Value>) -> String {
+fn io_kind_error(p: &Rc<Port>, msg: &str, who: &str, bad_char: Option<Value>) -> EvalError {
     let mut data = vec![Value::Port(p.clone())];
     if let Some(c) = bad_char {
         data.push(c);
@@ -1014,7 +1026,7 @@ fn io_kind_error(p: &Rc<Port>, msg: &str, who: &str, bad_char: Option<Value>) ->
 
 /// Read the boolean flags of a `(file-options ...)` enum-set record:
 /// `[no-create, no-fail, no-truncate]`.
-fn file_options_flags(name: &str, v: &Value) -> Result<[bool; 3], String> {
+fn file_options_flags(name: &str, v: &Value) -> Result<[bool; 3], EvalError> {
     let mut flags = [false; 3];
     let members = match v {
         Value::Record(r) => r.fields.borrow().get(1).cloned(),
@@ -1037,7 +1049,7 @@ fn file_options_flags(name: &str, v: &Value) -> Result<[bool; 3], String> {
 
 /// Same classification for errors already rendered as text by the Port
 /// constructors.
-fn io_file_error_from_str(op: &str, path: &str, msg: &str) -> String {
+fn io_file_error_from_str(op: &str, path: &str, msg: &str) -> EvalError {
     let kind = if msg.contains("No such file")
         || msg.contains("no such file")
         || msg.contains("os error 2")
@@ -1055,7 +1067,7 @@ fn io_file_error_from_str(op: &str, path: &str, msg: &str) -> String {
     crate::error::tag(kind, format!("{}: {}", op, msg))
 }
 
-fn ret(v: Value) -> Result<State, String> {
+fn ret(v: Value) -> Result<State, EvalError> {
     Ok(State::Return(v))
 }
 
@@ -1099,7 +1111,7 @@ impl CharSource for PortSource {
 }
 
 /// Generic caar..cddddr (2-4 letters between c and r).
-fn cxr_dispatch(name: &str, args: &[Value]) -> Result<State, String> {
+fn cxr_dispatch(name: &str, args: &[Value]) -> Result<State, EvalError> {
     let bytes = name.as_bytes();
     let n = bytes.len();
     if (4..=6).contains(&n)
@@ -1119,6 +1131,6 @@ fn cxr_dispatch(name: &str, args: &[Value]) -> Result<State, String> {
         }
         ret(v)
     } else {
-        Err(format!("unbound variable: {}", name))
+        Err(format!("unbound variable: {}", name).into())
     }
 }

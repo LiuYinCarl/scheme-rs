@@ -10,6 +10,7 @@
 //! which is fine for correctness-focused tests and easy to replace with real
 //! hashing later (the interface does not change).
 
+use crate::error::EvalError;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -71,22 +72,22 @@ pub fn is_primitive(name: &str) -> bool {
     NAMES.contains(&name)
 }
 
-fn want_ht(name: &str, v: &Value) -> Result<Rc<Hashtable>, String> {
+fn want_ht(name: &str, v: &Value) -> Result<Rc<Hashtable>, EvalError> {
     match v {
         Value::Hashtable(h) => Ok(h.clone()),
-        _ => Err(format!("{}: not a hashtable: {}", name, write_to_string(v))),
+        _ => Err(format!("{}: not a hashtable: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_mutable(name: &str, h: &Hashtable) -> Result<(), String> {
+fn want_mutable(name: &str, h: &Hashtable) -> Result<(), EvalError> {
     if h.mutable.get() {
         Ok(())
     } else {
-        Err(format!("{}: hashtable is immutable", name))
+        Err(format!("{}: hashtable is immutable", name).into())
     }
 }
 
-pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     use crate::builtins::arity;
     match name {
         "%%hashtable-ref" | "%%hashtable-set!" => arity(name, args, 3)?,
@@ -114,7 +115,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                     "eq" => Kind::Eq,
                     "eqv" => Kind::Eqv,
                     "equal" => Kind::Equal,
-                    other => return Err(format!("make-hashtable: unknown kind {}", other)),
+                    other => return Err(format!("make-hashtable: unknown kind {}", other).into()),
                 },
                 _ => return Err("make-hashtable: bad kind".into()),
             };
@@ -192,10 +193,9 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             let mutable = match args.get(1) {
                 Some(Value::Bool(b)) => *b,
                 Some(v) => {
-                    return Err(format!(
-                        "hashtable-copy: not a boolean: {}",
-                        write_to_string(v)
-                    ))
+                    return Err(
+                        format!("hashtable-copy: not a boolean: {}", write_to_string(v)).into(),
+                    )
                 }
                 None => false,
             };
@@ -221,7 +221,7 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "equal-hash" | "string-hash" | "string-ci-hash" | "symbol-hash" => {
             Ok(Value::Int(BigInt::from(hash_value(&args[0]))))
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }
 

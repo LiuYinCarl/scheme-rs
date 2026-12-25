@@ -5,6 +5,7 @@
 //! introduced by a template is renamed with the template's environment, so it
 //! resolves to the binding visible where the macro was defined.
 
+use crate::error::EvalError;
 use std::rc::Rc;
 
 use crate::env::{free_id_eq, lookup_var, resolve, Env, Meaning};
@@ -36,7 +37,7 @@ type Proj = Vec<(Sym, Vec<usize>)>;
 /// Expand a template in `env`: pattern variables (syntax objects bound in
 /// `env` that carry a match tree) are substituted, `x ...` iterates their
 /// match tree, and every other identifier is renamed with `env`.
-pub fn expand_template(tmpl: &Value, env: &Rc<Env>) -> Result<Value, String> {
+pub fn expand_template(tmpl: &Value, env: &Rc<Env>) -> Result<Value, EvalError> {
     let proj: Proj = Vec::new();
     let mut renames = std::collections::HashMap::new();
     expand(tmpl, env, &proj, &mut renames, false)
@@ -108,7 +109,7 @@ fn expand(
     proj: &Proj,
     renames: &mut std::collections::HashMap<Sym, Sym>,
     escape: bool,
-) -> Result<Value, String> {
+) -> Result<Value, EvalError> {
     match v {
         Value::Symbol(s) => {
             if let Some(obj) = pattern_var(env, *s) {
@@ -194,7 +195,11 @@ fn is_ellipsis(v: &Value) -> bool {
 /// greatest effective depth are advanced (report §11.19 / SRFI-149): in
 /// `[Var ... Var2 ...] ...` the outer ellipsis advances `Var2` (depth 2, one
 /// level consumed inside) while `Var` (depth 1) is left to its inner `...`.
-fn select_iter_vars(item: &Value, env: &Rc<Env>, proj: &Proj) -> Result<(Vec<Sym>, usize), String> {
+fn select_iter_vars(
+    item: &Value,
+    env: &Rc<Env>,
+    proj: &Proj,
+) -> Result<(Vec<Sym>, usize), EvalError> {
     // (var, remaining depth, internal ellipses, count)
     let mut infos: Vec<(Sym, usize, usize, usize)> = Vec::new();
     collect_ell_infos(item, env, proj, 0, &mut infos)?;
@@ -231,7 +236,7 @@ fn collect_ell_infos(
     proj: &Proj,
     acc: usize,
     out: &mut Vec<(Sym, usize, usize, usize)>,
-) -> Result<(), String> {
+) -> Result<(), EvalError> {
     match v {
         Value::Symbol(s) => {
             let obj = match pattern_var(env, *s) {
@@ -287,7 +292,7 @@ fn tree_depth(tree: &Rc<MatchTree>) -> usize {
     }
 }
 
-fn descend(tree: &Option<Rc<MatchTree>>, path: &[usize]) -> Result<Rc<MatchTree>, String> {
+fn descend(tree: &Option<Rc<MatchTree>>, path: &[usize]) -> Result<Rc<MatchTree>, EvalError> {
     let mut cur = tree
         .clone()
         .ok_or_else(|| "syntax: missing pattern binding".to_string())?;
@@ -305,14 +310,14 @@ fn descend(tree: &Option<Rc<MatchTree>>, path: &[usize]) -> Result<Rc<MatchTree>
     Ok(cur)
 }
 
-fn many_len(tree: &Option<Rc<MatchTree>>, path: &[usize]) -> Result<usize, String> {
+fn many_len(tree: &Option<Rc<MatchTree>>, path: &[usize]) -> Result<usize, EvalError> {
     match descend(tree, path)?.as_ref() {
         MatchTree::Many(v) => Ok(v.len()),
         MatchTree::One(_) => Err("syntax: pattern variable used without ellipsis".into()),
     }
 }
 
-fn project(obj: &Rc<SyntaxObj>, s: Sym, proj: &Proj) -> Result<Value, String> {
+fn project(obj: &Rc<SyntaxObj>, s: Sym, proj: &Proj) -> Result<Value, EvalError> {
     let path = proj
         .iter()
         .find(|(v, _)| *v == s)
@@ -331,19 +336,20 @@ fn project(obj: &Rc<SyntaxObj>, s: Sym, proj: &Proj) -> Result<Value, String> {
         MatchTree::Many(_) => Err(format!(
             "syntax: pattern variable {} used without ellipsis",
             sym_str(s)
-        )),
+        )
+        .into()),
     }
 }
 
 // ---------------------------------------------------------------------------
 // Syntax-object procedures
 
-pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     let env = Env::new(None);
     dispatch_with_env(name, args, &env)
 }
 
-pub fn dispatch_with_env(name: &str, args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub fn dispatch_with_env(name: &str, args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     use crate::builtins::arity;
     match name {
         "identifier?"
@@ -409,7 +415,7 @@ pub fn dispatch_with_env(name: &str, args: &[Value], env: &Rc<Env>) -> Result<Va
                 .collect();
             Ok(crate::value::list_from_vec(out))
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }
 
@@ -479,14 +485,10 @@ pub fn strip_syntax(v: &Value) -> Value {
     }
 }
 
-fn as_syntax(name: &str, v: &Value) -> Result<Rc<SyntaxObj>, String> {
+fn as_syntax(name: &str, v: &Value) -> Result<Rc<SyntaxObj>, EvalError> {
     match v {
         Value::Syntax(s) => Ok(s.clone()),
-        _ => Err(format!(
-            "{}: not a syntax object: {}",
-            name,
-            write_to_string(v)
-        )),
+        _ => Err(format!("{}: not a syntax object: {}", name, write_to_string(v)).into()),
     }
 }
 
@@ -494,7 +496,7 @@ fn identifier_parts(
     name: &str,
     v: &Value,
     fallback_env: &Rc<Env>,
-) -> Result<(Sym, Rc<Env>), String> {
+) -> Result<(Sym, Rc<Env>), EvalError> {
     let mut cur = v;
     let mut env: Option<Rc<Env>> = None;
     while let Value::Syntax(s) = cur {
@@ -503,7 +505,7 @@ fn identifier_parts(
     }
     match cur {
         Value::Symbol(sym) => Ok((*sym, env.unwrap_or_else(|| fallback_env.clone()))),
-        _ => Err(format!("{}: not an identifier", name)),
+        _ => Err(format!("{}: not an identifier", name).into()),
     }
 }
 
@@ -511,7 +513,7 @@ fn identifier_parts(
 /// variable bound by `syntax-case` / `with-syntax` may not be referenced
 /// inside a nested `define-syntax` / `let-syntax` / `letrec-syntax`
 /// transformer expression (which belongs to a higher meta-level).
-pub fn check_patvar_context(expr: &Value, env: &Rc<Env>) -> Result<(), String> {
+pub fn check_patvar_context(expr: &Value, env: &Rc<Env>) -> Result<(), EvalError> {
     let active = std::collections::HashSet::new();
     let out_of_ctx = std::collections::HashSet::new();
     check_expr(expr, env, &active, &out_of_ctx)
@@ -522,7 +524,7 @@ fn check_expr(
     env: &Rc<Env>,
     active: &std::collections::HashSet<Sym>,
     out_of_ctx: &std::collections::HashSet<Sym>,
-) -> Result<(), String> {
+) -> Result<(), EvalError> {
     match expr {
         Value::Symbol(s) => {
             if out_of_ctx.contains(s) {
@@ -795,7 +797,7 @@ fn check_body(
     env: &Rc<Env>,
     active: &std::collections::HashSet<Sym>,
     out_of_ctx: &std::collections::HashSet<Sym>,
-) -> Result<(), String> {
+) -> Result<(), EvalError> {
     // Internal `define` shadows enclosing pattern variables across the body.
     let mut next_active = active.clone();
     let mut next_out = out_of_ctx.clone();
@@ -834,7 +836,7 @@ fn check_template(
     active: &std::collections::HashSet<Sym>,
     out_of_ctx: &std::collections::HashSet<Sym>,
     quasi: bool,
-) -> Result<(), String> {
+) -> Result<(), EvalError> {
     match v {
         Value::Symbol(s) => {
             if out_of_ctx.contains(s) {

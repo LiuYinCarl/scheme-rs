@@ -1,13 +1,14 @@
 //! CLI debugger command execution dispatch (`exec`).
 
 use super::*;
+use crate::error::EvalError;
 
 impl CliFrontend {
     pub(super) fn exec(
         &mut self,
         ctx: &mut StopContext,
         cmd: DebugCommand,
-    ) -> Result<Flow, String> {
+    ) -> Result<Flow, EvalError> {
         match cmd {
             DebugCommand::Help(topic) => {
                 if let Some(topic) = topic {
@@ -111,7 +112,7 @@ impl CliFrontend {
                     }
                 }
                 if !changed {
-                    return Err(format!("condition: no breakpoint with id {}", id));
+                    return Err(format!("condition: no breakpoint with id {}", id).into());
                 }
                 self.sync_breakpoints(ctx);
                 match condition {
@@ -122,7 +123,7 @@ impl CliFrontend {
             }
             DebugCommand::Ignore { id, count } => {
                 if !ctx.session.set_ignore(id, count) {
-                    return Err(format!("ignore: no breakpoint with id {}", id));
+                    return Err(format!("ignore: no breakpoint with id {}", id).into());
                 }
                 if count == 0 {
                     println!("Ignore count of breakpoint {} cleared.", id);
@@ -151,7 +152,8 @@ impl CliFrontend {
                         "{}: no breakpoint with id {}",
                         if enable { "enable" } else { "disable" },
                         id
-                    ));
+                    )
+                    .into());
                 }
                 self.sync_breakpoints(ctx);
                 println!(
@@ -218,7 +220,7 @@ impl CliFrontend {
                             bps.retain(|b| b.line != line);
                             removed = before - bps.len();
                         } else {
-                            return Err(format!("delete: expected id or line, got: {}", s));
+                            return Err(format!("delete: expected id or line, got: {}", s).into());
                         }
                         let mut kept: HashSet<i64> = bps.iter().map(|b| b.id).collect();
                         kept.extend(self.function_breakpoints.borrow().iter().map(|b| b.id));
@@ -281,7 +283,7 @@ impl CliFrontend {
             }
             DebugCommand::Resume { name, value } => {
                 let Some(target) = self.captures.get(&name).cloned() else {
-                    return Err(format!("resume: unknown continuation '{}'", name));
+                    return Err(format!("resume: unknown continuation '{}'", name).into());
                 };
                 if !ctx.has_continuation() {
                     return Err("resume: no continuation available at this stop".into());
@@ -429,7 +431,8 @@ impl CliFrontend {
                         "frame: no frame {} (have {} frame(s))",
                         n,
                         ctx.frames().len()
-                    ));
+                    )
+                    .into());
                 }
                 Ok(Flow::Loop)
             }
@@ -503,7 +506,9 @@ impl CliFrontend {
                     .map(|s| s.start_line);
                 let (start, end, marker) = if let Some(center) = line {
                     if center == 0 || center > total {
-                        return Err(format!("list: line {} out of range 1..={}", center, total));
+                        return Err(
+                            format!("list: line {} out of range 1..={}", center, total).into()
+                        );
                     }
                     (
                         center.saturating_sub(5).max(1),
@@ -522,7 +527,9 @@ impl CliFrontend {
                         return Err("list: no current line; give LINE".into());
                     };
                     if center == 0 || center > total {
-                        return Err(format!("list: line {} out of range 1..={}", center, total));
+                        return Err(
+                            format!("list: line {} out of range 1..={}", center, total).into()
+                        );
                     }
                     (
                         center.saturating_sub(5).max(1),
@@ -544,10 +551,9 @@ impl CliFrontend {
                     return Err("longlist: no current line; give LINE".into());
                 };
                 if center == 0 || center > total {
-                    return Err(format!(
-                        "longlist: line {} out of range 1..={}",
-                        center, total
-                    ));
+                    return Err(
+                        format!("longlist: line {} out of range 1..={}", center, total).into(),
+                    );
                 }
                 let start = center.saturating_sub(20).max(1);
                 let end = (center + 20).min(total);

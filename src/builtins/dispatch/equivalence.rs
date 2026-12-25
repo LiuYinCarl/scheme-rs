@@ -2,12 +2,13 @@
 
 use super::super::*;
 use super::dispatch_pairs;
+use crate::error::EvalError;
 
 pub(super) fn dispatch_equivalence(
     m: &mut Machine,
     name: &str,
     args: Vec<Value>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     match name {
         // ---- equivalence
         "eq?" => {

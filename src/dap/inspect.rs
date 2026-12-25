@@ -1,5 +1,6 @@
 //! DAP inspection request handlers (stack, scopes, variables, evaluate, completions).
 
+use crate::error::EvalError;
 use std::path::Path;
 
 use serde_json::{json, Value as Json};
@@ -20,7 +21,7 @@ fn variable_json(v: &crate::debug::VariableInfo) -> Json {
     Json::Object(obj)
 }
 
-pub(super) fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, String> {
+pub(super) fn handle_inspect(ctx: &StopContext, req: InspectRequest) -> Result<Json, EvalError> {
     match req {
         InspectRequest::StackTrace {
             start_frame,

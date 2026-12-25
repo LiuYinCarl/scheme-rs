@@ -3,6 +3,7 @@
 //! Extracted from `builtins.rs`; dispatch and argument helpers live in the
 //! parent module.
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -42,79 +43,63 @@ fn is_bytevector_primitive(name: &str) -> bool {
 // ---------------------------------------------------------------------------
 // Bytevectors (R6RS 11.9)
 
-pub(super) fn want_bytevector(name: &str, v: &Value) -> Result<Rc<RefCell<Vec<u8>>>, String> {
+pub(super) fn want_bytevector(name: &str, v: &Value) -> Result<Rc<RefCell<Vec<u8>>>, EvalError> {
     match v {
         Value::Bytevector(b) => Ok(b.clone()),
-        _ => Err(format!(
-            "{}: not a bytevector: {}",
-            name,
-            write_to_string(v)
-        )),
+        _ => Err(format!("{}: not a bytevector: {}", name, write_to_string(v)).into()),
     }
 }
 
-pub(super) fn want_octet(name: &str, v: &Value) -> Result<u8, String> {
+pub(super) fn want_octet(name: &str, v: &Value) -> Result<u8, EvalError> {
     match v {
-        Value::Int(i) => i
+        Value::Int(i) => Ok(i
             .to_u8()
-            .ok_or_else(|| format!("{}: not an octet: {}", name, write_to_string(v))),
-        _ => Err(format!("{}: not an octet: {}", name, write_to_string(v))),
+            .ok_or_else(|| format!("{}: not an octet: {}", name, write_to_string(v)))?),
+        _ => Err(format!("{}: not an octet: {}", name, write_to_string(v)).into()),
     }
 }
 
 /// `make-bytevector`'s fill is an octet written in either sign convention:
 /// R6RS 11.9 allows [-128, 255].
-fn want_fill_octet(name: &str, v: &Value) -> Result<u8, String> {
+fn want_fill_octet(name: &str, v: &Value) -> Result<u8, EvalError> {
     match v {
         Value::Int(i) => match i.to_i16() {
             Some(n) if (-128..=255).contains(&n) => Ok((n & 0xff) as u8),
-            _ => Err(format!(
-                "{}: fill not in [-128, 255]: {}",
-                name,
-                write_to_string(v)
-            )),
+            _ => Err(format!("{}: fill not in [-128, 255]: {}", name, write_to_string(v)).into()),
         },
-        _ => Err(format!("{}: not an octet: {}", name, write_to_string(v))),
+        _ => Err(format!("{}: not an octet: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_exact_int(name: &str, v: &Value) -> Result<BigInt, String> {
+fn want_exact_int(name: &str, v: &Value) -> Result<BigInt, EvalError> {
     match v {
         Value::Int(i) => Ok(i.clone()),
-        _ => Err(format!(
-            "{}: not an exact integer: {}",
-            name,
-            write_to_string(v)
-        )),
+        _ => Err(format!("{}: not an exact integer: {}", name, write_to_string(v)).into()),
     }
 }
 
 /// `true` means little-endian. R6RS endianness objects are represented as the
 /// symbols `little` / `big` (the `(endianness ...)` form yields them).
-fn want_endianness(name: &str, v: &Value) -> Result<bool, String> {
+fn want_endianness(name: &str, v: &Value) -> Result<bool, EvalError> {
     match v {
         Value::Symbol(s) => match sym_str(*s).as_str() {
             "little" => Ok(true),
             "big" => Ok(false),
-            other => Err(format!("{}: unknown endianness: {}", name, other)),
+            other => Err(format!("{}: unknown endianness: {}", name, other).into()),
         },
-        _ => Err(format!(
-            "{}: not an endianness: {}",
-            name,
-            write_to_string(v)
-        )),
+        _ => Err(format!("{}: not an endianness: {}", name, write_to_string(v)).into()),
     }
 }
 
-fn want_size(name: &str, v: &Value) -> Result<usize, String> {
+fn want_size(name: &str, v: &Value) -> Result<usize, EvalError> {
     let n = want_usize(name, v)?;
     if n == 0 {
-        return Err(format!("{}: size must be positive", name));
+        return Err(format!("{}: size must be positive", name).into());
     }
     Ok(n)
 }
 
-fn want_range(name: &str, bv: &[u8], k: usize, size: usize) -> Result<(), String> {
+fn want_range(name: &str, bv: &[u8], k: usize, size: usize) -> Result<(), EvalError> {
     if k.checked_add(size).map(|e| e <= bv.len()).unwrap_or(false) {
         Ok(())
     } else {
@@ -124,7 +109,8 @@ fn want_range(name: &str, bv: &[u8], k: usize, size: usize) -> Result<(), String
             k,
             k.saturating_add(size),
             bv.len()
-        ))
+        )
+        .into())
     }
 }
 
@@ -153,15 +139,12 @@ fn bv_sint(bytes: &[u8], little: bool) -> BigInt {
     }
 }
 
-fn uint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u8>, String> {
+fn uint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u8>, EvalError> {
     if n.is_negative() {
-        return Err(format!("{}: negative value: {}", name, n));
+        return Err(format!("{}: negative value: {}", name, n).into());
     }
     if n.bits() > (size as u64) * 8 {
-        return Err(format!(
-            "{}: value {} does not fit in {} byte(s)",
-            name, n, size
-        ));
+        return Err(format!("{}: value {} does not fit in {} byte(s)", name, n, size).into());
     }
     let mut out = vec![0u8; size];
     let mut x = n.clone();
@@ -174,7 +157,7 @@ fn uint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u
     Ok(out)
 }
 
-fn sint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u8>, String> {
+fn sint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u8>, EvalError> {
     let bits = (size as u64) * 8;
     let half = BigInt::from(1u32) << (bits - 1);
     let min = -&half;
@@ -183,7 +166,8 @@ fn sint_to_bv(name: &str, n: &BigInt, size: usize, little: bool) -> Result<Vec<u
         return Err(format!(
             "{}: value {} does not fit in {} signed byte(s)",
             name, n, size
-        ));
+        )
+        .into());
     }
     let unsigned = if n.is_negative() {
         n + (BigInt::from(1u32) << bits)
@@ -199,7 +183,7 @@ fn fixed_ref(
     size: usize,
     signed: bool,
     native: bool,
-) -> Result<Value, String> {
+) -> Result<Value, EvalError> {
     let (k, little) = if native {
         arity(name, args, 2)?;
         (want_usize(name, &args[1])?, cfg!(target_endian = "little"))
@@ -227,7 +211,7 @@ fn fixed_set(
     size: usize,
     signed: bool,
     native: bool,
-) -> Result<Value, String> {
+) -> Result<Value, EvalError> {
     let (k, n_arg, little) = if native {
         arity(name, args, 3)?;
         (
@@ -259,7 +243,7 @@ fn fixed_set(
 }
 
 /// IEEE-754 single/double reference (`native` picks the host byte order).
-fn ieee_ref(name: &str, args: &[Value], size: usize, native: bool) -> Result<Value, String> {
+fn ieee_ref(name: &str, args: &[Value], size: usize, native: bool) -> Result<Value, EvalError> {
     let (k, little) = if native {
         arity(name, args, 2)?;
         (want_usize(name, &args[1])?, cfg!(target_endian = "little"))
@@ -294,7 +278,7 @@ fn ieee_ref(name: &str, args: &[Value], size: usize, native: bool) -> Result<Val
     Ok(Value::Real(x))
 }
 
-fn ieee_set(name: &str, args: &[Value], size: usize, native: bool) -> Result<Value, String> {
+fn ieee_set(name: &str, args: &[Value], size: usize, native: bool) -> Result<Value, EvalError> {
     let (k, x, little) = if native {
         arity(name, args, 3)?;
         (
@@ -332,7 +316,7 @@ fn ieee_set(name: &str, args: &[Value], size: usize, native: bool) -> Result<Val
     Ok(Value::Unspecified)
 }
 
-pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
         "native-endianness" => {
             arity(name, args, 0)?;
@@ -396,7 +380,7 @@ pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                 len
             };
             if start > end || end > len {
-                return Err(format!("{}: bad range [{}, {})", name, start, end));
+                return Err(format!("{}: bad range [{}, {})", name, start, end).into());
             }
             b.borrow_mut()[start..end].fill(fill);
             Ok(Value::Unspecified)
@@ -439,7 +423,7 @@ pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                 len
             };
             if start > end || end > len {
-                return Err(format!("{}: bad range [{}, {})", name, start, end));
+                return Err(format!("{}: bad range [{}, {})", name, start, end).into());
             }
             let out = b.borrow()[start..end].to_vec();
             Ok(Value::Bytevector(Rc::new(RefCell::new(out))))
@@ -570,7 +554,8 @@ pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                     name,
                     bv.len(),
                     size
-                ));
+                )
+                .into());
             }
             let items: Vec<Value> = bv
                 .chunks(size)
@@ -693,7 +678,7 @@ pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                 }
             }
             if (bv.len() - start) % 2 != 0 {
-                return Err(format!("{}: odd byte count", name));
+                return Err(format!("{}: odd byte count", name).into());
             }
             let units: Vec<u16> = bv[start..]
                 .as_chunks::<2>()
@@ -726,7 +711,7 @@ pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
                 }
             }
             if (bv.len() - start) % 4 != 0 {
-                return Err(format!("{}: byte count not a multiple of 4", name));
+                return Err(format!("{}: byte count not a multiple of 4", name).into());
             }
             let mut s = String::new();
             for c in bv[start..].as_chunks::<4>().0 {
@@ -739,6 +724,6 @@ pub(super) fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
             }
             Ok(make_string(s))
         }
-        _ => Err(format!("unbound variable: {}", name)),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }

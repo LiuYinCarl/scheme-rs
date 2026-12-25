@@ -4,6 +4,7 @@
 //! domain-specific dispatchers (bytevector, CXR) stay in `builtins.rs`.
 
 use super::*;
+use crate::error::EvalError;
 
 mod chars;
 mod control;
@@ -31,6 +32,6 @@ use strings::dispatch_strings;
 use symbols::dispatch_symbols;
 use vectors::dispatch_vectors;
 
-pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, String> {
+pub fn dispatch(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, EvalError> {
     dispatch_numbers(m, name, args)
 }

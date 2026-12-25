@@ -1,6 +1,7 @@
 //! Special-form dispatch (`special` / `special_inner`).
 
 use super::*;
+use crate::error::EvalError;
 
 // ---------------------------------------------------------------------------
 // Special forms
@@ -13,24 +14,24 @@ pub(super) fn special(
     kw: Sym,
     expr: &Value,
     env: Rc<Env>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     special_inner(m, kw, expr, env).map_err(|e| {
-        if crate::error::kind(&e).is_empty() {
-            crate::error::tag("syntax", e)
+        if e.kind().is_plain() {
+            crate::error::tag("syntax", e.message())
         } else {
             e
         }
     })
 }
 
-fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State, String> {
+fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result<State, EvalError> {
     let cdr = match expr {
         Value::Pair(p) => p.borrow().1.clone(),
         _ => unreachable!(),
     };
     let (args, rest) = list_to_vec(&cdr).ok_or_else(|| "circular form".to_string())?;
     if !rest.is_nil() {
-        return Err(format!("malformed special form: {}", write_to_string(expr)));
+        return Err(format!("malformed special form: {}", write_to_string(expr)).into());
     }
     let name = sym_str(kw);
     match name.as_str() {
@@ -178,7 +179,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
         }
         "when" | "unless" => {
             if args.len() < 2 {
-                return Err(format!("{}: needs a test and a body", name));
+                return Err(format!("{}: needs a test and a body", name).into());
             }
             let test = args[0].clone();
             let body = vl(vec![vs("begin")]).append_body(args[1..].to_vec());
@@ -369,7 +370,8 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                 other => Err(format!(
                     "endianness: expected big or little, got {}",
                     write_to_string(other)
-                )),
+                )
+                .into()),
             }
         }
         // R6RS (rnrs io ports) auxiliary syntax: each yields the symbol naming
@@ -386,7 +388,8 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                         return Err(format!(
                             "file-options: expected a symbol, got {}",
                             write_to_string(other)
-                        ))
+                        )
+                        .into())
                     }
                 }
             }
@@ -397,7 +400,7 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
         }
         "buffer-mode" | "eol-style" | "error-handling-mode" => {
             if args.len() != 1 {
-                return Err(format!("{}: malformed", name));
+                return Err(format!("{}: malformed", name).into());
             }
             match &args[0] {
                 Value::Symbol(s) => Ok(State::Return(Value::Symbol(*s))),
@@ -405,9 +408,10 @@ fn special_inner(m: &mut Machine, kw: Sym, expr: &Value, env: Rc<Env>) -> Result
                     "{}: expected a symbol, got {}",
                     name,
                     write_to_string(other)
-                )),
+                )
+                .into()),
             }
         }
-        other => Err(format!("unknown special form: {}", other)),
+        other => Err(format!("unknown special form: {}", other).into()),
     }
 }

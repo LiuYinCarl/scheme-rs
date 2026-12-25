@@ -18,6 +18,7 @@
 //! 回到 (原符号, 定义处环境) 重新解析——这样模板引入的 `+`、`if` 等
 //! 始终按宏定义处的绑定解释，不会被使用处的局部绑定捕获。
 
+use crate::error::EvalError;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -340,7 +341,7 @@ pub(crate) const MAX_RENAME_CHAIN: usize = 1000;
 /// Resolve an identifier to its "auxiliary syntax" name, following renames.
 /// Returns None if the identifier is bound (shadowed) and thus no longer
 /// refers to auxiliary syntax (e.g. a locally bound `else`, `=>`, `unquote`).
-pub fn aux_name(env: &Rc<Env>, s: Sym) -> Result<Option<String>, String> {
+pub fn aux_name(env: &Rc<Env>, s: Sym) -> Result<Option<String>, EvalError> {
     // bound anywhere in the current chain?
     let mut e = env.clone();
     loop {
@@ -369,5 +370,6 @@ pub fn aux_name(env: &Rc<Env>, s: Sym) -> Result<Option<String>, String> {
         "rename chain for `{}` exceeds {} links: macro expansion too deep?",
         crate::value::sym_str(s),
         MAX_RENAME_CHAIN
-    ))
+    )
+    .into())
 }

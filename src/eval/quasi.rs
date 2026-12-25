@@ -1,6 +1,7 @@
 //! Quasiquote template evaluation driven by trampoline continuation frames.
 
 use super::*;
+use crate::error::EvalError;
 
 // ---------------------------------------------------------------------------
 // Quasiquote
@@ -44,7 +45,7 @@ pub(super) fn kick_quasi(
     depth: usize,
     env: &Rc<Env>,
     strip_renames: bool,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     // A subtree with no quasiquote syntax at all is constant: return it as-is
     // so repeated evaluations share the literal structure (R6RS permits this,
     // and the report's `qq lit` examples require it). When `quasiquote` runs
@@ -196,7 +197,7 @@ pub(super) fn eval_quasi_values(
     splicing: bool,
     operands: Vec<Value>,
     env: &Rc<Env>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     let first = operands[0].clone();
     m.push(ContKind::QuasiValues {
         splicing,
@@ -216,7 +217,7 @@ pub(super) fn quasi_rename(
     env: &Rc<Env>,
     renames: &mut std::collections::HashMap<Sym, Sym>,
     escape: bool,
-) -> Result<Value, String> {
+) -> Result<Value, EvalError> {
     match t {
         Value::Symbol(s) => {
             // Inside an escape the ellipsis stays a literal identifier so a
@@ -259,7 +260,7 @@ pub(super) fn quasi_rename(
                     match kw.as_str() {
                         "unsyntax" | "unsyntax-splicing" => {
                             if items.len() != 2 || !tail.is_nil() {
-                                return Err(format!("{}: malformed", kw));
+                                return Err(format!("{}: malformed", kw).into());
                             }
                             let tag = if kw == "unsyntax" {
                                 "unquote"
@@ -296,7 +297,7 @@ pub(super) fn quasi_rename(
 /// Does `t` contain no `quasiquote`/`unquote`/`unquote-splicing` at all?
 /// Iterative over pair/vector structure so very long templates cannot
 /// overflow the Rust stack.
-pub(super) fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String> {
+pub(super) fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, EvalError> {
     let mut stack = vec![t.clone()];
     while let Some(cur) = stack.pop() {
         match cur {
@@ -325,7 +326,7 @@ pub(super) fn is_quasi_constant(t: &Value, env: &Rc<Env>) -> Result<bool, String
     Ok(true)
 }
 
-pub(super) fn qq_append(spliced: &Value, rest: Value) -> Result<Value, String> {
+pub(super) fn qq_append(spliced: &Value, rest: Value) -> Result<Value, EvalError> {
     if rest.is_nil() {
         return Ok(spliced.clone());
     }

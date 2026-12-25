@@ -21,6 +21,7 @@
 //! 当前栈指针（Rc 克隆，O(1)），"调用续延"只需把整根栈指针换回去；
 //! 同一份续延可以被多次、交错地重入（pitfall 7.1–7.4 依赖这一点）。
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -415,7 +416,7 @@ impl Machine {
 // 应用一个过程（Apply）。Rust 层面没有任何随 Scheme 调用深度增长的递归，
 // 所以 Scheme 的尾递归只消耗堆上的帧对象，不消耗 Rust 栈。
 
-pub fn run(state: State) -> Result<Value, String> {
+pub fn run(state: State) -> Result<Value, EvalError> {
     let root_env = match &state {
         State::Eval(_, env) => Some(crate::env::root_of(env)),
         State::Apply(Value::Closure(c), _) => Some(crate::env::root_of(&c.env)),
@@ -424,7 +425,7 @@ pub fn run(state: State) -> Result<Value, String> {
     run_with_root(state, root_env)
 }
 
-pub(crate) fn run_with_root(state: State, root_env: Option<Rc<Env>>) -> Result<Value, String> {
+pub(crate) fn run_with_root(state: State, root_env: Option<Rc<Env>>) -> Result<Value, EvalError> {
     let mut m = Machine::new();
     m.root_env = root_env;
     let mut state = state;
@@ -513,7 +514,7 @@ pub(crate) fn run_with_root(state: State, root_env: Option<Rc<Env>>) -> Result<V
                 }
                 // The error class header has served its purpose (choosing a
                 // condition type); callers and users see the plain message.
-                return Err(crate::error::strip(&e).to_string());
+                return Err(e);
             }
         };
     }
@@ -613,7 +614,7 @@ fn print_trace(cont: &Cont) {
     }
 }
 
-fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, String> {
+fn eval_step(m: &mut Machine, expr: Value, env: Rc<Env>) -> Result<State, EvalError> {
     match &expr {
         Value::Symbol(s) => match resolve(&env, *s) {
             Meaning::Var(loc) => {
@@ -686,7 +687,7 @@ fn expand_macro(
     t: Rc<syntax_rules::Transformer>,
     form: &Value,
     env: Rc<Env>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     if let Some(proc) = &t.procedure {
         let stx = Value::Syntax(Rc::new(crate::value::SyntaxObj {
             datum: form.clone(),
@@ -705,7 +706,7 @@ fn expand_macro(
 /// Expand outermost `syntax-rules` macro uses repeatedly without evaluating.
 /// Procedure transformers (`syntax-case` / identifier-syntax) need an
 /// evaluator machine and are reported as unsupported by this inspection path.
-pub fn macroexpand(form: &Value, env: &Rc<Env>) -> Result<Value, String> {
+pub fn macroexpand(form: &Value, env: &Rc<Env>) -> Result<Value, EvalError> {
     let mut current = form.clone();
     for _ in 0..100 {
         let Value::Pair(p) = &current else {
@@ -729,13 +730,13 @@ pub fn macroexpand(form: &Value, env: &Rc<Env>) -> Result<Value, String> {
     Err("expand: macro expansion exceeded 100 steps".into())
 }
 
-fn combination(m: &mut Machine, expr: &Value, env: Rc<Env>) -> Result<State, String> {
+fn combination(m: &mut Machine, expr: &Value, env: Rc<Env>) -> Result<State, EvalError> {
     let (mut items, rest) = match list_to_vec(expr) {
         Some(x) => x,
         None => return Err("circular form".into()),
     };
     if !rest.is_nil() {
-        return Err(format!("malformed application: {}", write_to_string(expr)));
+        return Err(format!("malformed application: {}", write_to_string(expr)).into());
     }
     let head = items.remove(0);
     m.push(ContKind::OpDone {
@@ -780,7 +781,7 @@ fn try_syntax_clauses(
     literals: &[Sym],
     clauses: &[(Value, Option<Value>, Value)],
     env: &Rc<Env>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     for (i, (pat, fender, out)) in clauses.iter().enumerate() {
         if let Some(bindings) = syntax_rules::match_pattern(pat, input, literals, env, use_env) {
             let e2 = Env::new(Some(env.clone()));
@@ -830,7 +831,7 @@ fn advance_map(
     lists: &[Value],
     collected: Vec<Value>,
     is_map: bool,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     let name = if is_map { "map" } else { "for-each" };
     let mut new_lists = Vec::with_capacity(lists.len());
     let mut cars = Vec::with_capacity(lists.len());
@@ -854,7 +855,7 @@ fn advance_map(
                 cars.push(a);
                 new_lists.push(d);
             }
-            _ => return Err(format!("{}: argument must be a proper list", name)),
+            _ => return Err(format!("{}: argument must be a proper list", name).into()),
         }
     }
     if saw_end {
@@ -893,7 +894,7 @@ use trace::{trace_depth, trace_label_of};
 // ---------------------------------------------------------------------------
 // Procedure application
 
-pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, String> {
+pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, EvalError> {
     if let Some(label) = trace_label_of(&proc) {
         let depth = trace_depth(&m.cont);
         let mut line = format!("{}({}", "| ".repeat(depth), label);
@@ -916,7 +917,8 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
                     args.len(),
                     c.fixed.len(),
                     if c.rest.is_some() { "+" } else { "" }
-                ));
+                )
+                .into());
             }
             let env2 = Env::new(Some(c.env.clone()));
             for (i, name) in c.fixed.iter().enumerate() {
@@ -941,7 +943,7 @@ pub fn apply(m: &mut Machine, proc: Value, args: Vec<Value>) -> Result<State, St
             };
             Ok(resume_continuation(m, k.clone(), v))
         }
-        _ => Err(format!("not a procedure: {}", write_to_string(&proc))),
+        _ => Err(format!("not a procedure: {}", write_to_string(&proc)).into()),
     }
 }
 
@@ -1031,7 +1033,7 @@ fn check_rebind(
     used: &std::collections::HashMap<Sym, Denot>,
     body_env: &Rc<Env>,
     name: Sym,
-) -> Result<(), String> {
+) -> Result<(), EvalError> {
     if !r6rs {
         return Ok(());
     }
@@ -1173,7 +1175,7 @@ fn free_identifiers(expr: &Value) -> Vec<Sym> {
 
 /// Scan the front of a body: splice `begin`s, expand macro uses, process
 /// `define-syntax`, collect internal `define`s.
-pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, String> {
+pub fn prepare_body(forms: &[Value], env: &Rc<Env>) -> Result<BodyPrep, EvalError> {
     let mut forms: Vec<Value> = forms.to_vec();
     let mut defines: Vec<(Sym, Value)> = Vec::new();
     let r6rs = env.dialect().is_r6rs();
@@ -1385,7 +1387,7 @@ pub fn kick_body(m: &mut Machine, prep: BodyPrep) -> State {
 
 /// Parse the cdr of a `define` form into (name, value-expression),
 /// handling the procedure-definition sugar (including currying).
-pub fn parse_define(items: &[Value]) -> Result<(Sym, Value), String> {
+pub fn parse_define(items: &[Value]) -> Result<(Sym, Value), EvalError> {
     if items.is_empty() {
         return Err("define: malformed".into());
     }
@@ -1429,7 +1431,7 @@ pub fn parse_define(items: &[Value]) -> Result<(Sym, Value), String> {
     }
 }
 
-fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), String> {
+fn do_define_syntax(items: &[Value], env: &Rc<Env>) -> Result<(), EvalError> {
     if items.len() != 2 {
         return Err("define-syntax: malformed".into());
     }
@@ -1460,7 +1462,7 @@ fn transformer_from_value(v: Value, def_env: &Rc<Env>) -> Rc<syntax_rules::Trans
 fn make_transformer(
     spec: &Value,
     def_env: &Rc<Env>,
-) -> Result<Rc<syntax_rules::Transformer>, String> {
+) -> Result<Rc<syntax_rules::Transformer>, EvalError> {
     if is_syntax_rules_spec(spec) {
         syntax_rules::parse_transformer(spec, def_env).map_err(|e| crate::error::tag("syntax", e))
     } else {
@@ -1480,17 +1482,17 @@ fn splice_definition_context_let_syntax(
     bindings: &[Value],
     items: &[Value],
     body_env: &Rc<Env>,
-) -> Result<Option<Vec<Value>>, String> {
+) -> Result<Option<Vec<Value>>, EvalError> {
     let rec = kw == "letrec-syntax";
     let e2 = Env::new(Some(body_env.clone()));
     for b in bindings {
         let pair = proper_list(b).ok_or_else(|| format!("{}: bad binding", kw))?;
         if pair.len() != 2 {
-            return Err(format!("{}: bad binding", kw));
+            return Err(format!("{}: bad binding", kw).into());
         }
         let name = match &pair[0] {
             Value::Symbol(s) => *s,
-            _ => return Err(format!("{}: name must be identifier", kw)),
+            _ => return Err(format!("{}: name must be identifier", kw).into()),
         };
         let def_env = if rec { e2.clone() } else { body_env.clone() };
         let t = make_transformer(&pair[1], &def_env)?;
@@ -1519,7 +1521,7 @@ fn is_syntax_rules_spec(v: &Value) -> bool {
 /// environment is an implicit `(import (rnrs))`, so its names are protected
 /// in R6RS mode (R5RS keeps the historical "redefinition mutates the binding"
 /// behavior).
-fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<(), String> {
+fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<(), EvalError> {
     // R6RS forbids redefining an *imported* binding. `Env::is_standard_name`
     // says the name belongs to a standard library; requiring that it is also
     // actually reachable here lets a library exclude it via `(except ...)`
@@ -1542,7 +1544,7 @@ fn forbid_redefining_standard(env: &Rc<Env>, name: Sym, what: &str) -> Result<()
 }
 
 /// `(with-syntax ((pattern expr) ...) body ...)` is nested `syntax-case`.
-fn desugar_with_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+fn desugar_with_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("with-syntax: malformed".into());
     }
@@ -1574,7 +1576,7 @@ fn desugar_with_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
 /// R6RS `identifier-syntax` (11.19): expands to a procedure transformer (the
 /// two-operand form wraps it in `make-variable-transformer` so `set!` is
 /// handled).
-fn desugar_identifier_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+fn desugar_identifier_syntax(args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     let x = gensym("stx");
     let id = gensym("id");
     let rest = gensym("rest");
@@ -1662,14 +1664,14 @@ mod special;
 
 use special::special;
 
-fn parse_params(v: &Value) -> Result<(Vec<Sym>, Option<Sym>), String> {
+fn parse_params(v: &Value) -> Result<(Vec<Sym>, Option<Sym>), EvalError> {
     let (items, rest) = list_to_vec(v).ok_or_else(|| "lambda: circular params".to_string())?;
     let mut fixed: Vec<Sym> = Vec::new();
     for it in items {
         match it {
             Value::Symbol(s) => {
                 if fixed.contains(&s) {
-                    return Err(format!("lambda: duplicate parameter: {}", sym_str(s)));
+                    return Err(format!("lambda: duplicate parameter: {}", sym_str(s)).into());
                 }
                 fixed.push(s);
             }
@@ -1680,7 +1682,7 @@ fn parse_params(v: &Value) -> Result<(Vec<Sym>, Option<Sym>), String> {
         Value::Nil => None,
         Value::Symbol(s) => {
             if fixed.contains(&s) {
-                return Err(format!("lambda: duplicate parameter: {}", sym_str(s)));
+                return Err(format!("lambda: duplicate parameter: {}", sym_str(s)).into());
             }
             Some(s)
         }
@@ -1694,7 +1696,7 @@ fn let_syntax(
     args: &[Value],
     env: Rc<Env>,
     is_rec: bool,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     if args.is_empty() {
         return Err("let-syntax: malformed".into());
     }
@@ -1736,7 +1738,7 @@ use quasi::*;
 
 /// Evaluate a sequence of top-level forms, splicing top-level `begin`s and
 /// expanding top-level macro uses.
-pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, String> {
+pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, EvalError> {
     let mut queue: VecDeque<Value> = forms.into();
     let mut last = Value::Unspecified;
     'top: while let Some(mut f) = queue.pop_front() {
@@ -1835,7 +1837,7 @@ pub fn eval_program(forms: Vec<Value>, env: &Rc<Env>) -> Result<Value, String> {
     Ok(last)
 }
 
-pub fn eval_str(s: &str, env: &Rc<Env>) -> Result<Value, String> {
+pub fn eval_str(s: &str, env: &Rc<Env>) -> Result<Value, EvalError> {
     let (dialect, forms) = reader::read_program(s, env.dialect()).map_err(|e| match e {
         reader::ReadError::Eof => "unexpected end of input".to_string(),
         reader::ReadError::Msg(m) => m,
@@ -1854,7 +1856,7 @@ pub fn kick_map(
     f: Value,
     lists: Vec<Value>,
     is_map: bool,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     // Syntax objects are transparent to the list procedures: a macro may pass
     // `#'(...)` where `map`/`for-each` expect a list.
     let lists: Vec<Value> = lists

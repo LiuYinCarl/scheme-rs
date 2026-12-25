@@ -3,6 +3,7 @@
 //! `COMMANDS` is the single source of truth for names/aliases used by help,
 //! completion and `parse_command`.
 
+use crate::error::EvalError;
 // ---------------------------------------------------------------------------
 // Command table and pure parsing (unit-testable without a terminal)
 
@@ -323,7 +324,7 @@ pub enum DebugCommand {
 
 /// Parse one debugger input line. Unknown first words are treated as a
 /// Scheme expression evaluated in the selected frame.
-pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
+pub fn parse_command(line: &str) -> Result<DebugCommand, EvalError> {
     let trimmed = line.trim();
     if trimmed.is_empty() {
         return Ok(DebugCommand::Expr(String::new()));
@@ -513,7 +514,7 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
                 "globals" | "g" | "global" => Ok(DebugCommand::Globals),
                 "frame" | "where" => Ok(DebugCommand::Where),
                 "stack" | "backtrace" | "bt" => Ok(DebugCommand::Backtrace),
-                _ => Err(format!("info: unknown topic: {}", rest)),
+                _ => Err(format!("info: unknown topic: {}", rest).into()),
             }
         }
         "backtrace" => Ok(DebugCommand::Backtrace),
@@ -603,9 +604,9 @@ pub fn parse_command(line: &str) -> Result<DebugCommand, String> {
     }
 }
 
-fn parse_break_target(cmd: &str, rest: &str) -> Result<(String, Option<String>), String> {
+fn parse_break_target(cmd: &str, rest: &str) -> Result<(String, Option<String>), EvalError> {
     if rest.is_empty() {
-        return Err(format!("{}: expected LINE|NAME [if EXPR]", cmd));
+        return Err(format!("{}: expected LINE|NAME [if EXPR]", cmd).into());
     }
     let lower = rest.to_ascii_lowercase();
     let mut target = rest.trim();
@@ -615,20 +616,20 @@ fn parse_break_target(cmd: &str, rest: &str) -> Result<(String, Option<String>),
         condition = Some(rest[idx + 2..].trim().to_string());
     }
     if target.is_empty() || target.contains(char::is_whitespace) {
-        return Err(format!("{}: invalid breakpoint target: {}", cmd, target));
+        return Err(format!("{}: invalid breakpoint target: {}", cmd, target).into());
     }
     if condition.as_deref() == Some("") {
-        return Err(format!("{}: missing condition after if", cmd));
+        return Err(format!("{}: missing condition after if", cmd).into());
     }
     Ok((target.to_string(), condition))
 }
 
-fn parse_line_no(cmd: &str, target: &str) -> Result<u32, String> {
+fn parse_line_no(cmd: &str, target: &str) -> Result<u32, EvalError> {
     let line_no: u32 = target
         .parse()
         .map_err(|_| format!("{}: invalid line number: {}", cmd, target))?;
     if line_no == 0 {
-        return Err(format!("{}: line numbers start at 1", cmd));
+        return Err(format!("{}: line numbers start at 1", cmd).into());
     }
     Ok(line_no)
 }

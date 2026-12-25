@@ -15,6 +15,7 @@
 //! With no session installed every hook returns after one thread-local
 //! `Option` check; ordinary evaluation is unaffected.
 
+use crate::error::EvalError;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
@@ -31,29 +32,28 @@ use crate::reader::{self, ReadOptions};
 use crate::source_map::{SourceMap, SourceSpan};
 use crate::value::{display_name, list_to_vec, sym_str, Sym, Value};
 
-/// Sentinel error used to unwind evaluation when the debugger is asked to
-/// terminate (DAP disconnect/terminate, CLI quit).
-const ABORT_PREFIX: &str = "\u{2}scheme-rs-debug-abort\u{2}";
-
-pub fn abort_error() -> String {
-    ABORT_PREFIX.to_string()
+/// Typed control-flow error used to unwind evaluation when the debugger is
+/// asked to terminate (DAP disconnect/terminate, CLI quit).
+pub fn abort_error() -> EvalError {
+    EvalError::new(crate::error::ErrorKind::Abort, "")
 }
 
-pub fn is_abort(e: &str) -> bool {
-    e.starts_with(ABORT_PREFIX)
+pub fn is_abort(e: &EvalError) -> bool {
+    e.kind() == crate::error::ErrorKind::Abort
 }
 
-/// Sentinel error used by `(exit code)` when a debug session is installed, so
-/// the DAP worker / CLI can report a proper exit code instead of killing the
-/// host process from inside the interpreter worker.
-const EXIT_PREFIX: &str = "\u{2}scheme-rs-exit\u{2}";
-
-pub fn exit_error(code: i32) -> String {
-    format!("{}{}", EXIT_PREFIX, code)
+/// Typed control-flow error used by `(exit code)` when a debug session is
+/// installed, so the DAP worker / CLI can report a proper exit code instead of
+/// killing the host process from inside the interpreter worker.
+pub fn exit_error(code: i32) -> EvalError {
+    EvalError::new(crate::error::ErrorKind::Exit(code), "")
 }
 
-pub fn parse_exit_error(e: &str) -> Option<i32> {
-    e.strip_prefix(EXIT_PREFIX)?.parse::<i32>().ok()
+pub fn parse_exit_error(e: &EvalError) -> Option<i32> {
+    match e.kind() {
+        crate::error::ErrorKind::Exit(code) => Some(code),
+        _ => None,
+    }
 }
 
 pub fn has_session() -> bool {
@@ -663,7 +663,7 @@ fn hit_condition_met(hits: u32, cond: Option<&str>) -> bool {
     s.parse::<u32>().map(|n| hits == n).unwrap_or(true)
 }
 
-fn eval_condition(cond: &str, env: &Rc<Env>, dialect: Dialect) -> Result<Value, String> {
+fn eval_condition(cond: &str, env: &Rc<Env>, dialect: Dialect) -> Result<Value, EvalError> {
     let forms = reader::read_all_strict_with(cond, ReadOptions::for_dialect(dialect)).map_err(
         |e| match e {
             reader::ReadError::Eof => "unexpected end of input".to_string(),
@@ -816,7 +816,7 @@ pub fn before_eval(
     m: &mut Machine,
     expr: &Value,
     env: &Rc<Env>,
-) -> Result<Option<crate::eval::State>, String> {
+) -> Result<Option<crate::eval::State>, EvalError> {
     if !any_session() {
         if crate::attach::has_attach() && crate::attach::maybe_activate(expr) {
             // A live-attach client just armed the endpoint; fall through and
@@ -1054,7 +1054,7 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>, callee_id: usize) {
 
 /// Called on an uncaught evaluator error. Returns `true` if the frontend
 /// asked to abort (quit/terminate) instead of continuing to the error exit.
-pub fn on_exception(m: &Machine, err: &str, unhandled: bool) -> bool {
+pub fn on_exception(m: &Machine, err: &EvalError, unhandled: bool) -> bool {
     let Some(session) = active_session() else {
         return false;
     };
@@ -1081,7 +1081,7 @@ pub fn on_exception(m: &Machine, err: &str, unhandled: bool) -> bool {
     }
     session.prune_calls(&m.cont, m.debug_tag);
     let expr = m.cur_expr.clone().unwrap_or(Value::Unspecified);
-    let msg = crate::error::strip(err).to_string();
+    let msg = err.message().to_string();
     let mut ctx = StopContext::new(
         session.clone(),
         build_frames(&session, m, &expr),
@@ -1264,7 +1264,7 @@ impl StopContext {
         self.cont.is_some() && self.wind_list.is_some()
     }
 
-    pub fn capture_continuation(&self) -> Result<Rc<ContObj>, String> {
+    pub fn capture_continuation(&self) -> Result<Rc<ContObj>, EvalError> {
         match (&self.cont, &self.wind_list) {
             (Some(cont), Some(winds)) => Ok(Rc::new(ContObj {
                 cont: cont.clone(),
@@ -1286,7 +1286,7 @@ impl StopContext {
         self.frame(id).map(|f| f.name.as_str())
     }
 
-    fn frame_env(&self, frame: Option<usize>) -> Result<Rc<Env>, String> {
+    fn frame_env(&self, frame: Option<usize>) -> Result<Rc<Env>, EvalError> {
         match frame {
             Some(id) => Ok(self
                 .frame(id)
@@ -1300,14 +1300,14 @@ impl StopContext {
     /// Evaluate `expr` in the selected frame's lexical environment (or the
     /// root environment when `frame` is `None`). Debug hooks are suppressed
     /// for the duration.
-    pub fn evaluate_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, String> {
+    pub fn evaluate_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, EvalError> {
         let env = self.frame_env(frame)?;
         self.evaluate_env(&env, expr)
     }
 
     /// Expand outermost syntax-rules macro uses in `expr` using the selected
     /// frame's lexical environment.
-    pub fn expand_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, String> {
+    pub fn expand_at(&self, frame: Option<usize>, expr: &str) -> Result<Value, EvalError> {
         let env = self.frame_env(frame)?;
         let forms =
             reader::read_all_strict_with(expr, ReadOptions::for_dialect(self.session.dialect))
@@ -1322,12 +1322,12 @@ impl StopContext {
     }
 
     /// Expand the expression at the current stop.
-    pub fn expand_current(&self, frame: Option<usize>) -> Result<Value, String> {
+    pub fn expand_current(&self, frame: Option<usize>) -> Result<Value, EvalError> {
         let env = self.frame_env(frame)?;
         crate::eval::macroexpand(&self.current_expr, &env)
     }
 
-    pub fn evaluate_env(&self, env: &Rc<Env>, expr: &str) -> Result<Value, String> {
+    pub fn evaluate_env(&self, env: &Rc<Env>, expr: &str) -> Result<Value, EvalError> {
         let forms =
             reader::read_all_strict_with(expr, ReadOptions::for_dialect(self.session.dialect))
                 .map_err(|e| match e {
@@ -1340,7 +1340,7 @@ impl StopContext {
         with_suppressed(env, || crate::eval::eval_program(forms, env))
     }
 
-    pub fn scopes(&self, frame_id: usize) -> Result<Vec<ScopeInfo>, String> {
+    pub fn scopes(&self, frame_id: usize) -> Result<Vec<ScopeInfo>, EvalError> {
         let frame = self
             .frame(frame_id)
             .ok_or_else(|| format!("invalid frameId: {}", frame_id))?;
@@ -1383,7 +1383,7 @@ impl StopContext {
         }
     }
 
-    pub fn variables(&self, reference: i32) -> Result<Vec<VariableInfo>, String> {
+    pub fn variables(&self, reference: i32) -> Result<Vec<VariableInfo>, EvalError> {
         let node = {
             let store = self.vars.borrow();
             match store.nodes.get(&reference) {
@@ -1393,7 +1393,7 @@ impl StopContext {
                 },
                 Some(VarNode::Globals { env }) => VarNode::Globals { env: env.clone() },
                 Some(VarNode::Value(v)) => VarNode::Value(v.clone()),
-                None => return Err(format!("invalid variablesReference: {}", reference)),
+                None => return Err(format!("invalid variablesReference: {}", reference).into()),
             }
         };
         match node {
@@ -1534,7 +1534,7 @@ impl StopContext {
         reference: i32,
         name: &str,
         value_expr: &str,
-    ) -> Result<VariableInfo, String> {
+    ) -> Result<VariableInfo, EvalError> {
         let new_val = parse_value(value_expr, self.session.dialect)?;
         let node = {
             let store = self.vars.borrow();
@@ -1545,7 +1545,7 @@ impl StopContext {
                 },
                 Some(VarNode::Globals { env }) => VarNode::Globals { env: env.clone() },
                 Some(VarNode::Value(v)) => VarNode::Value(v.clone()),
-                None => return Err(format!("invalid variablesReference: {}", reference)),
+                None => return Err(format!("invalid variablesReference: {}", reference).into()),
             }
         };
         match node {
@@ -1568,7 +1568,11 @@ impl StopContext {
         }
     }
 
-    pub fn evaluate_info(&self, frame: Option<usize>, expr: &str) -> Result<EvaluateInfo, String> {
+    pub fn evaluate_info(
+        &self,
+        frame: Option<usize>,
+        expr: &str,
+    ) -> Result<EvaluateInfo, EvalError> {
         let v = self.evaluate_at(frame, expr)?;
         Ok(EvaluateInfo {
             result: preview(&v),
@@ -1656,7 +1660,7 @@ fn find_location(env: &Rc<Env>, name: &str, chain: bool) -> Option<Rc<RefCell<Va
     None
 }
 
-fn parse_value(src: &str, dialect: Dialect) -> Result<Value, String> {
+fn parse_value(src: &str, dialect: Dialect) -> Result<Value, EvalError> {
     let mut forms = reader::read_all_strict_with(src, ReadOptions::for_dialect(dialect)).map_err(
         |e| match e {
             reader::ReadError::Eof => "unexpected end of input".to_string(),
@@ -1669,7 +1673,7 @@ fn parse_value(src: &str, dialect: Dialect) -> Result<Value, String> {
     Ok(forms.remove(0))
 }
 
-fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> {
+fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), EvalError> {
     let idx = name
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
@@ -1697,7 +1701,7 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
                             cur = next;
                             n += 1;
                         }
-                        _ => return Err(format!("index out of range: {}", name)),
+                        _ => return Err(format!("index out of range: {}", name).into()),
                     }
                 }
             } else if name == ".tail" {
@@ -1721,14 +1725,14 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
                     }
                 }
             } else {
-                Err(format!("unknown field: {}", name))
+                Err(format!("unknown field: {}", name).into())
             }
         }
         Value::Vector(vec) => {
             let i = idx.ok_or_else(|| format!("unknown field: {}", name))?;
             let mut b = vec.borrow_mut();
             if i >= b.len() {
-                return Err(format!("index out of range: {}", name));
+                return Err(format!("index out of range: {}", name).into());
             }
             b[i] = new_val;
             Ok(())
@@ -1745,7 +1749,7 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
             };
             let mut b = bytes.borrow_mut();
             if i >= b.len() {
-                return Err(format!("index out of range: {}", name));
+                return Err(format!("index out of range: {}", name).into());
             }
             b[i] = n;
             Ok(())
@@ -1756,11 +1760,11 @@ fn assign_child(root: &Value, name: &str, new_val: Value) -> Result<(), String> 
             collect_field_names(&rtd, &mut names);
             let i = idx.or_else(|| names.iter().position(|s| sym_str(*s) == name));
             let Some(i) = i else {
-                return Err(format!("unknown field: {}", name));
+                return Err(format!("unknown field: {}", name).into());
             };
             let mut fields = rec.fields.borrow_mut();
             if i >= fields.len() {
-                return Err(format!("index out of range: {}", name));
+                return Err(format!("index out of range: {}", name).into());
             }
             fields[i] = new_val;
             Ok(())

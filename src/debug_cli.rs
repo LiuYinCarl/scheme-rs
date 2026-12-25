@@ -7,6 +7,7 @@
 //! `src/repl.rs`); a bare Scheme expression is evaluated in the selected
 //! frame.
 
+use crate::error::EvalError;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -714,13 +715,13 @@ impl CliFrontend {
         }
     }
 
-    fn print_command_help(&self, topic: &str) -> Result<(), String> {
+    fn print_command_help(&self, topic: &str) -> Result<(), EvalError> {
         let topic = topic.trim().to_ascii_lowercase();
         let Some(spec) = COMMANDS
             .iter()
             .find(|c| c.names().any(|n| n == topic.as_str()))
         else {
-            return Err(format!("help: unknown command: {}", topic));
+            return Err(format!("help: unknown command: {}", topic).into());
         };
         let names: Vec<&str> = spec.names().collect();
         println!("{}", self.colors.cyan(&names.join(", ")));
@@ -769,7 +770,7 @@ impl CliFrontend {
         }
     }
 
-    fn show_scope(&self, ctx: &StopContext, which: &str) -> Result<(), String> {
+    fn show_scope(&self, ctx: &StopContext, which: &str) -> Result<(), EvalError> {
         let scopes = ctx.scopes(self.selected)?;
         let scope = scopes
             .iter()

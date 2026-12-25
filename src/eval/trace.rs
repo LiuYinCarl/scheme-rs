@@ -1,5 +1,6 @@
 //! Procedure tracing support (`trace` / `untrace` extensions).
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -29,13 +30,13 @@ fn trace_key(proc: &Value) -> Option<TraceKey> {
 }
 
 /// 注册跟踪一个过程（闭包或内建过程）。
-pub fn trace_add(proc: &Value, label: String) -> Result<(), String> {
+pub fn trace_add(proc: &Value, label: String) -> Result<(), EvalError> {
     match trace_key(proc) {
         Some(k) => {
             TRACED.with(|t| t.borrow_mut().insert(k, label));
             Ok(())
         }
-        None => Err(format!("trace: not a procedure: {}", write_to_string(proc))),
+        None => Err(format!("trace: not a procedure: {}", write_to_string(proc)).into()),
     }
 }
 

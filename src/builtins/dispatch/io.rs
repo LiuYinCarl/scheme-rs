@@ -2,8 +2,13 @@
 
 use super::super::*;
 use super::dispatch_r6rs_io;
+use crate::error::EvalError;
 
-pub(super) fn dispatch_io(m: &mut Machine, name: &str, args: Vec<Value>) -> Result<State, String> {
+pub(super) fn dispatch_io(
+    m: &mut Machine,
+    name: &str,
+    args: Vec<Value>,
+) -> Result<State, EvalError> {
     match name {
         // ---- io
         "input-port?" => {

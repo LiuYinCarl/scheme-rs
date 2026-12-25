@@ -29,7 +29,7 @@ fn eval_captured(env: &Rc<Env>, src: &str) -> (Result<scheme_rs::value::Value, S
     let out = Port::open_output_string();
     let saved = port::current_output();
     port::set_current_output(out.clone());
-    let r = eval_str(src, env);
+    let r = eval_str(src, env).map_err(|e| e.to_string());
     port::set_current_output(saved);
     (r, out.get_output_string().unwrap())
 }

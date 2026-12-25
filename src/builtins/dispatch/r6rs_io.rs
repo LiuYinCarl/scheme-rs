@@ -2,12 +2,13 @@
 
 use super::super::*;
 use super::dispatch_misc;
+use crate::error::EvalError;
 
 pub(super) fn dispatch_r6rs_io(
     m: &mut Machine,
     name: &str,
     args: Vec<Value>,
-) -> Result<State, String> {
+) -> Result<State, EvalError> {
     match name {
         // ---- R6RS (rnrs io ports)
         "get-char" | "lookahead-char" => {
@@ -682,7 +683,7 @@ pub(super) fn dispatch_r6rs_io(
             if !is_procedure_value(&args[1]) {
                 return Err(assert_err(format!("{}: read! must be a procedure", name)));
             }
-            let opt = |i: usize| -> Result<Option<Value>, String> {
+            let opt = |i: usize| -> Result<Option<Value>, EvalError> {
                 match args.get(i) {
                     None | Some(Value::Bool(false)) => Ok(None),
                     Some(p) if is_procedure_value(p) => Ok(Some(p.clone())),
@@ -713,7 +714,7 @@ pub(super) fn dispatch_r6rs_io(
             if !is_procedure_value(&args[1]) {
                 return Err(assert_err(format!("{}: write! must be a procedure", name)));
             }
-            let opt = |i: usize| -> Result<Option<Value>, String> {
+            let opt = |i: usize| -> Result<Option<Value>, EvalError> {
                 match args.get(i) {
                     None | Some(Value::Bool(false)) => Ok(None),
                     Some(p) if is_procedure_value(p) => Ok(Some(p.clone())),
@@ -747,7 +748,7 @@ pub(super) fn dispatch_r6rs_io(
             if !is_procedure_value(&args[2]) {
                 return Err(assert_err(format!("{}: write! must be a procedure", name)));
             }
-            let opt = |i: usize| -> Result<Option<Value>, String> {
+            let opt = |i: usize| -> Result<Option<Value>, EvalError> {
                 match args.get(i) {
                     None | Some(Value::Bool(false)) => Ok(None),
                     Some(p) if is_procedure_value(p) => Ok(Some(p.clone())),
@@ -901,7 +902,7 @@ pub(super) fn dispatch_r6rs_io(
                 msg.push(' ');
                 msg.push_str(&display_to_string(a));
             }
-            Err(msg)
+            Err(msg.into())
         }
 
         _ => dispatch_misc(m, name, args),

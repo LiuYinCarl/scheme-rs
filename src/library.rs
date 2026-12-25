@@ -11,6 +11,7 @@
 //! `src/library_exports.rs`; unknown or shape-recognized bindings are simply
 //! skipped when the list is registered.
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -165,7 +166,7 @@ pub fn register(lib: Rc<Library>) {
 /// Register `alias` as another name for an already-registered library.
 /// Used by the test harness to expose Ypsilon's `(core)` as the standard
 /// environment.
-pub fn register_alias(alias: &str, target: &str) -> Result<(), String> {
+pub fn register_alias(alias: &str, target: &str) -> Result<(), EvalError> {
     let lib = lookup(target).ok_or_else(|| format!("library alias: unknown {}", target))?;
     REGISTRY.with(|r| {
         r.borrow_mut().insert(alias.to_string(), lib);
@@ -177,10 +178,10 @@ pub fn lookup(name: &str) -> Option<Rc<Library>> {
     REGISTRY.with(|r| r.borrow().get(name).cloned())
 }
 
-fn library_name(v: &Value) -> Result<String, String> {
+fn library_name(v: &Value) -> Result<String, EvalError> {
     let items = proper_list(v).ok_or_else(|| "library: bad name".to_string())?;
     if items.is_empty() {
-        return Err("library: empty name".to_string());
+        return Err("library: empty name".to_string().into());
     }
     Ok(items
         .iter()
@@ -193,15 +194,12 @@ fn library_name(v: &Value) -> Result<String, String> {
         .join(" "))
 }
 
-fn binding_of(env: &Rc<Env>, s: Sym) -> Result<Binding, String> {
+fn binding_of(env: &Rc<Env>, s: Sym) -> Result<Binding, EvalError> {
     match resolve(env, s) {
         Meaning::Var(loc) => Ok(Binding::Var(loc)),
         Meaning::Macro(t) => Ok(Binding::Macro(t)),
         Meaning::Keyword(k) => Ok(Binding::Keyword(k)),
-        _ => Err(format!(
-            "library: exported identifier is not bound: {}",
-            sym_str(s)
-        )),
+        _ => Err(format!("library: exported identifier is not bound: {}", sym_str(s)).into()),
     }
 }
 
@@ -210,7 +208,7 @@ pub fn eval_library_form(
     args: &[Value],
     dialect: Dialect,
     caller_std: &Rc<Env>,
-) -> Result<(), String> {
+) -> Result<(), EvalError> {
     if args.len() < 3 {
         return Err("library: malformed".into());
     }
@@ -268,11 +266,11 @@ pub fn eval_library_form(
                     )
                 })?;
                 if parts.is_empty() {
-                    return Err(format!("library {}: bad rename export", name));
+                    return Err(format!("library {}: bad rename export", name).into());
                 }
                 let rename = matches!(&parts[0], Value::Symbol(s) if sym_str(*s) == "rename");
                 if !rename {
-                    return Err(format!("library {}: bad export spec", name));
+                    return Err(format!("library {}: bad export spec", name).into());
                 }
                 // R6RS: `(rename <internal> <external>)`; the report examples
                 // also use the multi-pair form `(rename (a b) (c d) ...)`.
@@ -289,11 +287,11 @@ pub fn eval_library_form(
                         let pair = proper_list(p)
                             .ok_or_else(|| format!("library {}: bad rename export", name))?;
                         if pair.len() != 2 {
-                            return Err(format!("library {}: bad rename export", name));
+                            return Err(format!("library {}: bad rename export", name).into());
                         }
                         match (&pair[0], &pair[1]) {
                             (Value::Symbol(a), Value::Symbol(b)) => out.push((*a, *b)),
-                            _ => return Err(format!("library {}: bad rename export", name)),
+                            _ => return Err(format!("library {}: bad rename export", name).into()),
                         }
                     }
                     out
@@ -302,7 +300,7 @@ pub fn eval_library_form(
                     exports.insert(external, binding_of(&lib_env, internal)?);
                 }
             }
-            _ => return Err(format!("library {}: bad export spec", name)),
+            _ => return Err(format!("library {}: bad export spec", name).into()),
         }
     }
 
@@ -317,7 +315,7 @@ pub fn eval_library_form(
 // ---------------------------------------------------------------------------
 // Import sets
 
-fn import_set(spec: &Value, std_env: &Rc<Env>) -> Result<HashMap<Sym, Binding>, String> {
+fn import_set(spec: &Value, std_env: &Rc<Env>) -> Result<HashMap<Sym, Binding>, EvalError> {
     let items = proper_list(spec)
         .ok_or_else(|| format!("import: bad import set: {}", write_to_string(spec)))?;
     let head = match items.first() {
@@ -402,19 +400,20 @@ fn import_set(spec: &Value, std_env: &Rc<Env>) -> Result<HashMap<Sym, Binding>, 
     }
 }
 
-fn as_identifier(v: &Value, what: &str) -> Result<Sym, String> {
+fn as_identifier(v: &Value, what: &str) -> Result<Sym, EvalError> {
     match v {
         Value::Symbol(s) => Ok(*s),
         _ => Err(format!(
             "import: {}: not an identifier: {}",
             what,
             write_to_string(v)
-        )),
+        )
+        .into()),
     }
 }
 
 /// Import every spec into `env`.
-pub fn import_into(env: &Rc<Env>, spec: &Value) -> Result<(), String> {
+pub fn import_into(env: &Rc<Env>, spec: &Value) -> Result<(), EvalError> {
     let std_env = env
         .standard_root()
         .unwrap_or_else(|| crate::env::root_of(env));
@@ -451,12 +450,12 @@ fn search_dirs() -> Vec<std::path::PathBuf> {
     dirs
 }
 
-fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, String> {
+fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, EvalError> {
     if let Some(lib) = lookup(name) {
         return Ok(lib);
     }
     if LOADING.with(|l| l.borrow().iter().any(|n| n == name)) {
-        return Err(format!("import: cyclic library dependency: {}", name));
+        return Err(format!("import: cyclic library dependency: {}", name).into());
     }
     // Try both the plain path (`srfi/:1/lists.sls`) and the scheme-libraries
     // convention that percent-encodes the colon (`srfi/%3a1/lists.sls`), which
@@ -497,7 +496,7 @@ fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, String>
         .map_err(|e| format!("import: {}: {:?}", path.display(), e))?;
 
     LOADING.with(|l| l.borrow_mut().push(name.to_string()));
-    let result = (|| -> Result<(), String> {
+    let result = (|| -> Result<(), EvalError> {
         let host = Env::new(None);
         host.set_dialect(Dialect::R6rs);
         host.set_standard_root(std_env);
@@ -511,12 +510,12 @@ fn resolve_library(name: &str, std_env: &Rc<Env>) -> Result<Rc<Library>, String>
     })();
     LOADING.with(|l| l.borrow_mut().pop());
     result?;
-    lookup(name).ok_or_else(|| format!("import: {}: no library defined in file", name))
+    Ok(lookup(name).ok_or_else(|| format!("import: {}: no library defined in file", name))?)
 }
 
 /// Copy the standard environment's macro bindings into a host environment so
 /// that a disk-loaded library can use `define-syntax` etc.
-pub fn install_host_syntax(host: &Rc<Env>, std_env: &Rc<Env>) -> Result<(), String> {
+pub fn install_host_syntax(host: &Rc<Env>, std_env: &Rc<Env>) -> Result<(), EvalError> {
     for (k, t) in std_env.macros.borrow().iter() {
         host.define_macro(*k, t.clone());
     }

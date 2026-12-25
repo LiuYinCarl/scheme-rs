@@ -1,10 +1,11 @@
 //! Continuation-frame resume logic (the `Return` transition table).
 
 use super::*;
+use crate::error::EvalError;
 
 /// resume 接收 owned ContKind（见 run 的 Return 分支）：所有字段按需
 /// move，重建帧时不再克隆 collected/pending/rest 等 Vec。
-pub(super) fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, String> {
+pub(super) fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State, EvalError> {
     match kind {
         ContKind::If { conseq, alt, env } => {
             if v.is_truthy() {

@@ -4,6 +4,7 @@
 //! on syntax datums and immutable environments only.
 
 use super::*;
+use crate::error::EvalError;
 
 // ---------------------------------------------------------------------------
 // Derived form desugaring
@@ -40,7 +41,7 @@ pub(super) fn core_kw(name: &str) -> Value {
     Value::Symbol(fresh)
 }
 
-pub(super) fn parse_bindings(v: &Value) -> Result<(Vec<Sym>, Vec<Value>), String> {
+pub(super) fn parse_bindings(v: &Value) -> Result<(Vec<Sym>, Vec<Value>), EvalError> {
     const WANT: &str = "expected (name value)";
     let bs = proper_list(v)
         .ok_or_else(|| format!("bad binding list: {} ({})", write_to_string(v), WANT))?;
@@ -50,14 +51,14 @@ pub(super) fn parse_bindings(v: &Value) -> Result<(Vec<Sym>, Vec<Value>), String
         let pair = proper_list(&b)
             .ok_or_else(|| format!("bad binding: {} ({})", write_to_string(&b), WANT))?;
         if pair.len() != 2 {
-            return Err(format!("bad binding: {} ({})", write_to_string(&b), WANT));
+            return Err(format!("bad binding: {} ({})", write_to_string(&b), WANT).into());
         }
         match &pair[0] {
             Value::Symbol(s) => {
                 // R5RS：同一批绑定里名字重复是错误（let/letrec/named let
                 // 都经过这里；let* 不走本函数，其嵌套语义允许重名）。
                 if vars.contains(s) {
-                    return Err(format!("duplicate binding name: {}", sym_str(*s)));
+                    return Err(format!("duplicate binding name: {}", sym_str(*s)).into());
                 }
                 vars.push(*s);
             }
@@ -65,7 +66,8 @@ pub(super) fn parse_bindings(v: &Value) -> Result<(Vec<Sym>, Vec<Value>), String
                 return Err(format!(
                     "binding name must be identifier: {}",
                     write_to_string(&pair[0])
-                ))
+                )
+                .into())
             }
         }
         inits.push(pair[1].clone());
@@ -100,7 +102,7 @@ pub(super) fn list_with_tail(items: Vec<Value>, tail: Value) -> Value {
 /// formals must not be visible to user code; gensyms keep that boundary
 /// without disturbing the real bindings, which are installed by the trailing
 /// `let`.
-pub(super) fn fresh_formals(formals: &Value) -> Result<(Value, Vec<(Sym, Sym)>), String> {
+pub(super) fn fresh_formals(formals: &Value) -> Result<(Value, Vec<(Sym, Sym)>), EvalError> {
     let (fixed, rest) = parse_params(formals)?;
     let mut binds = Vec::new();
     let mut temps = Vec::new();
@@ -128,25 +130,25 @@ pub(super) fn desugar_let_values(
     args: &[Value],
     sequential: bool,
     env: &Rc<Env>,
-) -> Result<Value, String> {
+) -> Result<Value, EvalError> {
     let name = if sequential {
         "let*-values"
     } else {
         "let-values"
     };
     if args.is_empty() {
-        return Err(format!("{}: malformed", name));
+        return Err(format!("{}: malformed", name).into());
     }
     let bindings = proper_list(&args[0]).ok_or_else(|| format!("{}: bad bindings", name))?;
     let body = args[1..].to_vec();
     if body.is_empty() {
-        return Err(format!("{}: missing body", name));
+        return Err(format!("{}: missing body", name).into());
     }
     let mut parsed: Vec<(Value, Value)> = Vec::new();
     for b in &bindings {
         let p = proper_list(b).ok_or_else(|| format!("{}: bad binding", name))?;
         if p.len() != 2 {
-            return Err(format!("{}: bad binding", name));
+            return Err(format!("{}: bad binding", name).into());
         }
         parsed.push((p[0].clone(), p[1].clone()));
     }
@@ -194,7 +196,7 @@ pub(super) fn desugar_let_values(
 ///
 /// Spliced into the enclosing body by `prepare_body`, so the inner `define`s
 /// go through the normal internal-definition path (letrec* in R6RS).
-pub(super) fn desugar_define_values(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn desugar_define_values(args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     if args.len() != 2 {
         return Err("define-values: malformed".into());
     }
@@ -228,7 +230,7 @@ pub(super) fn desugar_define_values(args: &[Value], env: &Rc<Env>) -> Result<Val
 
 /// `(case-lambda (formals body ...) ...)`: a dispatch lambda that tries each
 /// clause in order and applies the first one whose arity matches.
-pub(super) fn desugar_case_lambda(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn desugar_case_lambda(args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("case-lambda: needs at least one clause".into());
     }
@@ -294,7 +296,10 @@ pub(super) fn desugar_case_lambda(args: &[Value], env: &Rc<Env>) -> Result<Value
 /// `(define-enumeration <type-name> (<symbol> ...) <constructor>)` expands to
 /// the enumeration value plus a syntax-rules constructor that maps a symbol
 /// (or several) to the corresponding quoted symbol(s).
-pub(super) fn desugar_define_enumeration(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn desugar_define_enumeration(
+    args: &[Value],
+    env: &Rc<Env>,
+) -> Result<Value, EvalError> {
     if args.len() != 3 {
         return Err("define-enumeration: malformed".into());
     }
@@ -342,7 +347,7 @@ pub(super) fn desugar_define_enumeration(args: &[Value], env: &Rc<Env>) -> Resul
 /// the guard's continuation with a thunk that evaluates the clauses; if no
 /// clause matches, `(handler-k condition)` makes the handler return, which the
 /// non-continuable `raise` turns into a re-raise with the outer handlers.
-pub(super) fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("guard: malformed".into());
     }
@@ -440,7 +445,7 @@ pub(super) fn desugar_guard(args: &[Value], env: &Rc<Env>) -> Result<Value, Stri
 pub(super) fn desugar_define_condition_type(
     args: &[Value],
     env: &Rc<Env>,
-) -> Result<Value, String> {
+) -> Result<Value, EvalError> {
     if args.len() < 4 {
         return Err("define-condition-type: malformed".into());
     }
@@ -528,18 +533,19 @@ pub(super) fn desugar_define_condition_type(
     Ok(list_from_vec(begin))
 }
 
-pub(super) fn as_identifier(what: &str, v: &Value) -> Result<Sym, String> {
+pub(super) fn as_identifier(what: &str, v: &Value) -> Result<Sym, EvalError> {
     match v {
         Value::Symbol(s) => Ok(*s),
         _ => Err(format!(
             "{}: expected an identifier, got {}",
             what,
             write_to_string(v)
-        )),
+        )
+        .into()),
     }
 }
 
-pub(super) fn desugar_let(args: &[Value]) -> Result<Value, String> {
+pub(super) fn desugar_let(args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("let: malformed".into());
     }
@@ -568,7 +574,7 @@ pub(super) fn desugar_let(args: &[Value]) -> Result<Value, String> {
     }
 }
 
-pub(super) fn desugar_letstar(args: &[Value]) -> Result<Value, String> {
+pub(super) fn desugar_letstar(args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("let*: malformed".into());
     }
@@ -598,7 +604,7 @@ impl AppendBody for Value {
     }
 }
 
-pub(super) fn desugar_letrec(args: &[Value]) -> Result<Value, String> {
+pub(super) fn desugar_letrec(args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("letrec: malformed".into());
     }
@@ -632,7 +638,7 @@ pub(super) fn desugar_letrec(args: &[Value]) -> Result<Value, String> {
 /// body ...) <unspecified> ...)`: the parameters pre-bind every variable, so
 /// all inits see them, and the `set!`s run strictly left to right — each
 /// assignment happens before the next init is evaluated.
-pub(super) fn desugar_letrec_star(args: &[Value]) -> Result<Value, String> {
+pub(super) fn desugar_letrec_star(args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("letrec*: malformed".into());
     }
@@ -654,7 +660,7 @@ pub(super) fn desugar_letrec_star(args: &[Value]) -> Result<Value, String> {
     Ok(list_from_vec(app))
 }
 
-pub(super) fn desugar_do(args: &[Value]) -> Result<Value, String> {
+pub(super) fn desugar_do(args: &[Value]) -> Result<Value, EvalError> {
     if args.len() < 2 {
         return Err("do: malformed".into());
     }
@@ -706,7 +712,7 @@ pub(super) fn desugar_do(args: &[Value]) -> Result<Value, String> {
     Ok(vl(vec![vs("letrec"), binding, list_from_vec(top_call)]))
 }
 
-pub(super) fn desugar_cond(clauses: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn desugar_cond(clauses: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     // 先正向校验全部子句（尤其 else 必须在最后），再反向迭代构建嵌套
     // if：既避免递归深度随子句数增长，也保证 `(cond (else 1) bad)` 报
     // "else must be last" 而不是被内层递归抢先报成 "bad clause"。
@@ -778,7 +784,11 @@ pub(super) fn desugar_cond(clauses: &[Value], env: &Rc<Env>) -> Result<Value, St
     Ok(rest)
 }
 
-pub(super) fn desugar_case(key: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn desugar_case(
+    key: &Value,
+    clauses: &[Value],
+    env: &Rc<Env>,
+) -> Result<Value, EvalError> {
     let g = gensym("key");
     let inner = case_chain(&Value::Symbol(g), clauses, env)?;
     Ok(vl(vec![
@@ -788,7 +798,7 @@ pub(super) fn desugar_case(key: &Value, clauses: &[Value], env: &Rc<Env>) -> Res
     ]))
 }
 
-pub(super) fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, String> {
+pub(super) fn case_chain(k: &Value, clauses: &[Value], env: &Rc<Env>) -> Result<Value, EvalError> {
     // 与 desugar_cond 同理：先正向校验（else 必须在最后），再反向迭代
     // 构建，避免深递归以及错误消息被内层递归抢先。
     for (i, c) in clauses.iter().enumerate() {

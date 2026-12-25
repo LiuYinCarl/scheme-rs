@@ -9,6 +9,7 @@
 //! 按 error-handling-mode 处理非法序列；无 transcoder 的字节端口是
 //! binary 端口（报告 §8.2/§8.3）。R5RS 的旧端口走 legacy UTF-8 路径。
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
@@ -175,7 +176,7 @@ fn collapse_eol(c: char) -> char {
 /// Output-direction encoding of `s` (before EOL expansion is applied by the
 /// caller... it is applied here): returns the bytes per codec. Latin-1
 /// characters beyond U+00FF follow the error-handling mode.
-pub fn encode_str(s: &str, tc: &Transcode) -> Result<Vec<u8>, String> {
+pub fn encode_str(s: &str, tc: &Transcode) -> Result<Vec<u8>, EvalError> {
     let expanded = expand_eol(s, tc.eol);
     match tc.codec {
         Codec::Utf8 => Ok(expanded.into_bytes()),
@@ -193,7 +194,8 @@ pub fn encode_str(s: &str, tc: &Transcode) -> Result<Vec<u8>, String> {
                             return Err(format!(
                             "encoding error: character {} cannot be encoded by the latin-1 codec",
                             crate::printer::write_to_string(&crate::value::Value::Char(c))
-                        ))
+                        )
+                            .into())
                         }
                     }
                 }
@@ -248,7 +250,7 @@ pub fn transcoder_value(tc: &Transcode) -> crate::value::Value {
 
 /// The input direction of `tc` applied to a whole byte buffer: what
 /// `bytevector->string` computes. Uses the same decode machinery as ports.
-pub fn transcode_to_string(bytes: &[u8], tc: &Transcode) -> Result<String, String> {
+pub fn transcode_to_string(bytes: &[u8], tc: &Transcode) -> Result<String, EvalError> {
     let p = Port::open_bytevector_input(bytes.to_vec());
     *p.transcoder.borrow_mut() = Some(transcoder_value(tc));
     let mut out = String::new();
@@ -363,7 +365,7 @@ impl Port {
             utf16_le: RefCell::new(None),
         })
     }
-    pub fn open_input_file(path: &str) -> Result<Rc<Port>, String> {
+    pub fn open_input_file(path: &str) -> Result<Rc<Port>, EvalError> {
         let f = File::open(path).map_err(|e| format!("open-input-file: {}: {}", path, e))?;
         Ok(Rc::new(Port {
             inner: RefCell::new(PortInner::FileIn {
@@ -377,11 +379,11 @@ impl Port {
             utf16_le: RefCell::new(None),
         }))
     }
-    pub fn open_output_file(path: &str) -> Result<Rc<Port>, String> {
+    pub fn open_output_file(path: &str) -> Result<Rc<Port>, EvalError> {
         Self::open_output_file_opts(path, true)
     }
     /// `open-file-output-port` variant honoring the `no-truncate` option.
-    pub fn open_output_file_opts(path: &str, truncate: bool) -> Result<Rc<Port>, String> {
+    pub fn open_output_file_opts(path: &str, truncate: bool) -> Result<Rc<Port>, EvalError> {
         let f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -397,12 +399,12 @@ impl Port {
             utf16_le: RefCell::new(None),
         }))
     }
-    pub fn open_file_input_output(path: &str) -> Result<Rc<Port>, String> {
+    pub fn open_file_input_output(path: &str) -> Result<Rc<Port>, EvalError> {
         Self::open_file_input_output_opts(path, false)
     }
     /// `open-file-input/output-port` variant honoring the `no-truncate`
     /// option (the port positions itself at the beginning either way).
-    pub fn open_file_input_output_opts(path: &str, truncate: bool) -> Result<Rc<Port>, String> {
+    pub fn open_file_input_output_opts(path: &str, truncate: bool) -> Result<Rc<Port>, EvalError> {
         let f = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
@@ -698,7 +700,7 @@ impl Port {
     /// Peek the byte `off` bytes past the current position without consuming
     /// anything. File-backed ports park fetched bytes in `pushback`, so a
     /// later `consume_bytes` drains it first.
-    fn fetch_byte(&self, off: usize) -> Result<Option<u8>, String> {
+    fn fetch_byte(&self, off: usize) -> Result<Option<u8>, EvalError> {
         {
             let pb = self.pushback.borrow();
             if off < pb.len() {
@@ -737,7 +739,7 @@ impl Port {
                     match file.read(&mut tmp) {
                         Ok(0) => break,
                         Ok(_) => got.push(tmp[0]),
-                        Err(e) => return Err(e.to_string()),
+                        Err(e) => return Err(e.to_string().into()),
                     }
                 }
                 file.seek(std::io::SeekFrom::Start(start))
@@ -749,7 +751,7 @@ impl Port {
     }
 
     /// Logically consume `n` bytes (drains any pushback from lookaheads).
-    fn consume_bytes(&self, n: usize) -> Result<(), String> {
+    fn consume_bytes(&self, n: usize) -> Result<(), EvalError> {
         let mut remaining = n;
         {
             let mut pb = self.pushback.borrow_mut();
@@ -794,7 +796,7 @@ impl Port {
     /// Peek one unit of the byte stream for the codec at lookahead offset
     /// `off` (which includes any pushback): utf-8 leading byte, latin-1
     /// octet, or utf-16 BOM.
-    fn decode_attempt(&self, tc: &Transcode, off: usize) -> Result<Att, String> {
+    fn decode_attempt(&self, tc: &Transcode, off: usize) -> Result<Att, EvalError> {
         match tc.codec {
             Codec::Latin1 => match self.fetch_byte(off)? {
                 None => Ok(Att::Eof),
@@ -852,7 +854,7 @@ impl Port {
                 {
                     o += 2;
                 }
-                let unit = |p: &Self, base: usize| -> Result<Option<u16>, String> {
+                let unit = |p: &Self, base: usize| -> Result<Option<u16>, EvalError> {
                     let h = p.fetch_byte(base)?;
                     let l = p.fetch_byte(base + 1)?;
                     match (h, l) {
@@ -904,7 +906,7 @@ impl Port {
     /// Decode one character from the transcode plan. With `consume == false`
     /// nothing is consumed, so callers can look ahead (\r\n collapsing) and
     /// rewind by simply re-decoding.
-    fn decode_one(&self, tc: &Transcode, consume: bool) -> Result<Option<char>, String> {
+    fn decode_one(&self, tc: &Transcode, consume: bool) -> Result<Option<char>, EvalError> {
         let mut off = 0;
         loop {
             match self.decode_attempt(tc, off)? {
@@ -942,7 +944,7 @@ impl Port {
 
     /// Reading a character from a transcode plan: line endings collapse to a
     /// single linefeed for any eol style other than `none`.
-    fn read_char_transcoded(&self, tc: &Transcode) -> Result<Option<char>, String> {
+    fn read_char_transcoded(&self, tc: &Transcode) -> Result<Option<char>, EvalError> {
         let c = match self.decode_one(tc, true)? {
             None => return Ok(None),
             Some(c) => c,
@@ -965,7 +967,7 @@ impl Port {
         }))
     }
 
-    fn peek_char_transcoded(&self, tc: &Transcode) -> Result<Option<char>, String> {
+    fn peek_char_transcoded(&self, tc: &Transcode) -> Result<Option<char>, EvalError> {
         match self.decode_one(tc, false)? {
             None => Ok(None),
             Some(c) => Ok(Some(if tc.eol == EolStyle::None {
@@ -999,14 +1001,14 @@ impl Port {
 
     /// Like `read_char`, but reports invalid encodings per the transcoder's
     /// error-handling mode (R6RS raises `&i/o-decoding`).
-    pub fn read_char_checked(&self) -> Result<Option<char>, String> {
+    pub fn read_char_checked(&self) -> Result<Option<char>, EvalError> {
         match self.transcode_plan() {
             Some(tc) => self.read_char_transcoded(&tc),
             None => Ok(self.read_char_legacy()),
         }
     }
 
-    pub fn peek_char_checked(&self) -> Result<Option<char>, String> {
+    pub fn peek_char_checked(&self) -> Result<Option<char>, EvalError> {
         match self.transcode_plan() {
             Some(tc) => self.peek_char_transcoded(&tc),
             None => Ok(self.peek_char_legacy()),
@@ -1124,7 +1126,7 @@ impl Port {
         self.fetch_byte(0).ok().flatten()
     }
 
-    pub fn write_u8(&self, b: u8) -> Result<(), String> {
+    pub fn write_u8(&self, b: u8) -> Result<(), EvalError> {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::BytevectorOut(buf) => {
@@ -1136,7 +1138,7 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stdout();
-                    out.lock().write_all(&[b]).map_err(|e| e.to_string())
+                    Ok(out.lock().write_all(&[b]).map_err(|e| e.to_string())?)
                 }
             }
             PortInner::Stderr => {
@@ -1144,16 +1146,18 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stderr();
-                    out.lock().write_all(&[b]).map_err(|e| e.to_string())
+                    Ok(out.lock().write_all(&[b]).map_err(|e| e.to_string())?)
                 }
             }
-            PortInner::FileOut(w) => w.write_all(&[b]).map_err(|e| e.to_string()),
-            PortInner::FileInOut { file, .. } => file.write_all(&[b]).map_err(|e| e.to_string()),
+            PortInner::FileOut(w) => Ok(w.write_all(&[b]).map_err(|e| e.to_string())?),
+            PortInner::FileInOut { file, .. } => {
+                Ok(file.write_all(&[b]).map_err(|e| e.to_string())?)
+            }
             _ => Err("put-u8: not an output port".into()),
         }
     }
 
-    pub fn write_bytes(&self, bs: &[u8]) -> Result<(), String> {
+    pub fn write_bytes(&self, bs: &[u8]) -> Result<(), EvalError> {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::BytevectorOut(buf) => {
@@ -1165,7 +1169,7 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stdout();
-                    out.lock().write_all(bs).map_err(|e| e.to_string())
+                    Ok(out.lock().write_all(bs).map_err(|e| e.to_string())?)
                 }
             }
             PortInner::Stderr => {
@@ -1173,16 +1177,18 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stderr();
-                    out.lock().write_all(bs).map_err(|e| e.to_string())
+                    Ok(out.lock().write_all(bs).map_err(|e| e.to_string())?)
                 }
             }
-            PortInner::FileOut(w) => w.write_all(bs).map_err(|e| e.to_string()),
-            PortInner::FileInOut { file, .. } => file.write_all(bs).map_err(|e| e.to_string()),
+            PortInner::FileOut(w) => Ok(w.write_all(bs).map_err(|e| e.to_string())?),
+            PortInner::FileInOut { file, .. } => {
+                Ok(file.write_all(bs).map_err(|e| e.to_string())?)
+            }
             _ => Err("put-bytevector: not an output port".into()),
         }
     }
 
-    pub fn get_output_bytevector(&self) -> Result<Vec<u8>, String> {
+    pub fn get_output_bytevector(&self) -> Result<Vec<u8>, EvalError> {
         let inner = self.inner.borrow();
         match &*inner {
             PortInner::BytevectorOut(buf) => Ok(buf.clone()),
@@ -1190,7 +1196,7 @@ impl Port {
         }
     }
 
-    pub fn write_str(&self, s: &str) -> Result<(), String> {
+    pub fn write_str(&self, s: &str) -> Result<(), EvalError> {
         // Textual output through a transcoder encodes per codec and eol
         // style; string ports stay character-native.
         let transcoded = match self.transcode_plan() {
@@ -1216,7 +1222,7 @@ impl Port {
                     let out = std::io::stdout();
                     let mut h = out.lock();
                     h.write_all(bytes).map_err(|e| e.to_string())?;
-                    h.flush().map_err(|e| e.to_string())
+                    Ok(h.flush().map_err(|e| e.to_string())?)
                 }
             }
             PortInner::Stderr => {
@@ -1226,11 +1232,13 @@ impl Port {
                     let out = std::io::stderr();
                     let mut h = out.lock();
                     h.write_all(bytes).map_err(|e| e.to_string())?;
-                    h.flush().map_err(|e| e.to_string())
+                    Ok(h.flush().map_err(|e| e.to_string())?)
                 }
             }
-            PortInner::FileOut(w) => w.write_all(bytes).map_err(|e| e.to_string()),
-            PortInner::FileInOut { file, .. } => file.write_all(bytes).map_err(|e| e.to_string()),
+            PortInner::FileOut(w) => Ok(w.write_all(bytes).map_err(|e| e.to_string())?),
+            PortInner::FileInOut { file, .. } => {
+                Ok(file.write_all(bytes).map_err(|e| e.to_string())?)
+            }
             PortInner::StringOut(buf) => {
                 buf.push_str(s);
                 Ok(())
@@ -1243,21 +1251,21 @@ impl Port {
         }
     }
 
-    pub fn flush(&self) -> Result<(), String> {
+    pub fn flush(&self) -> Result<(), EvalError> {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::Stdout => {
                 let out = std::io::stdout();
                 let mut h = out.lock();
-                h.flush().map_err(|e| e.to_string())
+                Ok(h.flush().map_err(|e| e.to_string())?)
             }
             PortInner::Stderr => {
                 let out = std::io::stderr();
                 let mut h = out.lock();
-                h.flush().map_err(|e| e.to_string())
+                Ok(h.flush().map_err(|e| e.to_string())?)
             }
-            PortInner::FileOut(w) => w.flush().map_err(|e| e.to_string()),
-            PortInner::FileInOut { file, .. } => file.flush().map_err(|e| e.to_string()),
+            PortInner::FileOut(w) => Ok(w.flush().map_err(|e| e.to_string())?),
+            PortInner::FileInOut { file, .. } => Ok(file.flush().map_err(|e| e.to_string())?),
             _ => Ok(()),
         }
     }
@@ -1286,7 +1294,7 @@ impl Port {
         )
     }
 
-    pub fn port_position(&self) -> Result<usize, String> {
+    pub fn port_position(&self) -> Result<usize, EvalError> {
         // FileOut needs flush (mutable) before reading the position.
         if matches!(&*self.inner.borrow(), PortInner::FileOut(_)) {
             let mut inner = self.inner.borrow_mut();
@@ -1311,7 +1319,7 @@ impl Port {
         }
     }
 
-    pub fn set_port_position(&self, p: usize) -> Result<(), String> {
+    pub fn set_port_position(&self, p: usize) -> Result<(), EvalError> {
         {
             self.pushback.borrow_mut().clear();
             *self.utf16_le.borrow_mut() = None;
@@ -1364,7 +1372,7 @@ impl Port {
         }
     }
 
-    pub fn get_output_string(&self) -> Result<String, String> {
+    pub fn get_output_string(&self) -> Result<String, EvalError> {
         let inner = self.inner.borrow();
         match &*inner {
             PortInner::StringOut(s) => Ok(s.clone()),
@@ -1374,7 +1382,7 @@ impl Port {
 
     /// Return the accumulated text and reset the port (R6RS
     /// `open-string-output-port`'s extractor procedure).
-    pub fn take_output_string(&self) -> Result<String, String> {
+    pub fn take_output_string(&self) -> Result<String, EvalError> {
         let mut inner = self.inner.borrow_mut();
         match &mut *inner {
             PortInner::StringOut(s) => Ok(std::mem::take(s)),

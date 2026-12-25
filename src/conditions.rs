@@ -12,6 +12,7 @@
 //! innermost handler is invoked from [`handle_runtime_error`]. Without a
 //! handler they keep propagating as the interpreter's ordinary error string.
 
+use crate::error::EvalError;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -43,7 +44,7 @@ pub fn set_handler_stack(env: &Rc<Env>, v: Value) {
     }
 }
 
-pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
+pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     crate::builtins::arity(name, args, 1)?;
     match name {
         "%%make-compound-condition" => {
@@ -59,8 +60,9 @@ pub fn dispatch(name: &str, args: &[Value]) -> Result<Value, String> {
         "%%uncaught" => Err(format!(
             "uncaught exception: {}",
             crate::printer::write_to_string(&args[0])
-        )),
-        _ => Err(format!("unbound variable: {}", name)),
+        )
+        .into()),
+        _ => Err(format!("unbound variable: {}", name).into()),
     }
 }
 
@@ -84,7 +86,7 @@ fn take_io_data() -> Option<Vec<Value>> {
 /// Returns `None` when no handler is installed (the caller then propagates the
 /// error as before). When a handler escapes (as `guard`'s always does) the
 /// nested evaluation returns the value the escape produced.
-pub fn handle_runtime_error(msg: &str, env: &Rc<Env>) -> Option<Result<Value, String>> {
+pub fn handle_runtime_error(msg: &EvalError, env: &Rc<Env>) -> Option<Result<Value, EvalError>> {
     let stack = handler_stack(env);
     let (handler, rest) = match &stack {
         Value::Pair(p) => {
@@ -105,23 +107,24 @@ pub fn handle_runtime_error(msg: &str, env: &Rc<Env>) -> Option<Result<Value, St
 /// Build `(condition <typed> &message)` for an internal error message.
 /// I/O errors map to the fine-grained `&i/o-*` condition types, with the
 /// port/filename/character recorded by the failing operation when available.
-fn error_condition(msg: &str, env: &Rc<Env>) -> Value {
-    let (kind, text) = crate::error::split(msg);
-    let type_ctor = match kind {
-        "assertion" => "make-assertion-violation",
-        "lexical" => "make-lexical-violation",
-        "syntax" => "make-syntax-violation",
-        "i/o" => "make-i/o-error",
-        "i/o-read" => "make-i/o-read-error",
-        "i/o-write" => "make-i/o-write-error",
-        "i/o-port" => "make-i/o-port-error",
-        "i/o-decoding" => "make-i/o-decoding-error",
-        "i/o-encoding" => "make-i/o-encoding-error",
-        "i/o-filename" => "make-i/o-filename-error",
-        "i/o-file-already-exists" => "make-i/o-file-already-exists-error",
-        "i/o-file-does-not-exist" => "make-i/o-file-does-not-exist-error",
-        "i/o-file-protection" => "make-i/o-file-protection-error",
-        "i/o-invalid-position" => "make-i/o-invalid-position-error",
+fn error_condition(msg: &EvalError, env: &Rc<Env>) -> Value {
+    use crate::error::ErrorKind;
+    let text = msg.message();
+    let type_ctor = match msg.kind() {
+        ErrorKind::Assertion => "make-assertion-violation",
+        ErrorKind::Lexical => "make-lexical-violation",
+        ErrorKind::Syntax => "make-syntax-violation",
+        ErrorKind::Io => "make-i/o-error",
+        ErrorKind::IoRead => "make-i/o-read-error",
+        ErrorKind::IoWrite => "make-i/o-write-error",
+        ErrorKind::IoPort => "make-i/o-port-error",
+        ErrorKind::IoDecoding => "make-i/o-decoding-error",
+        ErrorKind::IoEncoding => "make-i/o-encoding-error",
+        ErrorKind::IoFilename => "make-i/o-filename-error",
+        ErrorKind::IoFileAlreadyExists => "make-i/o-file-already-exists-error",
+        ErrorKind::IoFileDoesNotExist => "make-i/o-file-does-not-exist-error",
+        ErrorKind::IoFileProtection => "make-i/o-file-protection-error",
+        ErrorKind::IoInvalidPosition => "make-i/o-invalid-position-error",
         _ => "make-error",
     };
     let mut simples = Vec::new();
@@ -171,7 +174,7 @@ fn error_condition(msg: &str, env: &Rc<Env>) -> Value {
     if simples.is_empty() {
         // No condition library (e.g. a bare R5RS environment): fall back to a
         // bare message so callers still see something useful.
-        Value::Str(Rc::new(RefCell::new(msg.to_string())))
+        Value::Str(Rc::new(RefCell::new(msg.message().to_string())))
     } else {
         Value::Condition(Rc::new(RefCell::new(simples)))
     }

@@ -17,7 +17,7 @@ fn ev(d: Dialect, src: &str) -> String {
 fn ev_err(d: Dialect, src: &str) -> String {
     let env = standard_env_with(d);
     match eval_str(src, &env) {
-        Err(e) => e,
+        Err(e) => e.to_string(),
         Ok(v) => panic!(
             "expected an error for {:?}, got {}",
             src,

@@ -25,6 +25,7 @@
 //! literals 等，R5RS 均规定为 error）在 parse_transformer 定义期一次性
 //! 校验，而不是留到匹配期静默错切或展开期报诡异错误。
 
+use crate::error::EvalError;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -73,7 +74,7 @@ struct MatchCtx<'a> {
     ell: Option<Sym>,
 }
 
-pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transformer>, String> {
+pub fn parse_transformer(spec: &Value, def_env: &Rc<Env>) -> Result<Rc<Transformer>, EvalError> {
     let items =
         crate::value::proper_list(spec).ok_or_else(|| "syntax-rules: malformed".to_string())?;
     if items.len() < 2 {
@@ -411,7 +412,7 @@ impl Transformer {
     /// 定义期校验一条 rule 的 pattern：顶层必须是 (keyword sub ...)，
     /// 逐层检查 ellipsis 用法，并收集模式变量查重（R5RS 规定重复模式
     /// 变量为 error）。
-    fn validate_rule_pattern(&self, pat: &Value) -> Result<(), String> {
+    fn validate_rule_pattern(&self, pat: &Value) -> Result<(), EvalError> {
         if !matches!(pat, Value::Pair(_)) {
             return Err("syntax-rules: pattern must be a list".into());
         }
@@ -428,7 +429,7 @@ impl Transformer {
         rest: &Value,
         ell: Option<Sym>,
         vars: &mut HashSet<Sym>,
-    ) -> Result<(), String> {
+    ) -> Result<(), EvalError> {
         let mut seen_ellipsis = false;
         for (i, it) in items.iter().enumerate() {
             if matches!(it, Value::Symbol(s) if self.is_ellipsis(*s, ell)) {
@@ -451,7 +452,7 @@ impl Transformer {
         pat: &Value,
         ell: Option<Sym>,
         vars: &mut HashSet<Sym>,
-    ) -> Result<(), String> {
+    ) -> Result<(), EvalError> {
         match pat {
             Value::Symbol(s) => {
                 // `_` 与字面量不是模式变量，可以重复出现
@@ -465,7 +466,8 @@ impl Transformer {
                     return Err(format!(
                         "syntax-rules: duplicate pattern variable {}",
                         sym_str(*s)
-                    ));
+                    )
+                    .into());
                 }
                 Ok(())
             }
@@ -499,7 +501,12 @@ impl<'a> Expander<'a> {
         fresh
     }
 
-    fn expand_tmpl(&mut self, tmpl: &Value, b: &Bindings, escape: bool) -> Result<Value, String> {
+    fn expand_tmpl(
+        &mut self,
+        tmpl: &Value,
+        b: &Bindings,
+        escape: bool,
+    ) -> Result<Value, EvalError> {
         match tmpl {
             Value::Symbol(s) => {
                 if let Some(m) = b.get(s) {
@@ -508,7 +515,8 @@ impl<'a> Expander<'a> {
                         MatchTree::Many(_) => Err(format!(
                             "syntax-rules: missing ellipsis for {}",
                             sym_str(*s)
-                        )),
+                        )
+                        .into()),
                     };
                 }
                 if self.t.is_ellipsis(*s, self.ell) {
@@ -577,7 +585,12 @@ impl<'a> Expander<'a> {
     }
 
     /// Expand `item` under k ellipses, producing a flat list of expansions.
-    fn expand_ell(&mut self, item: &Value, b: &Bindings, k: usize) -> Result<Vec<Value>, String> {
+    fn expand_ell(
+        &mut self,
+        item: &Value,
+        b: &Bindings,
+        k: usize,
+    ) -> Result<Vec<Value>, EvalError> {
         // Pattern variables of `item` that are `Many` at this level, together
         // with the number of ellipses applied to each *within* the item. The
         // variables this ellipsis advances are those with the greatest
@@ -594,7 +607,8 @@ impl<'a> Expander<'a> {
             return Err(format!(
                 "syntax-rules: too many ellipsis (no repeatable var in {})",
                 write_to_string(item)
-            ));
+            )
+            .into());
         }
         let max_eff = infos.iter().map(effective).max().unwrap_or(0);
         let vars: Vec<Sym> = infos
@@ -613,7 +627,7 @@ impl<'a> Expander<'a> {
         for var in &vars {
             if let Some(MatchTree::Many(v)) = b.get(var).map(|m| m.as_ref()) {
                 if v.len() != n {
-                    return Err("syntax-rules: ellipsis length mismatch".to_string());
+                    return Err("syntax-rules: ellipsis length mismatch".to_string().into());
                 }
             }
         }
@@ -700,7 +714,7 @@ fn tree_depth(tree: &MatchTree) -> usize {
     }
 }
 
-pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Value, String> {
+pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Value, EvalError> {
     let ell = t.effective_ellipsis(use_env);
     let ctx = MatchCtx { use_env, ell };
     for (pat, tmpl) in &t.rules {
@@ -717,7 +731,8 @@ pub fn expand(t: &Rc<Transformer>, form: &Value, use_env: &Rc<Env>) -> Result<Va
     Err(format!(
         "syntax-rules: no matching clause for {}",
         write_to_string(form)
-    ))
+    )
+    .into())
 }
 
 /// Build a procedure transformer (R6RS `(define-syntax name <expression>)`

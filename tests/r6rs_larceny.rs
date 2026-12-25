@@ -31,7 +31,7 @@ fn run_program(file: &str, input: &str) -> (Result<(), String>, String) {
     port::set_current_input(Port::open_input_string(input));
     let src = std::fs::read_to_string(format!("{}/{}", dir(), file))
         .unwrap_or_else(|e| panic!("read {}: {}", file, e));
-    let res = eval_str(&src, &env).map(|_| ());
+    let res = eval_str(&src, &env).map(|_| ()).map_err(|e| e.to_string());
     port::set_current_output(saved_out);
     port::set_current_input(saved_in);
     (res, out.get_output_string().unwrap_or_default())

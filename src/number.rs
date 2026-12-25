@@ -13,6 +13,7 @@
 //!   结果保持 inexact（6.2.5：(remainder -13 -4.0) ⇒ -1.0）。
 //! - 数字字面量里的 `#` 是"未指定数字"（6.2.4），出现即为 inexact。
 
+use crate::error::EvalError;
 use num_bigint::BigInt;
 use num_integer::Integer;
 use num_rational::BigRational;
@@ -54,17 +55,17 @@ pub fn to_exact(v: &Value) -> Option<BigRational> {
 }
 
 /// 精确算术路径的参数检查；错误信息与 inexact 路径（to_f64）一样带出错值。
-fn want_exact(name: &str, v: &Value) -> Result<BigRational, String> {
-    to_exact(v).ok_or_else(|| {
+fn want_exact(name: &str, v: &Value) -> Result<BigRational, EvalError> {
+    Ok(to_exact(v).ok_or_else(|| {
         format!(
             "{}: not a number: {}",
             name,
             crate::printer::write_to_string(v)
         )
-    })
+    })?)
 }
 
-pub fn to_f64(v: &Value) -> Result<f64, String> {
+pub fn to_f64(v: &Value) -> Result<f64, EvalError> {
     match v {
         // unwrap_or 的回退实际不可达：num-bigint 的 to_f64 溢出时按符号
         // 饱和为 ±INFINITY（始终返回 Some）；num-rational 走 ratio_to_f64
@@ -73,10 +74,7 @@ pub fn to_f64(v: &Value) -> Result<f64, String> {
         Value::Int(i) => Ok(i.to_f64().unwrap_or(f64::INFINITY)),
         Value::Rational(r) => Ok(r.to_f64().unwrap_or(f64::INFINITY)),
         Value::Real(f) => Ok(*f),
-        _ => Err(format!(
-            "not a number: {}",
-            crate::printer::write_to_string(v)
-        )),
+        _ => Err(format!("not a number: {}", crate::printer::write_to_string(v)).into()),
     }
 }
 
@@ -90,7 +88,7 @@ fn to_f64_lossy(v: &Value) -> f64 {
     }
 }
 
-pub fn want_num(name: &str, v: &Value) -> Result<(), String> {
+pub fn want_num(name: &str, v: &Value) -> Result<(), EvalError> {
     if is_number(v) {
         Ok(())
     } else {
@@ -98,7 +96,8 @@ pub fn want_num(name: &str, v: &Value) -> Result<(), String> {
             "{}: not a number: {}",
             name,
             crate::printer::write_to_string(v)
-        ))
+        )
+        .into())
     }
 }
 
@@ -209,7 +208,7 @@ pub fn is_inexact(v: &Value) -> bool {
     is_number(v) && !is_exact(v)
 }
 
-fn complex_add(args: &[Value]) -> Result<Value, String> {
+fn complex_add(args: &[Value]) -> Result<Value, EvalError> {
     if args.iter().any(|a| !is_exact(a)) {
         let mut re = 0.0;
         let mut im = 0.0;
@@ -231,7 +230,7 @@ fn complex_add(args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn complex_sub(args: &[Value]) -> Result<Value, String> {
+fn complex_sub(args: &[Value]) -> Result<Value, EvalError> {
     if args.len() == 1 {
         if !is_exact(&args[0]) {
             let (r, i) = pair_inexact(&args[0]);
@@ -264,7 +263,7 @@ fn complex_sub(args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn complex_mul(args: &[Value]) -> Result<Value, String> {
+fn complex_mul(args: &[Value]) -> Result<Value, EvalError> {
     if args.iter().any(|a| !is_exact(a)) {
         let (mut re, mut im) = (1.0f64, 0.0f64);
         for a in args {
@@ -290,7 +289,7 @@ fn complex_mul(args: &[Value]) -> Result<Value, String> {
     }
 }
 
-fn complex_div2(a: &Value, b: &Value) -> Result<Value, String> {
+fn complex_div2(a: &Value, b: &Value) -> Result<Value, EvalError> {
     if !is_exact(a) || !is_exact(b) {
         let (a1, a2) = pair_inexact(a);
         let (b1, b2) = pair_inexact(b);
@@ -320,7 +319,7 @@ fn complex_div2(a: &Value, b: &Value) -> Result<Value, String> {
     }
 }
 
-fn complex_div(args: &[Value]) -> Result<Value, String> {
+fn complex_div(args: &[Value]) -> Result<Value, EvalError> {
     if args.len() == 1 {
         return complex_div2(&Value::Int(BigInt::one()), &args[0]);
     }
@@ -352,7 +351,7 @@ fn num_equal(a: &Value, b: &Value) -> bool {
 // ---------------------------------------------------------------------------
 // Arithmetic
 
-pub fn add(args: &[Value]) -> Result<Value, String> {
+pub fn add(args: &[Value]) -> Result<Value, EvalError> {
     if any_complex(args) {
         return complex_add(args);
     }
@@ -373,7 +372,7 @@ pub fn add(args: &[Value]) -> Result<Value, String> {
     Ok(norm(s))
 }
 
-pub fn sub(args: &[Value]) -> Result<Value, String> {
+pub fn sub(args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("-: needs at least one argument".into());
     }
@@ -402,7 +401,7 @@ pub fn sub(args: &[Value]) -> Result<Value, String> {
     Ok(norm(s))
 }
 
-pub fn mul(args: &[Value]) -> Result<Value, String> {
+pub fn mul(args: &[Value]) -> Result<Value, EvalError> {
     if any_complex(args) {
         return complex_mul(args);
     }
@@ -425,7 +424,7 @@ pub fn mul(args: &[Value]) -> Result<Value, String> {
     Ok(norm(s))
 }
 
-pub fn div(args: &[Value]) -> Result<Value, String> {
+pub fn div(args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("/: needs at least one argument".into());
     }
@@ -445,7 +444,7 @@ pub fn div(args: &[Value]) -> Result<Value, String> {
     }
     let first = want_exact("/", &args[0])?;
     let mut s = first;
-    let divide = |s: BigRational, a: &Value| -> Result<BigRational, String> {
+    let divide = |s: BigRational, a: &Value| -> Result<BigRational, EvalError> {
         let d = want_exact("/", a)?;
         if d.is_zero() {
             return Err(crate::error::tag("assertion", "/: division by zero"));
@@ -464,7 +463,7 @@ pub fn div(args: &[Value]) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 // Comparisons
 
-pub fn compare(op: &str, args: &[Value]) -> Result<Value, String> {
+pub fn compare(op: &str, args: &[Value]) -> Result<Value, EvalError> {
     if args.len() < 2 {
         return Ok(Value::Bool(true));
     }
@@ -472,7 +471,7 @@ pub fn compare(op: &str, args: &[Value]) -> Result<Value, String> {
         // Only `=` is defined on complex numbers; the orderings require reals
         // (R6RS 11.7.4.3).
         if op != "=" {
-            return Err(format!("{}: not a real number", op));
+            return Err(format!("{}: not a real number", op).into());
         }
         let mut result = true;
         for w in args.windows(2) {
@@ -517,7 +516,7 @@ pub fn compare(op: &str, args: &[Value]) -> Result<Value, String> {
 /// Accepts exact integers and inexact integer-valued reals (R5RS 6.2.5:
 /// "If any of the arguments is inexact, the result is inexact").
 /// Returns (value, is_inexact).
-pub(crate) fn want_integer(name: &str, v: &Value) -> Result<(BigInt, bool), String> {
+pub(crate) fn want_integer(name: &str, v: &Value) -> Result<(BigInt, bool), EvalError> {
     match v {
         Value::Int(i) => Ok((i.clone(), false)),
         Value::Real(f) if f.fract() == 0.0 && f.is_finite() => {
@@ -529,7 +528,8 @@ pub(crate) fn want_integer(name: &str, v: &Value) -> Result<(BigInt, bool), Stri
             "{}: not an integer: {}",
             name,
             crate::printer::write_to_string(v)
-        )),
+        )
+        .into()),
     }
 }
 
@@ -541,7 +541,7 @@ fn int_result(i: BigInt, inexact: bool) -> Value {
     }
 }
 
-pub fn quotient(args: &[Value]) -> Result<Value, String> {
+pub fn quotient(args: &[Value]) -> Result<Value, EvalError> {
     let (a, ia) = want_integer("quotient", &args[0])?;
     let (b, ib) = want_integer("quotient", &args[1])?;
     if b.is_zero() {
@@ -550,7 +550,7 @@ pub fn quotient(args: &[Value]) -> Result<Value, String> {
     Ok(int_result(a / b, ia || ib))
 }
 
-pub fn remainder(args: &[Value]) -> Result<Value, String> {
+pub fn remainder(args: &[Value]) -> Result<Value, EvalError> {
     let (a, ia) = want_integer("remainder", &args[0])?;
     let (b, ib) = want_integer("remainder", &args[1])?;
     if b.is_zero() {
@@ -562,7 +562,7 @@ pub fn remainder(args: &[Value]) -> Result<Value, String> {
     Ok(int_result(a % b, ia || ib))
 }
 
-pub fn modulo(args: &[Value]) -> Result<Value, String> {
+pub fn modulo(args: &[Value]) -> Result<Value, EvalError> {
     let (a, ia) = want_integer("modulo", &args[0])?;
     let (b, ib) = want_integer("modulo", &args[1])?;
     if b.is_zero() {
@@ -578,7 +578,7 @@ pub fn modulo(args: &[Value]) -> Result<Value, String> {
     Ok(int_result(m, ia || ib))
 }
 
-pub fn gcd(args: &[Value]) -> Result<Value, String> {
+pub fn gcd(args: &[Value]) -> Result<Value, EvalError> {
     let mut g = BigInt::zero();
     let mut inexact = false;
     for a in args {
@@ -590,7 +590,7 @@ pub fn gcd(args: &[Value]) -> Result<Value, String> {
     Ok(int_result(g, inexact))
 }
 
-pub fn lcm(args: &[Value]) -> Result<Value, String> {
+pub fn lcm(args: &[Value]) -> Result<Value, EvalError> {
     let mut l = BigInt::one();
     let mut inexact = false;
     for a in args {
@@ -608,7 +608,7 @@ pub fn lcm(args: &[Value]) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 // Rounding etc.
 
-pub fn floor_op(v: &Value) -> Result<Value, String> {
+pub fn floor_op(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(_) => Ok(v.clone()),
         Value::Rational(r) => Ok(Value::Int(r.floor().to_integer())),
@@ -617,7 +617,7 @@ pub fn floor_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn ceiling_op(v: &Value) -> Result<Value, String> {
+pub fn ceiling_op(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(_) => Ok(v.clone()),
         Value::Rational(r) => Ok(Value::Int(r.ceil().to_integer())),
@@ -626,7 +626,7 @@ pub fn ceiling_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn truncate_op(v: &Value) -> Result<Value, String> {
+pub fn truncate_op(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(_) => Ok(v.clone()),
         Value::Rational(r) => Ok(Value::Int(r.trunc().to_integer())),
@@ -635,7 +635,7 @@ pub fn truncate_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn round_op(v: &Value) -> Result<Value, String> {
+pub fn round_op(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(_) => Ok(v.clone()),
         Value::Rational(r) => {
@@ -662,7 +662,7 @@ pub fn round_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn rationalize(x: &Value, e: &Value) -> Result<Value, String> {
+pub fn rationalize(x: &Value, e: &Value) -> Result<Value, EvalError> {
     // simplest rational within e of x
     if matches!(x, Value::Real(_)) || matches!(e, Value::Real(_)) {
         let xf = to_f64(x)?;
@@ -714,7 +714,7 @@ fn simplest_between(lo: &BigRational, hi: &BigRational) -> BigRational {
     flo + BigRational::one() / inv
 }
 
-pub fn abs_op(v: &Value) -> Result<Value, String> {
+pub fn abs_op(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(i) => Ok(Value::Int(i.abs())),
         Value::Rational(r) => Ok(norm(r.abs())),
@@ -723,7 +723,7 @@ pub fn abs_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, String> {
+pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, EvalError> {
     if args.is_empty() {
         return Err("max/min: needs arguments".into());
     }
@@ -734,7 +734,8 @@ pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, String> {
                 if is_max { "max" } else { "min" },
                 "",
                 crate::printer::write_to_string(a)
-            ));
+            )
+            .into());
         }
     }
     let mut best = args[0].clone();
@@ -776,7 +777,7 @@ pub fn max_min(is_max: bool, args: &[Value]) -> Result<Value, String> {
 /// 超过即报实现限制错误。100 万 bit ≈ 128KB 整数，足够正常使用。
 const EXPT_MAX_RESULT_BITS: u64 = 1_000_000;
 
-pub fn expt(args: &[Value]) -> Result<Value, String> {
+pub fn expt(args: &[Value]) -> Result<Value, EvalError> {
     let base = &args[0];
     let exp = &args[1];
     want_num("expt", base)?;
@@ -828,7 +829,7 @@ pub fn expt(args: &[Value]) -> Result<Value, String> {
     Ok(Value::Real(b.powf(e)))
 }
 
-pub fn sqrt_op(v: &Value) -> Result<Value, String> {
+pub fn sqrt_op(v: &Value) -> Result<Value, EvalError> {
     want_num("sqrt", v)?;
     if let Value::Complex(c) = v {
         let (r, i) = (to_f64_lossy(&c.re), to_f64_lossy(&c.im));
@@ -914,7 +915,7 @@ fn bigint_floor_sqrt(n: &BigInt) -> Option<BigInt> {
 // ---------------------------------------------------------------------------
 // Complex-aware transcendental functions
 
-fn complex_pow(base: &Value, exp: &Value) -> Result<Value, String> {
+fn complex_pow(base: &Value, exp: &Value) -> Result<Value, EvalError> {
     let (br, bi) = pair_inexact(base);
     let (er, ei) = pair_inexact(exp);
     if br == 0.0 && bi == 0.0 {
@@ -938,7 +939,7 @@ fn complex_pow(base: &Value, exp: &Value) -> Result<Value, String> {
     })))
 }
 
-pub fn exp_op(v: &Value) -> Result<Value, String> {
+pub fn exp_op(v: &Value) -> Result<Value, EvalError> {
     want_num("exp", v)?;
     match v {
         Value::Complex(c) => {
@@ -953,7 +954,7 @@ pub fn exp_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn log_op(v: &Value) -> Result<Value, String> {
+pub fn log_op(v: &Value) -> Result<Value, EvalError> {
     want_num("log", v)?;
     match v {
         // R6RS: `(log 0)` raises &assertion.
@@ -980,25 +981,27 @@ pub fn log_op(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn make_rectangular(re: &Value, im: &Value) -> Result<Value, String> {
+pub fn make_rectangular(re: &Value, im: &Value) -> Result<Value, EvalError> {
     for v in [re, im] {
         if !is_real(v) {
             return Err(format!(
                 "make-rectangular: not a real number: {}",
                 crate::printer::write_to_string(v)
-            ));
+            )
+            .into());
         }
     }
     Ok(make_complex(re.clone(), im.clone()))
 }
 
-pub fn make_polar(m: &Value, a: &Value) -> Result<Value, String> {
+pub fn make_polar(m: &Value, a: &Value) -> Result<Value, EvalError> {
     for v in [m, a] {
         if !is_real(v) {
             return Err(format!(
                 "make-polar: not a real number: {}",
                 crate::printer::write_to_string(v)
-            ));
+            )
+            .into());
         }
     }
     let (mf, af) = (to_f64_lossy(m), to_f64_lossy(a));
@@ -1008,7 +1011,7 @@ pub fn make_polar(m: &Value, a: &Value) -> Result<Value, String> {
     })))
 }
 
-pub fn real_part(v: &Value) -> Result<Value, String> {
+pub fn real_part(v: &Value) -> Result<Value, EvalError> {
     want_num("real-part", v)?;
     Ok(match v {
         Value::Complex(c) => c.re.clone(),
@@ -1016,7 +1019,7 @@ pub fn real_part(v: &Value) -> Result<Value, String> {
     })
 }
 
-pub fn imag_part(v: &Value) -> Result<Value, String> {
+pub fn imag_part(v: &Value) -> Result<Value, EvalError> {
     want_num("imag-part", v)?;
     Ok(match v {
         Value::Complex(c) => c.im.clone(),
@@ -1024,7 +1027,7 @@ pub fn imag_part(v: &Value) -> Result<Value, String> {
     })
 }
 
-pub fn magnitude(v: &Value) -> Result<Value, String> {
+pub fn magnitude(v: &Value) -> Result<Value, EvalError> {
     want_num("magnitude", v)?;
     let (re, im) = complex_parts(v);
     if is_exact(&re) && is_exact(&im) {
@@ -1038,7 +1041,7 @@ pub fn magnitude(v: &Value) -> Result<Value, String> {
     Ok(Value::Real(r.hypot(i)))
 }
 
-pub fn angle(v: &Value) -> Result<Value, String> {
+pub fn angle(v: &Value) -> Result<Value, EvalError> {
     want_num("angle", v)?;
     let (re, im) = complex_parts(v);
     Ok(Value::Real(to_f64_lossy(&im).atan2(to_f64_lossy(&re))))
@@ -1072,29 +1075,29 @@ pub fn nan_p(v: &Value) -> bool {
 // ---------------------------------------------------------------------------
 // R6RS integer division (11.7.3.1)
 
-fn div_args(name: &str, args: &[Value]) -> Result<(BigInt, BigInt, bool), String> {
+fn div_args(name: &str, args: &[Value]) -> Result<(BigInt, BigInt, bool), EvalError> {
     let (x, ix) = want_integer(name, &args[0])?;
     let (y, iy) = want_integer(name, &args[1])?;
     if y.is_zero() {
-        return Err(format!("{}: division by zero", name));
+        return Err(format!("{}: division by zero", name).into());
     }
     Ok((x, y, ix || iy))
 }
 
 /// `(div x y)`: quotient such that `0 <= (mod x y) < |y|`.
-pub fn div_op(args: &[Value]) -> Result<Value, String> {
+pub fn div_op(args: &[Value]) -> Result<Value, EvalError> {
     let (x, y, inexact) = div_args("div", args)?;
     let m = x.mod_floor(&y.abs());
     Ok(int_result((x - m) / y, inexact))
 }
 
-pub fn mod_op(args: &[Value]) -> Result<Value, String> {
+pub fn mod_op(args: &[Value]) -> Result<Value, EvalError> {
     let (x, y, inexact) = div_args("mod", args)?;
     Ok(int_result(x.mod_floor(&y.abs()), inexact))
 }
 
 /// `(div0 x y)` / `(mod0 x y)`: centered quotient, rounding half to even.
-pub fn div0_mod0(args: &[Value], name: &str) -> Result<(Value, Value), String> {
+pub fn div0_mod0(args: &[Value], name: &str) -> Result<(Value, Value), EvalError> {
     let (x, y, inexact) = div_args(name, args)?;
     let q = round_op(&norm(BigRational::new(x.clone(), y.clone())))?;
     let qi = match q {
@@ -1105,7 +1108,7 @@ pub fn div0_mod0(args: &[Value], name: &str) -> Result<(Value, Value), String> {
     Ok((int_result(qi, inexact), int_result(m, inexact)))
 }
 
-pub fn exact_integer_sqrt(v: &Value) -> Result<(Value, Value), String> {
+pub fn exact_integer_sqrt(v: &Value) -> Result<(Value, Value), EvalError> {
     let (n, _) = want_integer("exact-integer-sqrt", v)?;
     if n.is_negative() {
         return Err("exact-integer-sqrt: negative argument".into());
@@ -1116,7 +1119,7 @@ pub fn exact_integer_sqrt(v: &Value) -> Result<(Value, Value), String> {
     Ok((Value::Int(s), Value::Int(r)))
 }
 
-pub fn numerator(v: &Value) -> Result<Value, String> {
+pub fn numerator(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(i) => Ok(Value::Int(i.clone())),
         Value::Rational(r) => Ok(Value::Int(r.numer().clone())),
@@ -1128,7 +1131,7 @@ pub fn numerator(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn denominator(v: &Value) -> Result<Value, String> {
+pub fn denominator(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(_) => Ok(Value::Int(BigInt::one())),
         Value::Rational(r) => Ok(Value::Int(r.denom().clone())),
@@ -1140,7 +1143,7 @@ pub fn denominator(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn exact_to_inexact(v: &Value) -> Result<Value, String> {
+pub fn exact_to_inexact(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Int(_) | Value::Rational(_) => Ok(Value::Real(to_f64(v)?)),
         Value::Real(_) => Ok(v.clone()),
@@ -1152,7 +1155,7 @@ pub fn exact_to_inexact(v: &Value) -> Result<Value, String> {
     }
 }
 
-pub fn inexact_to_exact(v: &Value) -> Result<Value, String> {
+pub fn inexact_to_exact(v: &Value) -> Result<Value, EvalError> {
     match v {
         Value::Real(f) => {
             if !f.is_finite() {
@@ -1172,7 +1175,7 @@ pub fn inexact_to_exact(v: &Value) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 // Radix conversions
 
-pub fn number_to_string(v: &Value, radix: u32) -> Result<String, String> {
+pub fn number_to_string(v: &Value, radix: u32) -> Result<String, EvalError> {
     match v {
         Value::Int(i) => Ok(i.to_str_radix(radix)),
         Value::Rational(r) => {

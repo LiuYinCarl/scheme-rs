@@ -1,6 +1,7 @@
 //! DAP request dispatch (`initialize`, `launch`, breakpoints, stepping, ...).
 
 use super::*;
+use crate::error::EvalError;
 
 struct LaunchArgs {
     program: String,
@@ -8,7 +9,7 @@ struct LaunchArgs {
     stop_on_entry: bool,
 }
 
-fn parse_launch(args: &Json) -> Result<LaunchArgs, String> {
+fn parse_launch(args: &Json) -> Result<LaunchArgs, EvalError> {
     let program = args
         .get("program")
         .and_then(Json::as_str)

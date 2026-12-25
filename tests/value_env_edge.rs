@@ -13,7 +13,7 @@ use scheme_rs::value::{intern, rename_sym, scm_eqv, Sym, Value};
 use std::rc::Rc;
 
 fn eval_in(env: &Rc<Env>, src: &str) -> Result<Value, String> {
-    eval_str(src, env)
+    Ok(eval_str(src, env)?)
 }
 
 /// Evaluate one or more programs in a fresh global env; return the printed
