@@ -1,7 +1,19 @@
 //! Primitive dispatch group: extensions.
 
-use super::super::*;
+use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::builtins::{
+    arity, arity_range, boolv, bytevector, cxr_dispatch, evaluator_env, list_from_vec, load_module,
+    make_string, next_rand, ret, runtime_start, want_port_out, want_str, LOADED_MODULES, RNG_STATE,
+};
+use crate::env::lookup_var;
 use crate::error::EvalError;
+use crate::eval::{ContKind, Machine, State};
+use crate::port;
+use crate::printer::write_to_string;
+use crate::reader;
+use crate::value::{sym_str, Value};
 
 pub(super) fn dispatch_extensions(
     m: &mut Machine,

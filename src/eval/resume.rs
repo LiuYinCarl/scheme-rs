@@ -1,7 +1,18 @@
 //! Continuation-frame resume logic (the `Return` transition table).
 
-use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::desugar::vl;
+use super::quasi::{kick_quasi, qq_append};
+use super::{
+    advance_map, apply_hook, seq, transformer_from_value, try_syntax_clauses, wind_push, DynWind,
+};
+use crate::env::lookup_var;
 use crate::error::{ErrorKind, EvalError};
+use crate::eval::{ContKind, Machine, State};
+use crate::printer::write_to_string;
+use crate::value::{cons, list_from_vec, list_to_vec, proper_list, Value};
 
 /// resume 接收 owned ContKind（见 run 的 Return 分支）：所有字段按需
 /// move，重建帧时不再克隆 collected/pending/rest 等 Vec。
@@ -278,7 +289,7 @@ pub(super) fn resume(m: &mut Machine, kind: ContKind, v: Value) -> Result<State,
         }
         ContKind::QuasiCdr { head, splice } => {
             if splice {
-                Ok(State::Return(qq_append(&head, v)?))
+                qq_append(&head, v).map(State::Return)
             } else {
                 Ok(State::Return(cons(head, v)))
             }

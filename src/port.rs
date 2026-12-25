@@ -10,12 +10,17 @@
 //! 按 error-handling-mode 处理非法序列；无 transcoder 的字节端口是
 //! binary 端口（报告 §8.2/§8.3）。R5RS 的旧端口走 legacy UTF-8 路径。
 
-use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::rc::Rc;
+
+use crate::error::EvalError;
+
+fn io_err(e: std::io::Error) -> EvalError {
+    e.to_string().into()
+}
 
 // ---------------------------------------------------------------------------
 // Transcoders (report §8.2.4)
@@ -717,7 +722,7 @@ impl Port {
                     let pb = self.pushback.borrow();
                     pb.len() <= off
                 } {
-                    let buf = reader.fill_buf().map_err(|e| e.to_string())?;
+                    let buf = reader.fill_buf().map_err(io_err)?;
                     if buf.is_empty() {
                         return Ok(None);
                     }
@@ -733,7 +738,7 @@ impl Port {
             }
             PortInner::FileInOut { file, .. } => {
                 use std::io::Seek;
-                let start = file.stream_position().map_err(|e| e.to_string())?;
+                let start = file.stream_position().map_err(io_err)?;
                 let mut got = Vec::with_capacity(off + 1);
                 let mut tmp = [0u8; 1];
                 while got.len() <= off {
@@ -743,8 +748,7 @@ impl Port {
                         Err(e) => return Err(e.to_string().into()),
                     }
                 }
-                file.seek(std::io::SeekFrom::Start(start))
-                    .map_err(|e| e.to_string())?;
+                file.seek(std::io::SeekFrom::Start(start)).map_err(io_err)?;
                 Ok(got.get(off).copied())
             }
             _ => Ok(None),
@@ -770,7 +774,7 @@ impl Port {
             }
             PortInner::FileIn { reader, .. } => {
                 while remaining > 0 {
-                    let buf = reader.fill_buf().map_err(|e| e.to_string())?;
+                    let buf = reader.fill_buf().map_err(io_err)?;
                     if buf.is_empty() {
                         break;
                     }
@@ -1139,7 +1143,7 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stdout();
-                    Ok(out.lock().write_all(&[b]).map_err(|e| e.to_string())?)
+                    out.lock().write_all(&[b]).map_err(io_err)
                 }
             }
             PortInner::Stderr => {
@@ -1147,13 +1151,11 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stderr();
-                    Ok(out.lock().write_all(&[b]).map_err(|e| e.to_string())?)
+                    out.lock().write_all(&[b]).map_err(io_err)
                 }
             }
-            PortInner::FileOut(w) => Ok(w.write_all(&[b]).map_err(|e| e.to_string())?),
-            PortInner::FileInOut { file, .. } => {
-                Ok(file.write_all(&[b]).map_err(|e| e.to_string())?)
-            }
+            PortInner::FileOut(w) => w.write_all(&[b]).map_err(io_err),
+            PortInner::FileInOut { file, .. } => file.write_all(&[b]).map_err(io_err),
             _ => Err("put-u8: not an output port".into()),
         }
     }
@@ -1170,7 +1172,7 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stdout();
-                    Ok(out.lock().write_all(bs).map_err(|e| e.to_string())?)
+                    out.lock().write_all(bs).map_err(io_err)
                 }
             }
             PortInner::Stderr => {
@@ -1178,13 +1180,11 @@ impl Port {
                     Ok(())
                 } else {
                     let out = std::io::stderr();
-                    Ok(out.lock().write_all(bs).map_err(|e| e.to_string())?)
+                    out.lock().write_all(bs).map_err(io_err)
                 }
             }
-            PortInner::FileOut(w) => Ok(w.write_all(bs).map_err(|e| e.to_string())?),
-            PortInner::FileInOut { file, .. } => {
-                Ok(file.write_all(bs).map_err(|e| e.to_string())?)
-            }
+            PortInner::FileOut(w) => w.write_all(bs).map_err(io_err),
+            PortInner::FileInOut { file, .. } => file.write_all(bs).map_err(io_err),
             _ => Err("put-bytevector: not an output port".into()),
         }
     }
@@ -1222,8 +1222,8 @@ impl Port {
                 } else {
                     let out = std::io::stdout();
                     let mut h = out.lock();
-                    h.write_all(bytes).map_err(|e| e.to_string())?;
-                    Ok(h.flush().map_err(|e| e.to_string())?)
+                    h.write_all(bytes).map_err(io_err)?;
+                    h.flush().map_err(io_err)
                 }
             }
             PortInner::Stderr => {
@@ -1232,14 +1232,12 @@ impl Port {
                 } else {
                     let out = std::io::stderr();
                     let mut h = out.lock();
-                    h.write_all(bytes).map_err(|e| e.to_string())?;
-                    Ok(h.flush().map_err(|e| e.to_string())?)
+                    h.write_all(bytes).map_err(io_err)?;
+                    h.flush().map_err(io_err)
                 }
             }
-            PortInner::FileOut(w) => Ok(w.write_all(bytes).map_err(|e| e.to_string())?),
-            PortInner::FileInOut { file, .. } => {
-                Ok(file.write_all(bytes).map_err(|e| e.to_string())?)
-            }
+            PortInner::FileOut(w) => w.write_all(bytes).map_err(io_err),
+            PortInner::FileInOut { file, .. } => file.write_all(bytes).map_err(io_err),
             PortInner::StringOut(buf) => {
                 buf.push_str(s);
                 Ok(())
@@ -1258,15 +1256,15 @@ impl Port {
             PortInner::Stdout => {
                 let out = std::io::stdout();
                 let mut h = out.lock();
-                Ok(h.flush().map_err(|e| e.to_string())?)
+                h.flush().map_err(io_err)
             }
             PortInner::Stderr => {
                 let out = std::io::stderr();
                 let mut h = out.lock();
-                Ok(h.flush().map_err(|e| e.to_string())?)
+                h.flush().map_err(io_err)
             }
-            PortInner::FileOut(w) => Ok(w.flush().map_err(|e| e.to_string())?),
-            PortInner::FileInOut { file, .. } => Ok(file.flush().map_err(|e| e.to_string())?),
+            PortInner::FileOut(w) => w.flush().map_err(io_err),
+            PortInner::FileInOut { file, .. } => file.flush().map_err(io_err),
             _ => Ok(()),
         }
     }
@@ -1300,9 +1298,13 @@ impl Port {
         if matches!(&*self.inner.borrow(), PortInner::FileOut(_)) {
             let mut inner = self.inner.borrow_mut();
             if let PortInner::FileOut(w) = &mut *inner {
-                w.flush().map_err(|e| e.to_string())?;
+                w.flush().map_err(io_err)?;
                 use std::io::Seek;
-                return Ok(w.get_ref().stream_position().map_err(|e| e.to_string())? as usize);
+                return w
+                    .get_ref()
+                    .stream_position()
+                    .map_err(io_err)
+                    .map(|p| p as usize);
             }
         }
         let pending = self.pushback.borrow().len();
@@ -1313,7 +1315,7 @@ impl Port {
             PortInner::FileInOut { file, .. } => {
                 use std::io::Seek;
                 let mut f = file;
-                let pos = f.stream_position().map_err(|e| e.to_string())? as usize;
+                let pos = f.stream_position().map_err(io_err)? as usize;
                 Ok(pos.saturating_sub(pending))
             }
             _ => Err("port-position: not supported for this port".into()),
@@ -1342,17 +1344,17 @@ impl Port {
                 Ok(())
             }
             PortInner::FileOut(w) => {
-                w.flush().map_err(|e| e.to_string())?;
+                w.flush().map_err(io_err)?;
                 use std::io::Seek;
                 w.get_mut()
                     .seek(std::io::SeekFrom::Start(p as u64))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(io_err)?;
                 Ok(())
             }
             PortInner::FileInOut { file, peeked } => {
                 use std::io::Seek;
                 file.seek(std::io::SeekFrom::Start(p as u64))
-                    .map_err(|e| e.to_string())?;
+                    .map_err(io_err)?;
                 *peeked = None;
                 Ok(())
             }

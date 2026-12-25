@@ -1,8 +1,14 @@
 //! Primitive dispatch group: vectors.
 
-use super::super::*;
+use std::rc::Rc;
+
 use super::dispatch_control;
+use crate::builtins::{
+    arity, arity_range, assert_err, boolv, list_from_vec, ret, want_usize, want_usize_as, want_vec,
+};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::{proper_list, Value};
 
 pub(super) fn dispatch_vectors(
     m: &mut Machine,

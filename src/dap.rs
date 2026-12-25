@@ -5,17 +5,14 @@
 //! the main thread owns the protocol stream, forwards inspection requests to
 //! the worker while stopped, and translates worker events into DAP events.
 
-use crate::error::EvalError;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::Path;
 use std::rc::Rc as StdRc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
 
 use serde_json::{json, Value as Json};
 
@@ -25,6 +22,7 @@ use crate::debug::{
     FunctionBreakpoint, ResumeAction, StopContext, StopReason,
 };
 use crate::dialect::Dialect;
+use crate::error::EvalError;
 use crate::eval;
 use crate::reader;
 

@@ -3,8 +3,18 @@
 //! Kept separate from the trampoline core in `eval.rs`; all functions operate
 //! on syntax datums and immutable environments only.
 
-use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use num_bigint::BigInt;
+
+use super::parse_params;
+use crate::env::{aux_name, Env};
 use crate::error::{ErrorKind, EvalError};
+use crate::printer::write_to_string;
+use crate::value::{
+    cons, gensym, intern, list_from_vec, list_to_vec, proper_list, sym_str, Sym, Value,
+};
 
 // ---------------------------------------------------------------------------
 // Derived form desugaring

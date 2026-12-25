@@ -1,7 +1,12 @@
 //! Quasiquote template evaluation driven by trampoline continuation frames.
 
-use super::*;
+use std::rc::Rc;
+
+use super::desugar::{vl, vs};
+use crate::env::{aux_name, Env};
 use crate::error::EvalError;
+use crate::eval::{ContKind, Machine, State};
+use crate::value::{cons, list_from_vec, list_to_vec, sym_str, Sym, Value};
 
 // ---------------------------------------------------------------------------
 // Quasiquote

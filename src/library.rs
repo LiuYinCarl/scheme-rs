@@ -15,13 +15,13 @@
 //! live on the standard root `Env` (via [`crate::env::Env::library_ctx`]),
 //! so multiple standard environments on one thread remain isolated.
 
-use crate::error::EvalError;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::dialect::Dialect;
 use crate::env::{resolve, Env, Meaning};
+use crate::error::EvalError;
 use crate::eval::eval_program;
 use crate::printer::write_to_string;
 use crate::reader;

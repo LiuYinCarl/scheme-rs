@@ -1,7 +1,23 @@
 //! Special-form dispatch (`special` / `special_inner`).
 
-use super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::desugar::{
+    core_ref, desugar_case, desugar_case_lambda, desugar_cond, desugar_define_condition_type,
+    desugar_define_enumeration, desugar_define_values, desugar_do, desugar_guard, desugar_let,
+    desugar_let_values, desugar_letrec, desugar_letrec_star, desugar_letstar, vl, vs, AppendBody,
+};
+use super::quasi::{kick_quasi, quasi_rename};
+use super::{
+    desugar_identifier_syntax, desugar_with_syntax, do_define_syntax, forbid_redefining_standard,
+    is_syntax_rules_spec, let_syntax, parse_define, parse_params, seq,
+};
+use crate::env::{lookup_var, resolve, Env, Meaning};
 use crate::error::{ErrorKind, EvalError};
+use crate::eval::{ContKind, Machine, State};
+use crate::printer::write_to_string;
+use crate::value::{intern, list_from_vec, list_to_vec, proper_list, sym_str, Promise, Sym, Value};
 
 // ---------------------------------------------------------------------------
 // Special forms

@@ -1,8 +1,12 @@
 //! Primitive dispatch group: misc.
 
-use super::super::*;
+use std::rc::Rc;
+
 use super::dispatch_extensions;
+use crate::builtins::{arity, boolv, ret};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::Value;
 
 pub(super) fn dispatch_misc(
     m: &mut Machine,

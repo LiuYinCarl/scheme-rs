@@ -21,20 +21,17 @@
 //! 当前栈指针（Rc 克隆，O(1)），"调用续延"只需把整根栈指针换回去；
 //! 同一份续延可以被多次、交错地重入（pitfall 7.1–7.4 依赖这一点）。
 
-use crate::error::{ErrorKind, EvalError};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::rc::Rc;
 
-use num_bigint::BigInt;
-
-use crate::env::{aux_name, lookup_var, resolve, Env, Meaning};
+use crate::env::{resolve, Env, Meaning};
+use crate::error::{ErrorKind, EvalError};
 use crate::printer::write_to_string;
 use crate::reader;
 use crate::syntax_rules;
 use crate::value::{
-    cons, gensym, intern, list_from_vec, list_to_vec, proper_list, sym_str, Pair, Promise, Sym,
-    Value,
+    gensym, list_from_vec, list_to_vec, proper_list, sym_str, Pair, Promise, Sym, Value,
 };
 
 // ---------------------------------------------------------------------------
@@ -1735,11 +1732,12 @@ fn let_syntax(
 mod desugar;
 
 pub(crate) use desugar::core_ref;
-use desugar::*;
+use desugar::{
+    core_kw, desugar_define_condition_type, desugar_define_enumeration, desugar_define_values, vl,
+    vs, AppendBody,
+};
 
 mod quasi;
-
-use quasi::*;
 
 // ---------------------------------------------------------------------------
 // Top-level driver

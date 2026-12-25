@@ -1,8 +1,13 @@
 //! Primitive dispatch group: numbers.
 
-use super::super::*;
+use std::rc::Rc;
+
 use super::dispatch_equivalence;
+use crate::builtins::{arity, arity_range, boolv, make_string, ret, want_radix, want_str};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::number;
+use crate::value::Value;
 
 pub(super) fn dispatch_numbers(
     m: &mut Machine,

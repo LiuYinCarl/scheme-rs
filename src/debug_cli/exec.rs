@@ -1,7 +1,11 @@
 //! CLI debugger command execution dispatch (`exec`).
 
-use super::*;
+use std::collections::HashSet;
+
+use super::{inspect, CliFrontend, DebugCommand, Flow};
+use crate::debug::{ResumeAction, StopContext};
 use crate::error::EvalError;
+use crate::printer::{pretty_to_string, write_to_string};
 
 impl CliFrontend {
     pub(super) fn exec(

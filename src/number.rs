@@ -461,7 +461,7 @@ pub fn div(args: &[Value]) -> Result<Value, EvalError> {
         Ok(s / d)
     };
     if args.len() == 1 {
-        return Ok(norm(divide(BigRational::one(), &args[0])?));
+        return divide(BigRational::one(), &args[0]).map(norm);
     }
     for a in &args[1..] {
         s = divide(s, a)?;
@@ -1163,7 +1163,7 @@ pub fn denominator(v: &Value) -> Result<Value, EvalError> {
 
 pub fn exact_to_inexact(v: &Value) -> Result<Value, EvalError> {
     match v {
-        Value::Int(_) | Value::Rational(_) => Ok(Value::Real(to_f64(v)?)),
+        Value::Int(_) | Value::Rational(_) => to_f64(v).map(Value::Real),
         Value::Real(_) => Ok(v.clone()),
         Value::Complex(c) => Ok(Value::Complex(std::rc::Rc::new(Complex {
             re: exact_to_inexact(&c.re)?,

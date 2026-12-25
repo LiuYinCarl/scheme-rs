@@ -1,8 +1,19 @@
 //! Primitive dispatch group: io.
 
-use super::super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use super::dispatch_r6rs_io;
+use crate::builtins::{
+    arity, arity_range, boolv, custom_write_step, evaluator_env, make_string, ret, want_char,
+    want_port_in, want_port_out, want_str, PortSource,
+};
 use crate::error::{ErrorKind, EvalError};
+use crate::eval::{ContKind, Machine, State};
+use crate::port::{self, Port};
+use crate::printer::{display_to_string, write_to_string};
+use crate::reader;
+use crate::value::Value;
 
 pub(super) fn dispatch_io(
     m: &mut Machine,

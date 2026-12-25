@@ -1,8 +1,13 @@
 //! Primitive dispatch group: strings.
 
-use super::super::*;
 use super::dispatch_vectors;
+use crate::builtins::{
+    arity, arity_range, boolv, cmp_ord, list_from_vec, make_string, ret, want_char, want_str,
+    want_usize, want_usize_as,
+};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::{proper_list, Value};
 
 pub(super) fn dispatch_strings(
     m: &mut Machine,

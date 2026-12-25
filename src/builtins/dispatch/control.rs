@@ -1,8 +1,12 @@
 //! Primitive dispatch group: control.
 
-use super::super::*;
+use std::rc::Rc;
+
 use super::dispatch_io;
+use crate::builtins::{arity, arity_range, assert_err, boolv, evaluator_env, ret};
 use crate::error::EvalError;
+use crate::eval::{ContKind, Machine, State};
+use crate::value::{list_to_vec, Value};
 
 pub(super) fn dispatch_control(
     m: &mut Machine,

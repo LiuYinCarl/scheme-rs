@@ -6,24 +6,18 @@
 //! 通过往 Machine 上压续延帧、返回 `State::Apply`/`State::Eval` 来完成，
 //! 因此它们同样享受尾调用与续延语义（map 因而是 call/cc 安全的）。
 
-use crate::error::{ErrorKind, EvalError};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
-
-use num_bigint::BigInt;
+use std::time::Instant;
 
 use crate::dialect::Dialect;
-use crate::env::{lookup_var, Env};
+use crate::env::Env;
+use crate::error::{ErrorKind, EvalError};
 use crate::eval::{ContKind, Machine, State};
-use crate::number::{self};
-use crate::port::{self, Port};
+use crate::port::Port;
 use crate::printer::{display_to_string, write_to_string};
-use crate::reader::{self, CharSource};
-use crate::value::{
-    cons, intern, list_from_vec, list_to_vec, proper_list, scm_eq, scm_equal, scm_eqv, sym_str,
-    Closure, Pair, Value,
-};
+use crate::reader::CharSource;
+use crate::value::{intern, list_from_vec, proper_list, sym_str, Pair, Value};
 
 mod bytevector;
 

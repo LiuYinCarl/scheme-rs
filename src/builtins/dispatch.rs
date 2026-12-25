@@ -3,8 +3,9 @@
 //! Argument-checking helpers, standard environment setup and small
 //! domain-specific dispatchers (bytevector, CXR) stay in `builtins.rs`.
 
-use super::*;
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::Value;
 
 mod chars;
 mod control;

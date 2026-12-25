@@ -7,7 +7,6 @@
 //! `src/repl.rs`); a bare Scheme expression is evaluated in the selected
 //! frame.
 
-use crate::error::EvalError;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -32,8 +31,9 @@ use crate::debug::{
 };
 use crate::dialect::Dialect;
 use crate::env::{Env, KEYWORDS};
+use crate::error::EvalError;
 use crate::eval::{self, ContObj};
-use crate::printer::{pretty_to_string, write_to_string};
+use crate::printer::write_to_string;
 use crate::reader;
 use crate::value::{display_name, sym_str};
 

@@ -1,8 +1,23 @@
 //! Primitive dispatch group: r6rs_io.
 
-use super::super::*;
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use num_bigint::BigInt;
+
 use super::dispatch_misc;
+use crate::builtins::{
+    arity, arity_range, assert_err, boolv, custom_read_step, custom_write_step, display_to_string,
+    evaluator_env, file_options_flags, intern, io_file_error_from_str, io_kind_error,
+    io_kind_error_str, is_procedure_value, is_transcoder, list_from_vec, make_string, ret,
+    transcoder_codec, want_bytevector, want_char, want_octet, want_port_in, want_port_out,
+    want_str, want_usize, CustomOp,
+};
 use crate::error::{ErrorKind, EvalError};
+use crate::eval::{ContKind, Machine, State};
+use crate::port::{self, Port};
+use crate::printer::write_to_string;
+use crate::value::{proper_list, sym_str, Closure, Value};
 
 pub(super) fn dispatch_r6rs_io(
     m: &mut Machine,

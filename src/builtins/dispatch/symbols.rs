@@ -1,8 +1,10 @@
 //! Primitive dispatch group: symbols.
 
-use super::super::*;
 use super::dispatch_chars;
+use crate::builtins::{arity, boolv, make_string, ret, want_str};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::{intern, sym_str, Value};
 
 pub(super) fn dispatch_symbols(
     m: &mut Machine,

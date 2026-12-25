@@ -1,8 +1,14 @@
 //! Primitive dispatch group: pairs.
 
-use super::super::*;
+use std::rc::Rc;
+
 use super::dispatch_symbols;
+use crate::builtins::{arity, assert_err, boolv, ret, want_pair, want_usize};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::{
+    cons, list_from_vec, list_to_vec, proper_list, scm_eq, scm_equal, scm_eqv, Value,
+};
 
 pub(super) fn dispatch_pairs(
     m: &mut Machine,

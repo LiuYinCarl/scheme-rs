@@ -1,8 +1,10 @@
 //! Primitive dispatch group: chars.
 
-use super::super::*;
 use super::dispatch_strings;
+use crate::builtins::{arity, assert_err, boolv, cmp_ord, ret, want_char, want_usize_as};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::value::{intern, Value};
 
 pub(super) fn dispatch_chars(
     m: &mut Machine,

@@ -1,8 +1,11 @@
 //! Primitive dispatch group: equivalence.
 
-use super::super::*;
 use super::dispatch_pairs;
+use crate::builtins::{arity, assert_err, boolv, ret};
 use crate::error::EvalError;
+use crate::eval::{Machine, State};
+use crate::printer::write_to_string;
+use crate::value::{scm_eq, scm_equal, scm_eqv, Value};
 
 pub(super) fn dispatch_equivalence(
     m: &mut Machine,

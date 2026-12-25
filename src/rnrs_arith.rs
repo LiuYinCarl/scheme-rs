@@ -271,7 +271,7 @@ fn field_mask(width: usize) -> BigInt {
 
 fn bitwise_dispatch(name: &str, args: &[Value]) -> Result<Value, EvalError> {
     match name {
-        "bitwise-not" => Ok(Value::Int(!want_big(name, &args[0])?)),
+        "bitwise-not" => want_big(name, &args[0]).map(|n| Value::Int(!n)),
         "bitwise-and" => {
             let mut acc = BigInt::from(-1);
             for a in args {
