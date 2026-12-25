@@ -109,6 +109,8 @@ Python 与 Ruby 的第三方调试器把"停顿点即 REPL"做得更成熟，以
               └──────────────────────────────┘
 ```
 
+- **远程 attach 模式**：见 4.1；`--listen` 在 TCP 上提供同一套 DAP 协议，
+  target 仍是本进程内嵌的解释器 worker，因此无需 ptrace/注入。
 - **独立二进制但复用库**：`src/bin/scheme-rs-dap.rs` 是独立可执行文件
   （`cargo build` 同时生成 `scheme-rs` 与 `scheme-rs-dap`），链接
   `scheme_rs` 库，不修改 `scheme-rs` CLI 的默认行为。
@@ -249,6 +251,12 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 ### 4.1 传输与生命周期
 
 - stdio 上使用 DAP 标准 `Content-Length: N\r\n\r\n` + UTF-8 JSON。
+- **远程 attach（TCP DAP 服务端）**：`scheme-rs-dap --listen [HOST:]PORT
+  [program.scm]`（参考 `debugpy --listen`、`rdbg --open/--attach`）。带程序时
+  先载入并校验源码，在 TCP 上等待一个 DAP 客户端；客户端发送 `attach`
+  （可带 `stopOnEntry`）后，`configurationDone` 启动 worker；不带程序时由
+  客户端的 `launch` 请求提供 `program`（远程 launch）。TCP 与 stdio 共用
+  同一 `ServerState`/协议实现，只是读写流不同。
 - 请求/响应/事件带 `seq`；未知请求回 `success:false` + message（或空响应
   视协议惯例）。遵循 `initialize` 里的 `linesStartAt1` /
   `columnsStartAt1`（断点与栈帧坐标双向转换，支持 0 基客户端）。
@@ -265,7 +273,7 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 |---|---|---|
 | `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`supportsCompletionsRequest`、`exceptionBreakpointFilters`；遵循 `linesStartAt1`/`columnsStartAt1` |
 | `launch` | ✅ | `program`、`args`（作为 `(command-line)` 之后可忽略/传入参数环境）、`stopOnEntry`、`cwd`；`program` 必填 |
-| `attach` | 最小 | 不支持（返回错误）；后续可做远程 |
+| `attach` | ✅ | 远程 `--listen` 服务端已预载程序时直接使用；可带 `stopOnEntry`；stdio 且未预载程序时报错并提示 `--listen` |
 | `restart` | ✅ | 终止旧 worker（旧事件按 worker id 丢弃），以相同程序/断点/stopOnEntry 启动新 worker |
 | `configurationDone` | ✅ | 开始执行 |
 | `setBreakpoints` | ✅ | 按 source path 整文件替换；支持 `condition`、`hitCondition`（`N`/`==N`/`>=N`/`%N`）、`logMessage`（`{expr}` 插值）；无表达式的行自动对齐到下一条可执行行；返回 verified/实际 line/id |

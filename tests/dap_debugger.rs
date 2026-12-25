@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
-use std::io::{BufReader, Write};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{self, Receiver};
@@ -740,4 +741,185 @@ fn dap_restart_reuses_program_and_breakpoints() {
     c.wait_event("terminated");
     assert!(c.drain_outputs().contains("7\n"));
     c.disconnect();
+}
+
+struct TcpDap {
+    stream: TcpStream,
+    reader: BufReader<TcpStream>,
+    pending: VecDeque<Json>,
+    seq: i64,
+}
+
+impl TcpDap {
+    fn connect(addr: &str) -> TcpDap {
+        let stream = TcpStream::connect(addr).expect("connect debug server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(8)))
+            .unwrap();
+        let reader = BufReader::new(stream.try_clone().unwrap());
+        TcpDap {
+            stream,
+            reader,
+            pending: VecDeque::new(),
+            seq: 0,
+        }
+    }
+
+    fn request(&mut self, command: &str, args: Json) -> Json {
+        self.seq += 1;
+        let seq = self.seq;
+        let msg = json!({
+            "seq": seq,
+            "type": "request",
+            "command": command,
+            "arguments": args
+        });
+        write_message(&mut self.stream, &msg).unwrap();
+        self.stream.flush().unwrap();
+        loop {
+            let msg = read_message(&mut self.reader)
+                .unwrap()
+                .expect("connection closed while waiting for response");
+            if msg.get("type").and_then(Json::as_str) == Some("response")
+                && msg.get("request_seq").and_then(Json::as_i64) == Some(seq)
+            {
+                return msg;
+            }
+            self.pending.push_back(msg);
+        }
+    }
+
+    fn wait_event(&mut self, name: &str) -> Json {
+        loop {
+            if let Some(pos) = self.pending.iter().position(|m| {
+                m.get("type").and_then(Json::as_str) == Some("event")
+                    && m.get("event").and_then(Json::as_str) == Some(name)
+            }) {
+                return self.pending.remove(pos).unwrap();
+            }
+            let msg = read_message(&mut self.reader)
+                .unwrap()
+                .expect("connection closed while waiting for event");
+            if msg.get("type").and_then(Json::as_str) == Some("event")
+                && msg.get("event").and_then(Json::as_str) == Some(name)
+            {
+                return msg;
+            }
+            self.pending.push_back(msg);
+        }
+    }
+
+    fn drain_outputs(&mut self) -> String {
+        let mut out = String::new();
+        let mut keep = VecDeque::new();
+        for m in self.pending.drain(..) {
+            if m.get("event").and_then(Json::as_str) == Some("output") {
+                if let Some(s) = m
+                    .get("body")
+                    .and_then(|b| b.get("output"))
+                    .and_then(Json::as_str)
+                {
+                    out.push_str(s);
+                }
+            } else {
+                keep.push_back(m);
+            }
+        }
+        self.pending = keep;
+        out
+    }
+}
+
+#[test]
+fn dap_tcp_listen_and_attach() {
+    let path = temp_program(
+        "attach",
+        "(define (add1 x)\n  (+ x 1))\n(display (add1 5))\n(newline)\n",
+    );
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+        .args(["--listen", "127.0.0.1:0", &path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn --listen server");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let addr = line
+        .split_whitespace()
+        .last()
+        .expect("listening address")
+        .to_string();
+    assert!(line.contains("listening on"), "line: {:?}", line);
+
+    let mut c = TcpDap::connect(&addr);
+    let r = c.request(
+        "initialize",
+        json!({"adapterID": "scheme-rs", "linesStartAt1": true, "columnsStartAt1": true}),
+    );
+    assert_eq!(r["success"], json!(true), "initialize failed: {}", r);
+    c.wait_event("initialized");
+    // The program is already loaded in the target interpreter; attach
+    // instead of launch starts it on configurationDone.
+    let r = c.request("attach", json!({"stopOnEntry": false}));
+    assert_eq!(r["success"], json!(true), "attach failed: {}", r);
+    let r = c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    assert_eq!(
+        r["body"]["breakpoints"][0]["verified"],
+        json!(true),
+        "{}",
+        r
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["body"]["stackFrames"][0]["line"], json!(2));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let x = c.request("evaluate", json!({"expression": "x", "frameId": fid}));
+    assert_eq!(x["body"]["result"], json!("5"));
+    c.request("continue", json!({"threadId": 1}));
+    c.wait_event("terminated");
+    assert!(c.drain_outputs().contains("6\n"));
+    c.request("disconnect", json!({}));
+    let status = child.wait().unwrap();
+    assert!(status.success(), "server exit: {:?}", status);
+}
+
+#[test]
+fn dap_tcp_listen_remote_launch() {
+    let path = temp_program("remote_launch", "(display \"remote\\n\")\n(newline)\n");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+        .args(["--listen", "127.0.0.1:0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn --listen server");
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    let addr = line.split_whitespace().last().unwrap().to_string();
+    let mut c = TcpDap::connect(&addr);
+    let r = c.request("initialize", json!({"adapterID": "scheme-rs"}));
+    assert_eq!(r["success"], json!(true));
+    c.wait_event("initialized");
+    let r = c.request("launch", json!({"program": path}));
+    assert_eq!(r["success"], json!(true), "remote launch failed: {}", r);
+    c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": []}),
+    );
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    c.wait_event("terminated");
+    assert!(c.drain_outputs().contains("remote\n"));
+    c.request("disconnect", json!({}));
+    let status = child.wait().unwrap();
+    assert!(status.success(), "server exit: {:?}", status);
 }

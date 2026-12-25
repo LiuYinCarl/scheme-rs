@@ -78,6 +78,7 @@ cargo test                       # 单元 + 集成测试（必须全绿）
 
 ./target/debug/scheme-rs-dap program.scm   # 独立交互式调试器
 ./target/debug/scheme-rs-dap               # DAP 适配器（stdio，编辑器/IDE 使用）
+./target/debug/scheme-rs-dap --listen 127.0.0.1:12345 program.scm  # TCP DAP 服务端，客户端 attach
 
 make build-debugger                        # 编译 debug 版：target/debug/scheme-rs-dap
 make debugger                              # 编译 release 版：target/release/scheme-rs-dap
@@ -111,6 +112,11 @@ make dap                                   # DAP 适配器（stdio，release）
   pause、带源码位置的调用栈、scopes/locals/globals、值展开
   （pair/vector/bytevector/record/hashtable）、帧内求值、setVariable、
   补全、loadedSources、异常详情与输出事件。单线程模型（thread id 为 `1`）。
+  远程 attach：`scheme-rs-dap --listen [HOST:]PORT [program.scm]` 通过 TCP
+  提供 DAP 服务（类似 `debugpy --listen` / `rdbg --open`）。带程序时解释器
+  等待客户端连接，客户端发送 `attach`（可带 `stopOnEntry`）后设置断点并
+  `configurationDone`；不带程序时由远程 `launch` 请求提供程序。客户端直接
+  连接 TCP 服务端（例如 nvim-dap `type = "server"`、`request = "attach"`）。
 
 Lisp 系调试器调研与完整设计见 [docs/dap-debugger.md](docs/dap-debugger.md)。
 

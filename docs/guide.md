@@ -178,6 +178,42 @@ scheme-rs-dap               # DAP 适配器（stdio），供编辑器/IDE 接入
 `--no-highlight` 关闭）；TTY 下输出（调用栈、源码、变量等）带颜色，
 `--no-color` 或环境变量 `NO_COLOR` 关闭。
 
+远程 attach（类似 `debugpy --listen` / `rdbg --open`）：
+
+```bash
+scheme-rs-dap --listen 127.0.0.1:12345 program.scm   # 启动等待客户端 attach 的解释器
+scheme-rs-dap --listen 12345 program.scm             # 仅端口，默认绑定 127.0.0.1
+scheme-rs-dap --listen 127.0.0.1:12345               # 不预载程序，客户端 launch 指定 program
+```
+
+客户端直接连接该 TCP 端口并发送 DAP `initialize` → `attach`（或远程
+`launch`）→ `setBreakpoints` → `configurationDone`。例如 nvim-dap（服务端已用 `--listen ... program.scm` 预载程序时）：
+
+```lua
+local dap = require("dap")
+dap.adapters.scheme_rs_server = function(cb, config)
+  cb({ type = "server", host = config.host or "127.0.0.1", port = config.port })
+end
+dap.configurations.scheme = {
+  {
+    type = "scheme_rs_server",
+    request = "attach",
+    name = "Attach to scheme-rs-dap --listen",
+    host = "127.0.0.1",
+    port = 12345,
+    stopOnEntry = false,
+  },
+  {
+    type = "scheme_rs_server",
+    request = "launch",   -- 服务端未预载程序：远程 launch 指定 program
+    name = "Remote launch via scheme-rs-dap --listen",
+    host = "127.0.0.1",
+    port = 12345,
+    program = "${file}",
+  },
+}
+```
+
 DAP 支持 launch/restart、行/条件/命中次数断点（含行号对齐）、函数断点
 （setFunctionBreakpoints）、日志点、异常断点（`uncaught`；`all` 含
 Scheme `guard` 捕获的错误）、单步、pause、stackTrace、scopes/variables

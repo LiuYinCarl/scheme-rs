@@ -78,6 +78,7 @@ cargo test                       # unit + integration tests (must be green)
 
 ./target/debug/scheme-rs-dap program.scm   # standalone interactive debugger
 ./target/debug/scheme-rs-dap               # DAP adapter on stdio (editors/IDEs)
+./target/debug/scheme-rs-dap --listen 127.0.0.1:12345 program.scm  # TCP DAP server; clients attach
 
 make build-debugger                        # debug build: target/debug/scheme-rs-dap
 make debugger                              # release build: target/release/scheme-rs-dap
@@ -115,6 +116,13 @@ The standalone `scheme-rs-dap` program has two modes:
   scopes/locals/globals, value expansion (pairs/vectors/bytevectors/records/
   hashtables), evaluate-in-frame, setVariable, completions, loadedSources,
   exception details and output events. Single-threaded model (thread id `1`).
+  Remote attach: `scheme-rs-dap --listen [HOST:]PORT [program.scm]` serves
+  DAP over TCP (like `debugpy --listen` / `rdbg --open`). With a program the
+  interpreter waits for a client; the client sends `attach` (optionally with
+  `stopOnEntry`) and then configures breakpoints/configurationDone. Without a
+  program, a remote `launch` request supplies the program. Clients connect
+  directly to the TCP server (e.g. nvim-dap `type = "server"`,
+  `request = "attach"`).
 
 The Lisp debugger survey and the full design are in
 [docs/dap-debugger.md](docs/dap-debugger.md).

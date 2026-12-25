@@ -7,6 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, BufReader, Write};
+use std::net::TcpStream;
 use std::path::Path;
 use std::rc::Rc as StdRc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -467,6 +468,7 @@ struct DapFunctionBp {
 }
 
 struct ServerState {
+    out: Box<dyn Write>,
     tx: Sender<Event>,
     next_seq: i64,
     next_bp_id: i64,
@@ -497,8 +499,14 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn new(tx: Sender<Event>, force_r6rs: bool) -> ServerState {
-        ServerState {
+    fn new(
+        tx: Sender<Event>,
+        force_r6rs: bool,
+        out: Box<dyn Write>,
+        preset: Option<(String, String)>,
+    ) -> ServerState {
+        let mut state = ServerState {
+            out,
             tx,
             next_seq: 1,
             next_bp_id: 1,
@@ -530,13 +538,25 @@ impl ServerState {
             last_exception_mode: "unhandled".into(),
             shutdown_after_terminate: false,
             exit_now: false,
+        };
+        if let Some((path, content)) = preset {
+            let dialect = if force_r6rs || path.ends_with(".sls") || path.ends_with(".r6rs") {
+                Dialect::R6rs
+            } else {
+                Dialect::R5rs
+            };
+            state.default_dialect = dialect;
+            if let Ok((_, _, spans)) = reader::read_program_with_spans(&content, dialect, &path) {
+                state.source_lines.insert(path.clone(), spans.line_starts());
+            }
+            state.program = Some(path);
+            state.content = Some(content);
         }
+        state
     }
 
     fn send(&mut self, msg: &Json) {
-        let stdout = io::stdout();
-        let mut lock = stdout.lock();
-        let _ = write_message(&mut lock, msg);
+        let _ = write_message(&mut self.out, msg);
     }
 
     fn send_event(&mut self, event: &str, body: Json) {
@@ -888,7 +908,17 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             state.respond_ok(&msg, None);
         }
         "attach" => {
-            state.respond_err(&msg, "attach is not supported by scheme-rs-dap");
+            if state.program.is_none() || state.content.is_none() {
+                state.respond_err(
+                    &msg,
+                    "attach: no target program; start `scheme-rs-dap --listen ADDR program.scm`",
+                );
+                return;
+            }
+            if let Some(b) = args.get("stopOnEntry").and_then(Json::as_bool) {
+                state.stop_on_entry = b;
+            }
+            state.respond_ok(&msg, None);
         }
         "configurationDone" => {
             if state.program.is_none() || state.content.is_none() {
@@ -1312,11 +1342,29 @@ fn handle_worker_event(state: &mut ServerState, msg: WorkerMessage) {
 
 /// Run the DAP stdio server until the client disconnects / closes stdin.
 pub fn run_stdio(force_r6rs: bool) -> i32 {
+    run_dap_io(BufReader::new(io::stdin()), io::stdout(), force_r6rs, None)
+}
+
+/// Run the DAP server over a TCP connection (remote attach / `--listen`).
+/// `preset` supplies the program already loaded by the target process so the
+/// client can use DAP `attach` instead of `launch`.
+pub fn run_tcp(stream: TcpStream, force_r6rs: bool, preset: Option<(String, String)>) -> i32 {
+    let read_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => return 1,
+    };
+    run_dap_io(BufReader::new(read_stream), stream, force_r6rs, preset)
+}
+
+fn run_dap_io<R, W>(reader: R, writer: W, force_r6rs: bool, preset: Option<(String, String)>) -> i32
+where
+    R: BufRead + Send + 'static,
+    W: Write + 'static,
+{
     let (tx, rx) = mpsc::channel::<Event>();
     let reader_tx = tx.clone();
     thread::spawn(move || {
-        let stdin = io::stdin();
-        let mut reader = BufReader::new(stdin.lock());
+        let mut reader = reader;
         loop {
             match read_message(&mut reader) {
                 Ok(Some(msg)) => {
@@ -1335,7 +1383,7 @@ pub fn run_stdio(force_r6rs: bool) -> i32 {
             }
         }
     });
-    let mut state = ServerState::new(tx, force_r6rs);
+    let mut state = ServerState::new(tx, force_r6rs, Box::new(writer), preset);
     while let Ok(ev) = rx.recv() {
         match ev {
             Event::Client(msg) => handle_client(&mut state, msg),
