@@ -34,9 +34,10 @@ use crate::env::{Env, KEYWORDS};
 use crate::eval::{self, ContObj};
 use crate::printer::{pretty_to_string, write_to_string};
 use crate::reader;
-use crate::value::{display_name, sym_str, Value};
+use crate::value::{display_name, sym_str};
 
 mod command;
+mod inspect;
 
 use command::is_command_name;
 pub use command::{parse_command, CmdSpec, DebugCommand, COMMANDS};
@@ -1190,7 +1191,7 @@ impl CliFrontend {
             }
             DebugCommand::Inspect(e) => {
                 let v = ctx.evaluate_at(Some(self.selected), &e)?;
-                println!("{}", self.format_inspect(&v));
+                println!("{}", inspect::format_inspect(&self.colors, &v));
                 Ok(Flow::Loop)
             }
             DebugCommand::Display(expr) => {
@@ -1381,206 +1382,6 @@ impl CliFrontend {
                 self.colors.green(&format!("{:4}", n)),
                 shown
             );
-        }
-    }
-
-    fn inspect_atom(&self, v: &Value) -> String {
-        let s = write_to_string(v);
-        match v {
-            Value::Int(_) | Value::Rational(_) | Value::Real(_) | Value::Complex(_) => {
-                self.colors.yellow(&s)
-            }
-            Value::Str(_) | Value::Char(_) => self.colors.green(&s),
-            Value::Symbol(_) => self.colors.cyan(&s),
-            Value::Bool(_) => self.colors.paint("35", &s),
-            _ => self.colors.dim(&s),
-        }
-    }
-
-    fn format_inspect(&self, v: &Value) -> String {
-        let mut out = String::new();
-        let mut seen = HashSet::new();
-        self.write_inspect(v, 0, &mut out, &mut seen);
-        out
-    }
-
-    fn write_inspect(&self, v: &Value, depth: usize, out: &mut String, seen: &mut HashSet<usize>) {
-        const MAX_DEPTH: usize = 6;
-        const MAX_ITEMS: usize = 100;
-        let indent = "  ".repeat(depth);
-        let child_indent = "  ".repeat(depth + 1);
-        match v {
-            Value::Pair(p) => {
-                let ptr = Rc::as_ptr(p) as *const () as usize;
-                if seen.contains(&ptr) {
-                    out.push_str(&self.colors.dim("<cycle>"));
-                    return;
-                }
-                if depth >= MAX_DEPTH {
-                    out.push_str(&self.colors.dim("(…)"));
-                    return;
-                }
-                seen.insert(ptr);
-                let mut inserted = vec![ptr];
-                out.push_str(&self.colors.dim("(\n"));
-                let mut cur = v.clone();
-                let mut idx = 0usize;
-                while let Value::Pair(ref q) = cur {
-                    let qptr = Rc::as_ptr(q) as *const () as usize;
-                    if qptr != ptr && seen.contains(&qptr) {
-                        out.push_str(&child_indent);
-                        out.push_str(&self.colors.dim(". <cycle>\n"));
-                        break;
-                    }
-                    if qptr != ptr {
-                        seen.insert(qptr);
-                        inserted.push(qptr);
-                    }
-                    let (head, tail) = {
-                        let b = q.borrow();
-                        (b.0.clone(), b.1.clone())
-                    };
-                    out.push_str(&child_indent);
-                    out.push_str(&self.colors.dim(&format!("[{}] ", idx)));
-                    self.write_inspect(&head, depth + 1, out, seen);
-                    out.push('\n');
-                    idx += 1;
-                    if idx >= MAX_ITEMS {
-                        out.push_str(&child_indent);
-                        out.push_str(&self.colors.dim("…\n"));
-                        break;
-                    }
-                    if matches!(tail, Value::Pair(_)) {
-                        cur = tail;
-                    } else if tail.is_nil() {
-                        break;
-                    } else {
-                        out.push_str(&child_indent);
-                        out.push_str(&self.colors.dim(". "));
-                        self.write_inspect(&tail, depth + 1, out, seen);
-                        out.push('\n');
-                        break;
-                    }
-                }
-                for p in inserted {
-                    seen.remove(&p);
-                }
-                out.push_str(&indent);
-                out.push(')');
-            }
-            Value::Vector(vec) => {
-                let ptr = Rc::as_ptr(vec) as *const () as usize;
-                if seen.contains(&ptr) {
-                    out.push_str(&self.colors.dim("<cycle>"));
-                    return;
-                }
-                if depth >= MAX_DEPTH {
-                    out.push_str(&self.colors.dim("#(…)"));
-                    return;
-                }
-                seen.insert(ptr);
-                let items = vec.borrow().clone();
-                out.push_str(&self.colors.dim("#(\n"));
-                for (i, item) in items.iter().take(MAX_ITEMS).enumerate() {
-                    out.push_str(&child_indent);
-                    out.push_str(&self.colors.dim(&format!("[{}] ", i)));
-                    self.write_inspect(item, depth + 1, out, seen);
-                    out.push('\n');
-                }
-                if items.len() > MAX_ITEMS {
-                    out.push_str(&child_indent);
-                    out.push_str(&self.colors.dim("…\n"));
-                }
-                seen.remove(&ptr);
-                out.push_str(&indent);
-                out.push(')');
-            }
-            Value::Values(vals) => {
-                let ptr = Rc::as_ptr(vals) as *const () as usize;
-                if seen.contains(&ptr) {
-                    out.push_str(&self.colors.dim("<cycle>"));
-                    return;
-                }
-                if depth >= MAX_DEPTH {
-                    out.push_str(&self.colors.dim("#<values …>"));
-                    return;
-                }
-                seen.insert(ptr);
-                out.push_str(&self.colors.dim("#<values\n"));
-                for (i, item) in vals.iter().take(MAX_ITEMS).enumerate() {
-                    out.push_str(&child_indent);
-                    out.push_str(&self.colors.dim(&format!("[{}] ", i)));
-                    self.write_inspect(item, depth + 1, out, seen);
-                    out.push('\n');
-                }
-                seen.remove(&ptr);
-                out.push_str(&indent);
-                out.push('>');
-            }
-            Value::Record(rec) => {
-                let ptr = Rc::as_ptr(rec) as *const () as usize;
-                if seen.contains(&ptr) {
-                    out.push_str(&self.colors.dim("<cycle>"));
-                    return;
-                }
-                if depth >= MAX_DEPTH {
-                    out.push_str(&self.colors.dim("#<record …>"));
-                    return;
-                }
-                seen.insert(ptr);
-                let rtd = rec.rtd.borrow().clone();
-                let mut names = Vec::new();
-                collect_cli_field_names(&rtd, &mut names);
-                out.push_str(
-                    &self
-                        .colors
-                        .cyan(&format!("#<record {}>\n", sym_str(rtd.name))),
-                );
-                let fields = rec.fields.borrow().clone();
-                for (i, field) in fields.iter().enumerate() {
-                    out.push_str(&child_indent);
-                    let name = names.get(i).cloned().unwrap_or_else(|| format!("[{}]", i));
-                    out.push_str(&self.colors.cyan(&format!("{} = ", name)));
-                    self.write_inspect(field, depth + 1, out, seen);
-                    out.push('\n');
-                }
-                seen.remove(&ptr);
-                out.push_str(&indent);
-                out.push('>');
-            }
-            Value::Hashtable(ht) => {
-                let ptr = Rc::as_ptr(ht) as *const () as usize;
-                if seen.contains(&ptr) {
-                    out.push_str(&self.colors.dim("<cycle>"));
-                    return;
-                }
-                if depth >= MAX_DEPTH {
-                    out.push_str(&self.colors.dim("#<hashtable …>"));
-                    return;
-                }
-                seen.insert(ptr);
-                let entries = ht.entries.borrow().clone();
-                out.push_str(
-                    &self
-                        .colors
-                        .cyan(&format!("#<hashtable {} entries>\n", entries.len())),
-                );
-                for (k, val) in entries.iter().take(MAX_ITEMS) {
-                    out.push_str(&child_indent);
-                    out.push_str(&self.inspect_atom(k));
-                    out.push_str(&self.colors.dim(" => "));
-                    self.write_inspect(val, depth + 1, out, seen);
-                    out.push('\n');
-                }
-                if entries.len() > MAX_ITEMS {
-                    out.push_str(&child_indent);
-                    out.push_str(&self.colors.dim("…\n"));
-                }
-                seen.remove(&ptr);
-                out.push_str(&indent);
-                out.push('>');
-            }
-            _ => out.push_str(&self.inspect_atom(v)),
         }
     }
 
