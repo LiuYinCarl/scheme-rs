@@ -60,12 +60,26 @@ fn next_tag() -> u64 {
     })
 }
 
+/// True when a real (armed, attached) debug session is active. Passive
+/// pre-sessions used for live attach by PID are installed but not yet armed,
+/// so normal error tracing and debug-session behavior stay unchanged.
 pub fn is_active() -> bool {
+    if !ACTIVE_FLAG.with(|c| c.get()) {
+        return false;
+    }
+    ACTIVE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|s| s.is_armed() && !s.is_detached())
+    })
+}
+
+fn any_session() -> bool {
     ACTIVE_FLAG.with(|c| c.get())
 }
 
 fn active_session() -> Option<Rc<DebugSession>> {
-    if !is_active() {
+    if !any_session() {
         return None;
     }
     ACTIVE.with(|c| c.borrow().clone())
@@ -105,6 +119,18 @@ pub fn with_session<T>(session: Rc<DebugSession>, f: impl FnOnce() -> T) -> T {
     ACTIVE_FLAG.with(|f| f.set(true));
     let _guard = Restore(prev);
     f()
+}
+
+/// Install a session for the remainder of this thread's evaluation (used by
+/// live attach, where the session is created from inside `before_eval`).
+pub fn install_session(session: Rc<DebugSession>) {
+    ACTIVE.with(|c| *c.borrow_mut() = Some(session));
+    ACTIVE_FLAG.with(|f| f.set(true));
+}
+
+pub fn uninstall_session() {
+    ACTIVE.with(|c| *c.borrow_mut() = None);
+    ACTIVE_FLAG.with(|f| f.set(false));
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +282,13 @@ pub struct DebugSession {
     frontend: RefCell<Box<dyn DebugFrontend>>,
     pause_flag: Arc<AtomicBool>,
     abort_flag: Arc<AtomicBool>,
+    /// Live attach starts with a passive (unarmed) pre-session that only
+    /// tracks the current location and call stack; arming it activates full
+    /// breakpoint/step/stack behavior. Normal sessions start armed.
+    armed: Arc<AtomicBool>,
+    /// Set by a live-attach frontend on detach; hooks become inert while the
+    /// program keeps running under the same interpreter.
+    detached: Cell<bool>,
 }
 
 impl DebugSession {
@@ -293,7 +326,26 @@ impl DebugSession {
             frontend: RefCell::new(frontend),
             pause_flag,
             abort_flag,
+            armed: Arc::new(AtomicBool::new(true)),
+            detached: Cell::new(false),
         }
+    }
+
+    pub fn arm_control(&self) -> Arc<AtomicBool> {
+        self.armed.clone()
+    }
+
+    pub fn is_armed(&self) -> bool {
+        self.armed.load(Ordering::Relaxed)
+    }
+
+    pub fn detach(&self) {
+        self.detached.set(true);
+        self.clear_step();
+    }
+
+    pub fn is_detached(&self) -> bool {
+        self.detached.get()
     }
 
     pub fn set_breakpoints(&self, mut bps: Vec<Breakpoint>) {
@@ -408,13 +460,16 @@ impl DebugSession {
     }
 
     fn prune_calls(&self, cont: &Cont, run_tag: u64) {
+        let mut calls = self.calls.borrow_mut();
+        if calls.is_empty() {
+            return;
+        }
         let mut chain = HashSet::new();
         let mut cur = cont;
         while let Some(f) = cur {
             chain.insert(Rc::as_ptr(f) as usize);
             cur = &f.parent;
         }
-        let mut calls = self.calls.borrow_mut();
         calls.retain(|c| {
             (c.return_cont == 0 && c.run_tag == run_tag) || chain.contains(&c.return_cont)
         });
@@ -584,7 +639,15 @@ fn interpolate_log_message(msg: &str, env: &Rc<Env>, dialect: Dialect) -> String
 /// Snapshot the current debug location when a continuation frame is pushed.
 /// Returns `None` when no debug session is active (zero allocation).
 pub fn capture_frame(m: &Machine) -> Option<DebugFrame> {
-    if !is_active() || suppressed() {
+    if !any_session() || suppressed() {
+        return None;
+    }
+    let keep = ACTIVE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|s| s.is_armed() && !s.is_detached())
+    });
+    if !keep {
         return None;
     }
     Some(DebugFrame {
@@ -647,7 +710,7 @@ pub fn before_eval(
     let Some(session) = active_session() else {
         return Ok(None);
     };
-    if suppressed() {
+    if session.is_detached() || suppressed() {
         return Ok(None);
     }
     if let Some(span) = session.source_map.span_of(expr) {
@@ -657,6 +720,11 @@ pub fn before_eval(
     m.cur_expr = Some(expr.clone());
     if m.debug_tag == 0 {
         m.debug_tag = next_tag();
+    }
+    if !session.is_armed() {
+        // Passive live-attach pre-session: keep location/call stack fresh
+        // (cheap) but skip breakpoints, stepping and frame snapshots.
+        return Ok(None);
     }
 
     if session.abort_flag.load(Ordering::Relaxed) {
@@ -757,13 +825,15 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
     let Some(session) = active_session() else {
         return;
     };
-    if suppressed() {
+    if session.is_detached() || suppressed() {
         return;
     }
+    let armed = session.is_armed();
     // A new function invocation can re-enter a breakpoint line that was
     // suppressed while finishing the previous expression on that line.
-    session.bp_suppress.replace(None);
-    session.prune_calls(&m.cont, m.debug_tag);
+    if armed {
+        session.bp_suppress.replace(None);
+    }
     let cur = cont_ptr(&m.cont);
     let name = m
         .cur_expr
@@ -775,6 +845,9 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
         let calls = session.calls.borrow();
         calls.last().is_some_and(|c| c.return_cont == cur)
     };
+    if !tail {
+        session.prune_calls(&m.cont, m.debug_tag);
+    }
     {
         let mut calls = session.calls.borrow_mut();
         while calls.last().is_some_and(|c| c.return_cont == cur) {
@@ -788,6 +861,9 @@ pub fn on_closure_enter(m: &Machine, env2: &Rc<Env>) {
             name: name.clone(),
             tail,
         });
+    }
+    if !armed {
+        return;
     }
     {
         let mut history = session.call_history.borrow_mut();
@@ -855,7 +931,11 @@ pub fn on_exception(m: &Machine, err: &str, unhandled: bool) -> bool {
     let Some(session) = active_session() else {
         return false;
     };
-    if suppressed() || session.abort_flag.load(Ordering::Relaxed) {
+    if !session.is_armed()
+        || session.is_detached()
+        || suppressed()
+        || session.abort_flag.load(Ordering::Relaxed)
+    {
         return false;
     }
     let want = {

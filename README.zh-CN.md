@@ -79,6 +79,7 @@ cargo test                       # 单元 + 集成测试（必须全绿）
 ./target/debug/scheme-rs-dap program.scm   # 独立交互式调试器
 ./target/debug/scheme-rs-dap               # DAP 适配器（stdio，编辑器/IDE 使用）
 ./target/debug/scheme-rs-dap --listen 127.0.0.1:12345 program.scm  # TCP DAP 服务端，客户端 attach
+./target/debug/scheme-rs-dap --attach 12345         # 按 PID attach 到运行中的 scheme-rs（Unix socket）
 
 make build-debugger                        # 编译 debug 版：target/debug/scheme-rs-dap
 make debugger                              # 编译 release 版：target/release/scheme-rs-dap
@@ -117,6 +118,12 @@ make dap                                   # DAP 适配器（stdio，release）
   等待客户端连接，客户端发送 `attach`（可带 `stopOnEntry`）后设置断点并
   `configurationDone`；不带程序时由远程 `launch` 请求提供程序。客户端直接
   连接 TCP 服务端（例如 nvim-dap `type = "server"`、`request = "attach"`）。
+  本地 PID attach：Unix 上每个 `scheme-rs program.scm` 进程默认启动以 PID 命名的
+  attach 端点（`$TMPDIR/scheme-rs-attach-<pid>.sock`，权限 0600；可用
+  `SCHEME_RS_NO_ATTACH=1` 关闭）。`scheme-rs-dap --attach PID` 把 stdio DAP
+  客户端桥接到该端点（类似 GDB `attach PID` / `rdbg --attach`）。attach 后在
+  下一个安全点暂停，断点/查看立即可用；DAP `disconnect` 只 detach，目标进程
+  继续运行。每个进程一次 attach 会话；REPL 暂不支持 attach。
 
 Lisp 系调试器调研与完整设计见 [docs/dap-debugger.md](docs/dap-debugger.md)。
 

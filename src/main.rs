@@ -62,21 +62,29 @@ fn run_file(path: &str, env: &std::rc::Rc<scheme_rs::env::Env>) -> ExitCode {
         }
     };
     // 用严格版读取：文件末尾 datum 未闭合必须报错（read_all 会把末尾
-    // 未写完的 datum 静默丢弃，导致残缺脚本"成功"退出）。
-    let (dialect, forms) = match reader::read_program(&content, env.dialect()) {
-        Ok(f) => f,
-        Err(reader::ReadError::Eof) => {
-            eprintln!("scheme-rs: unexpected end of input in {}", path);
-            return ExitCode::from(2);
-        }
-        Err(reader::ReadError::Msg(m)) => {
-            eprintln!("scheme-rs: read error in {}: {}", path, m);
-            return ExitCode::from(2);
-        }
-    };
+    // 未写完的 datum 静默丢弃，导致残缺脚本"成功"退出）。同时记录源码
+    // span，供 `scheme-rs-dap --attach PID` 实时附加调试使用。
+    let canonical = std::fs::canonicalize(path)
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| path.to_string());
+    let (dialect, forms, spans) =
+        match reader::read_program_with_spans(&content, env.dialect(), &canonical) {
+            Ok(f) => f,
+            Err(reader::ReadError::Eof) => {
+                eprintln!("scheme-rs: unexpected end of input in {}", path);
+                return ExitCode::from(2);
+            }
+            Err(reader::ReadError::Msg(m)) => {
+                eprintln!("scheme-rs: read error in {}: {}", path, m);
+                return ExitCode::from(2);
+            }
+        };
     if dialect != env.dialect() {
         env.set_dialect(dialect);
     }
+    // 默认开启本地 attach endpoint（按 PID / Unix socket）；可用
+    // SCHEME_RS_NO_ATTACH=1 关闭，绑定失败则静默跳过，不影响正常运行。
+    let _attach = scheme_rs::attach::install(env.clone(), Some(spans), dialect, canonical, content);
     // 与 REPL 同一层 panic 兜底：解释器内部 bug 降级为普通错误，非零退出
     match repl::catch_internal(|| eval::eval_program(forms, env)) {
         Ok(Ok(_)) => ExitCode::SUCCESS,

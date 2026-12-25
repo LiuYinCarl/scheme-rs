@@ -109,8 +109,21 @@ Python 与 Ruby 的第三方调试器把"停顿点即 REPL"做得更成熟，以
               └──────────────────────────────┘
 ```
 
-- **远程 attach 模式**：见 4.1；`--listen` 在 TCP 上提供同一套 DAP 协议，
-  target 仍是本进程内嵌的解释器 worker，因此无需 ptrace/注入。
+- **本地 PID attach 模式**：`scheme-rs file.scm`（Unix）在启动时创建
+  `$TMPDIR/scheme-rs-attach-<pid>.sock`（0600，可通过 `SCHEME_RS_NO_ATTACH`
+  关闭），并在求值线程安装一个**被动预会话**（`armed=false`：只更新当前
+  源码位置/调用栈，不检查断点、不保存帧快照、`is_active()` 为假，因此正常
+  错误 trace 不受影响）。`scheme-rs-dap --attach PID` 把 DAP stdio 字节流
+  代理到该 Unix socket；目标进程内的监听线程用 `run_attached_io` 提供 DAP
+  服务。客户端 `attach` + `configurationDone` 后置位 `armed` 并置位 pause：
+  求值线程在下一个安全点停住（reason=pause，类似 GDB attach 停住），并把
+  预置断点通过 UpdateConfig 下发；此后复用与启动调试完全相同的
+  DebugSession/Inspect 逻辑。`disconnect`/`terminate` 在 attached 模式下
+  只 detach（发 Quit，frontend 调用 `session.detach()`；暂停中的线程被唤醒、
+  运行中的线程在下一个安全点 detach），目标程序继续执行，监听线程关闭
+  socket 结束本次会话。不依赖 ptrace，仅支持 Unix；每个进程一次 attach 会话。
+- **远程 TCP attach 模式**：见 4.1；`--listen` 在 TCP 上提供同一套 DAP 协议，
+  target 仍是本进程内嵌的解释器 worker。
 - **独立二进制但复用库**：`src/bin/scheme-rs-dap.rs` 是独立可执行文件
   （`cargo build` 同时生成 `scheme-rs` 与 `scheme-rs-dap`），链接
   `scheme_rs` 库，不修改 `scheme-rs` CLI 的默认行为。
@@ -273,7 +286,7 @@ pub struct ContFrame { kind, parent, pub debug: Option<DebugFrame> }
 |---|---|---|
 | `initialize` | ✅ | capabilities：`supportsConfigurationDoneRequest`、`supportsConditionalBreakpoints`、`supportsHitConditionalBreakpoints`、`supportsEvaluateForHovers`、`supportsTerminateRequest`、`supportsExceptionInfoRequest`（基础）、`supportsCompletionsRequest`、`exceptionBreakpointFilters`；遵循 `linesStartAt1`/`columnsStartAt1` |
 | `launch` | ✅ | `program`、`args`（作为 `(command-line)` 之后可忽略/传入参数环境）、`stopOnEntry`、`cwd`；`program` 必填 |
-| `attach` | ✅ | 远程 `--listen` 服务端已预载程序时直接使用；可带 `stopOnEntry`；stdio 且未预载程序时报错并提示 `--listen` |
+| `attach` | ✅ | 预载程序的服务端（`--listen ... program.scm` 或进程内 PID attach 端点）直接使用；attach 后立即/首个安全点暂停；stdio 且未预载程序时报错 |
 | `restart` | ✅ | 终止旧 worker（旧事件按 worker id 丢弃），以相同程序/断点/stopOnEntry 启动新 worker |
 | `configurationDone` | ✅ | 开始执行 |
 | `setBreakpoints` | ✅ | 按 source path 整文件替换；支持 `condition`、`hitCondition`（`N`/`==N`/`>=N`/`%N`）、`logMessage`（`{expr}` 插值）；无表达式的行自动对齐到下一条可执行行；返回 verified/实际 line/id |

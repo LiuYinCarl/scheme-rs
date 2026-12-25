@@ -11,7 +11,11 @@
 //!   commands, completion, inline hints and history (see docs/dap-debugger.md).
 
 use std::io::Write;
+#[cfg(unix)]
+use std::net::Shutdown;
 use std::net::TcpListener;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
 use scheme_rs::{dap, debug_cli};
@@ -21,6 +25,11 @@ fn usage() {
     println!("  scheme-rs-dap [--stdio] [--r6rs]");
     println!(
         "      Run as a Debug Adapter Protocol server on stdin/stdout (default with no program)."
+    );
+    println!("  scheme-rs-dap --attach PID");
+    println!("      Attach a stdio DAP client to a running `scheme-rs` process (Unix socket,");
+    println!(
+        "      like GDB attach / rdbg --attach). The target starts its endpoint automatically."
     );
     println!("  scheme-rs-dap [--listen [HOST:]PORT] [--r6rs] [program.scm]");
     println!("      Serve DAP over TCP. With a program, clients `attach` to the waiting");
@@ -46,6 +55,7 @@ fn main() -> ExitCode {
     let mut r6rs = false;
     let mut force_dap = false;
     let mut listen: Option<String> = None;
+    let mut attach_pid: Option<u32> = None;
     let mut program: Option<String> = None;
 
     let argv: Vec<String> = std::env::args().skip(1).collect();
@@ -66,12 +76,36 @@ fn main() -> ExitCode {
                 }
                 listen = Some(argv[i].clone());
             }
+            "--attach" => {
+                i += 1;
+                if i >= argv.len() {
+                    eprintln!("scheme-rs-dap: --attach expects PID");
+                    return ExitCode::from(2);
+                }
+                match argv[i].parse::<u32>() {
+                    Ok(pid) => attach_pid = Some(pid),
+                    Err(_) => {
+                        eprintln!("scheme-rs-dap: invalid PID for --attach: {}", argv[i]);
+                        return ExitCode::from(2);
+                    }
+                }
+            }
             "-h" | "--help" => {
                 usage();
                 return ExitCode::SUCCESS;
             }
             other if other.starts_with("--listen=") => {
                 listen = Some(other["--listen=".len()..].to_string());
+            }
+            other if other.starts_with("--attach=") => {
+                let v = &other["--attach=".len()..];
+                match v.parse::<u32>() {
+                    Ok(pid) => attach_pid = Some(pid),
+                    Err(_) => {
+                        eprintln!("scheme-rs-dap: invalid PID for --attach: {}", v);
+                        return ExitCode::from(2);
+                    }
+                }
             }
             other if other.starts_with('-') => {
                 eprintln!("scheme-rs-dap: unknown option: {}", other);
@@ -92,6 +126,74 @@ fn main() -> ExitCode {
     if listen.is_some() && force_dap {
         eprintln!("scheme-rs-dap: --listen and --stdio are mutually exclusive");
         return ExitCode::from(2);
+    }
+    if attach_pid.is_some() && (listen.is_some() || force_dap || program.is_some()) {
+        eprintln!("scheme-rs-dap: --attach cannot be combined with other modes");
+        return ExitCode::from(2);
+    }
+    if let Some(pid) = attach_pid {
+        #[cfg(unix)]
+        {
+            let path = scheme_rs::attach::socket_path(pid);
+            let stream = match UnixStream::connect(&path) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!(
+                        "scheme-rs-dap: cannot attach to PID {} ({}): {}",
+                        pid,
+                        path.display(),
+                        e
+                    );
+                    return ExitCode::from(1);
+                }
+            };
+            let mut write_stream = match stream.try_clone() {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("scheme-rs-dap: attach stream error: {}", e);
+                    return ExitCode::from(1);
+                }
+            };
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut stdin = std::io::stdin();
+                let mut buf = [0u8; 4096];
+                loop {
+                    match stdin.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if write_stream.write_all(&buf[..n]).is_err() {
+                                break;
+                            }
+                            let _ = write_stream.flush();
+                        }
+                    }
+                }
+                let _ = write_stream.shutdown(Shutdown::Write);
+            });
+            use std::io::Read;
+            let mut read_stream = stream;
+            let mut stdout = std::io::stdout();
+            let mut buf = [0u8; 4096];
+            loop {
+                match read_stream.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if stdout.write_all(&buf[..n]).is_err() {
+                            break;
+                        }
+                        let _ = stdout.flush();
+                    }
+                }
+            }
+            return ExitCode::SUCCESS;
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = pid;
+            eprintln!("scheme-rs-dap: --attach is only supported on Unix");
+            return ExitCode::from(2);
+        }
     }
 
     if let Some(addr) = listen {

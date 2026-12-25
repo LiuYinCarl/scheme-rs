@@ -31,7 +31,12 @@ struct DapClient {
 
 impl DapClient {
     fn spawn() -> DapClient {
+        DapClient::spawn_with_args(&[])
+    }
+
+    fn spawn_with_args(args: &[String]) -> DapClient {
         let mut child = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"))
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -922,4 +927,87 @@ fn dap_tcp_listen_remote_launch() {
     c.request("disconnect", json!({}));
     let status = child.wait().unwrap();
     assert!(status.success(), "server exit: {:?}", status);
+}
+
+#[cfg(unix)]
+#[test]
+fn dap_attach_by_pid_to_running_scheme_rs() {
+    let path = temp_program(
+        "attach_pid",
+        "(define (spin n)\n  (if (= n 0)\n      (begin (display \"done\") (newline))\n      (spin (- n 1))))\n(spin 1000000000)\n",
+    );
+    let mut target = Command::new(env!("CARGO_BIN_EXE_scheme-rs"))
+        .arg(&path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn scheme-rs target");
+    let pid = target.id();
+    let sock = scheme_rs::attach::socket_path(pid);
+    for _ in 0..200 {
+        if sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sock.exists(), "attach socket missing: {}", sock.display());
+
+    let mut c = DapClient::spawn_with_args(&["--attach".to_string(), pid.to_string()]);
+    c.init();
+    let r = c.request("attach", json!({}));
+    assert_eq!(r["success"], json!(true), "attach failed: {}", r);
+    c.request("setExceptionBreakpoints", json!({"filters": []}));
+    c.request("configurationDone", json!({}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("pause"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    let frames = st["body"]["stackFrames"].as_array().unwrap();
+    assert!(!frames.is_empty());
+    assert!(
+        frames
+            .iter()
+            .any(|f| f["line"] == json!(2) || f["line"] == json!(4)),
+        "source location missing: {:?}",
+        frames
+    );
+
+    // Breakpoints can be installed while stopped and take effect on continue.
+    let bp = c.request(
+        "setBreakpoints",
+        json!({"source": {"path": path}, "breakpoints": [{"line": 2}]}),
+    );
+    assert_eq!(
+        bp["body"]["breakpoints"][0]["verified"],
+        json!(true),
+        "{}",
+        bp
+    );
+    c.request("continue", json!({"threadId": 1}));
+    let ev = c.wait_event("stopped");
+    assert_eq!(ev["body"]["reason"], json!("breakpoint"));
+    let st = c.request("stackTrace", json!({"threadId": 1}));
+    assert_eq!(st["body"]["stackFrames"][0]["line"], json!(2));
+    let fid = st["body"]["stackFrames"][0]["id"].as_i64().unwrap();
+    let n = c.request("evaluate", json!({"expression": "n", "frameId": fid}));
+    assert_eq!(n["success"], json!(true), "evaluate failed: {}", n);
+    let nv: i64 = n["body"]["result"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .expect("n should be an integer");
+    assert!(nv > 0);
+
+    // Disconnect detaches: the target process keeps running.
+    c.request("disconnect", json!({}));
+    let _ = c.wait_event("terminated");
+    drop(c);
+    thread::sleep(Duration::from_millis(100));
+    assert!(
+        target.try_wait().unwrap().is_none(),
+        "target should keep running after detach"
+    );
+    let _ = target.kill();
+    let _ = target.wait();
+    let _ = std::fs::remove_file(&sock);
 }

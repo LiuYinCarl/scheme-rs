@@ -79,6 +79,7 @@ cargo test                       # unit + integration tests (must be green)
 ./target/debug/scheme-rs-dap program.scm   # standalone interactive debugger
 ./target/debug/scheme-rs-dap               # DAP adapter on stdio (editors/IDEs)
 ./target/debug/scheme-rs-dap --listen 127.0.0.1:12345 program.scm  # TCP DAP server; clients attach
+./target/debug/scheme-rs-dap --attach 12345         # attach to a running `scheme-rs` process by PID (Unix socket)
 
 make build-debugger                        # debug build: target/debug/scheme-rs-dap
 make debugger                              # release build: target/release/scheme-rs-dap
@@ -123,6 +124,13 @@ The standalone `scheme-rs-dap` program has two modes:
   program, a remote `launch` request supplies the program. Clients connect
   directly to the TCP server (e.g. nvim-dap `type = "server"`,
   `request = "attach"`).
+  Local PID attach: every `scheme-rs program.scm` on Unix starts a
+  PID-keyed attach endpoint (`$TMPDIR/scheme-rs-attach-<pid>.sock`, mode
+  0600; opt out with `SCHEME_RS_NO_ATTACH=1`). `scheme-rs-dap --attach PID`
+  bridges a stdio DAP client to that endpoint (like GDB `attach PID` /
+  `rdbg --attach`). Attach pauses at the next safe point, breakpoints and
+  inspection work immediately, and DAP `disconnect` detaches while the target
+  keeps running. One attach session per process; REPL is not attachable yet.
 
 The Lisp debugger survey and the full design are in
 [docs/dap-debugger.md](docs/dap-debugger.md).

@@ -72,18 +72,18 @@ pub fn write_message<W: Write>(w: &mut W, msg: &Json) -> io::Result<()> {
 // ---------------------------------------------------------------------------
 // Channels
 
-struct WorkerMessage {
-    id: u64,
-    event: WorkerEvent,
+pub(crate) struct WorkerMessage {
+    pub(crate) id: u64,
+    pub(crate) event: WorkerEvent,
 }
 
-enum Event {
+pub(crate) enum Event {
     Client(Json),
     Worker(WorkerMessage),
     Eof,
 }
 
-enum WorkerEvent {
+pub(crate) enum WorkerEvent {
     Output {
         category: String,
         text: String,
@@ -99,7 +99,7 @@ enum WorkerEvent {
     },
 }
 
-enum InspectRequest {
+pub(crate) enum InspectRequest {
     StackTrace {
         start_frame: usize,
         levels: Option<usize>,
@@ -132,7 +132,7 @@ enum InspectRequest {
     },
 }
 
-enum WorkerCommand {
+pub(crate) enum WorkerCommand {
     Inspect {
         request: InspectRequest,
         reply: Sender<Result<Json, String>>,
@@ -148,6 +148,9 @@ struct DapFrontend {
     worker_id: u64,
     cmd_rx: Receiver<WorkerCommand>,
     event_tx: Sender<Event>,
+    /// Live-attach sessions keep the target running on detach instead of
+    /// aborting evaluation.
+    detach_on_quit: bool,
 }
 
 impl DebugFrontend for DapFrontend {
@@ -171,8 +174,20 @@ impl DebugFrontend for DapFrontend {
                     let _ = reply.send(result);
                 }
                 Ok(WorkerCommand::Resume(action)) => return action,
-                Ok(WorkerCommand::Quit) => return ResumeAction::Abort,
-                Err(_) => return ResumeAction::Abort,
+                Ok(WorkerCommand::Quit) => {
+                    if self.detach_on_quit {
+                        ctx.session.detach();
+                        return ResumeAction::Continue;
+                    }
+                    return ResumeAction::Abort;
+                }
+                Err(_) => {
+                    if self.detach_on_quit {
+                        ctx.session.detach();
+                        return ResumeAction::Continue;
+                    }
+                    return ResumeAction::Abort;
+                }
             }
         }
     }
@@ -186,6 +201,19 @@ impl DebugFrontend for DapFrontend {
             },
         }));
     }
+}
+
+/// Frontend used by live-attach sessions created from inside the evaluator.
+pub(crate) fn live_frontend(
+    cmd_rx: Receiver<WorkerCommand>,
+    event_tx: Sender<Event>,
+) -> Box<dyn DebugFrontend> {
+    Box::new(DapFrontend {
+        worker_id: 1,
+        cmd_rx,
+        event_tx,
+        detach_on_quit: true,
+    })
 }
 
 fn variable_json(v: &crate::debug::VariableInfo) -> Json {
@@ -395,6 +423,7 @@ fn spawn_worker(cfg: WorkerConfig) -> JoinHandle<()> {
             worker_id,
             cmd_rx,
             event_tx: event_tx.clone(),
+            detach_on_quit: false,
         };
         let session = DebugSession::new(
             spans,
@@ -496,6 +525,8 @@ struct ServerState {
     last_exception_mode: String,
     shutdown_after_terminate: bool,
     exit_now: bool,
+    attached: bool,
+    attach_active: Option<Arc<AtomicBool>>,
 }
 
 impl ServerState {
@@ -538,6 +569,8 @@ impl ServerState {
             last_exception_mode: "unhandled".into(),
             shutdown_after_terminate: false,
             exit_now: false,
+            attached: false,
+            attach_active: None,
         };
         if let Some((path, content)) = preset {
             let dialect = if force_r6rs || path.ends_with(".sls") || path.ends_with(".r6rs") {
@@ -552,6 +585,33 @@ impl ServerState {
             state.program = Some(path);
             state.content = Some(content);
         }
+        state
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_attached(
+        tx: Sender<Event>,
+        out: Box<dyn Write>,
+        program_path: String,
+        program_content: String,
+        dialect: Dialect,
+        cmd_tx: Sender<WorkerCommand>,
+        pause: Arc<AtomicBool>,
+        abort: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
+    ) -> ServerState {
+        let mut state = ServerState::new(
+            tx,
+            dialect.is_r6rs(),
+            out,
+            Some((program_path, program_content)),
+        );
+        state.attached = true;
+        state.worker_id = 1;
+        state.cmd_tx = Some(cmd_tx);
+        state.pause = pause;
+        state.abort = abort;
+        state.attach_active = Some(active);
         state
     }
 
@@ -780,6 +840,15 @@ impl ServerState {
     }
 
     fn abort_worker(&mut self) {
+        if self.attached {
+            // Detach: wake a stopped/running evaluator at its next safe point
+            // and let it continue running without the debugger.
+            self.pause.store(true, Ordering::SeqCst);
+            if let Some(cmd_tx) = &self.cmd_tx {
+                let _ = cmd_tx.send(WorkerCommand::Quit);
+            }
+            return;
+        }
         self.abort.store(true, Ordering::SeqCst);
         // Send Quit unconditionally: the worker may already be entering (or
         // blocked in) the stopped-command loop even if the main loop has not
@@ -927,6 +996,20 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             }
             if state.configured {
                 state.respond_ok(&msg, None);
+                return;
+            }
+            if state.attached {
+                // Arm the passive live session and stop at the next safe
+                // point (GDB-style attach). Breakpoints configured before
+                // configurationDone are pushed in the first stopped event.
+                state.pending_sync = true;
+                state.pause.store(true, Ordering::SeqCst);
+                if let Some(flag) = &state.attach_active {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                state.configured = true;
+                state.respond_ok(&msg, None);
+                state.send_event("thread", json!({"reason": "started", "threadId": 1}));
                 return;
             }
             if let Err(e) = state.start_worker() {
@@ -1186,6 +1269,10 @@ fn handle_client(state: &mut ServerState, msg: Json) {
             }
         }
         "restart" => {
+            if state.attached {
+                state.respond_err(&msg, "restart is not supported for attached processes");
+                return;
+            }
             if state.program.is_none() || state.content.is_none() {
                 state.respond_err(&msg, "restart: launch first");
                 return;
@@ -1384,6 +1471,74 @@ where
         }
     });
     let mut state = ServerState::new(tx, force_r6rs, Box::new(writer), preset);
+    while let Ok(ev) = rx.recv() {
+        match ev {
+            Event::Client(msg) => handle_client(&mut state, msg),
+            Event::Worker(we) => handle_worker_event(&mut state, we),
+            Event::Eof => {
+                state.abort_worker();
+                break;
+            }
+        }
+        if state.exit_now {
+            break;
+        }
+    }
+    0
+}
+
+/// Run the DAP protocol on an already-connected transport that is attached
+/// to a live interpreter thread (created by `attach::install`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_attached_io<R, W>(
+    reader: R,
+    writer: W,
+    tx: Sender<Event>,
+    rx: Receiver<Event>,
+    cmd_tx: Sender<WorkerCommand>,
+    program_path: String,
+    program_content: String,
+    dialect: Dialect,
+    active: Arc<AtomicBool>,
+    pause: Arc<AtomicBool>,
+    abort: Arc<AtomicBool>,
+) -> i32
+where
+    R: BufRead + Send + 'static,
+    W: Write + 'static,
+{
+    let reader_tx = tx.clone();
+    thread::spawn(move || {
+        let mut reader = reader;
+        loop {
+            match read_message(&mut reader) {
+                Ok(Some(msg)) => {
+                    if reader_tx.send(Event::Client(msg)).is_err() {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = reader_tx.send(Event::Eof);
+                    break;
+                }
+                Err(_) => {
+                    let _ = reader_tx.send(Event::Eof);
+                    break;
+                }
+            }
+        }
+    });
+    let mut state = ServerState::new_attached(
+        tx,
+        Box::new(writer),
+        program_path,
+        program_content,
+        dialect,
+        cmd_tx,
+        pause,
+        abort,
+        active,
+    );
     while let Ok(ev) = rx.recv() {
         match ev {
             Event::Client(msg) => handle_client(&mut state, msg),

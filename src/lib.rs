@@ -1,3 +1,4 @@
+pub mod attach;
 pub mod builtins;
 pub mod conditions;
 pub mod dap;
