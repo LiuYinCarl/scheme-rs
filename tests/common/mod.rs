@@ -253,7 +253,7 @@ pub struct DapClient {
     child: Option<Child>,
     stdin: Option<ChildStdin>,
     rx: Receiver<ReaderEvent>,
-    pending: VecDeque<Json>,
+    pub pending: VecDeque<Json>,
     seq: i64,
     timeout: Duration,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -262,6 +262,16 @@ pub struct DapClient {
 }
 
 impl DapClient {
+    pub fn spawn() -> DapClient {
+        DapClient::stdio()
+    }
+
+    pub fn spawn_with_args(args: &[String]) -> DapClient {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"));
+        cmd.args(args);
+        DapClient::from_command(cmd, "scheme-rs-dap stdio", &[], WAIT_TIMEOUT)
+    }
+
     pub fn stdio() -> DapClient {
         let cmd = Command::new(env!("CARGO_BIN_EXE_scheme-rs-dap"));
         DapClient::from_command(cmd, "scheme-rs-dap stdio", &[], WAIT_TIMEOUT)
@@ -336,6 +346,10 @@ impl DapClient {
             stdout_thread: Some(stdout_thread),
             stderr_thread: Some(stderr_thread),
         }
+    }
+
+    pub fn init(&mut self) -> Json {
+        self.initialize(true)
     }
 
     pub fn initialize(&mut self, one_based: bool) -> Json {
@@ -434,6 +448,10 @@ impl DapClient {
             }
             self.pending.push_back(msg);
         }
+    }
+
+    pub fn drain_outputs(&mut self) -> String {
+        self.drain_output()
     }
 
     pub fn drain_output(&mut self) -> String {
@@ -581,5 +599,25 @@ impl TcpDap {
             }
             self.pending.push_back(msg);
         }
+    }
+
+    pub fn drain_outputs(&mut self) -> String {
+        let mut out = String::new();
+        let mut keep = VecDeque::new();
+        for msg in self.pending.drain(..) {
+            if msg.get("event").and_then(Json::as_str) == Some("output") {
+                if let Some(text) = msg
+                    .get("body")
+                    .and_then(|b| b.get("output"))
+                    .and_then(Json::as_str)
+                {
+                    out.push_str(text);
+                }
+            } else {
+                keep.push_back(msg);
+            }
+        }
+        self.pending = keep;
+        out
     }
 }

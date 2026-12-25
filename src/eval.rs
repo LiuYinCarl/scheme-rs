@@ -22,7 +22,7 @@
 //! 同一份续延可以被多次、交错地重入（pitfall 7.1–7.4 依赖这一点）。
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::rc::Rc;
 
 use num_bigint::BigInt;
@@ -1253,70 +1253,10 @@ fn advance_map(
     Ok(State::Apply(f.clone(), cars))
 }
 
-// ---------------------------------------------------------------------------
-// Trace support（扩展功能，见 docs/extensions.md）
+mod trace;
 
-/// 过程的稳定标识。闭包用创建时分配的 id（见 Closure::id）；内建过程用
-/// 名字的 'static 字符串指针（稳定）。两个子空间分开，互不冲突。
-#[derive(PartialEq, Eq, Hash)]
-enum TraceKey {
-    Closure(usize),
-    Prim(usize),
-}
-
-thread_local! {
-    /// 被跟踪的过程：key 为过程的稳定标识，value 为展示名。
-    static TRACED: RefCell<HashMap<TraceKey, String>> = RefCell::new(HashMap::new());
-}
-
-fn trace_key(proc: &Value) -> Option<TraceKey> {
-    match proc {
-        Value::Closure(c) => Some(TraceKey::Closure(c.id)),
-        Value::Primitive(name) => Some(TraceKey::Prim(name.as_ptr() as usize)),
-        _ => None,
-    }
-}
-
-/// 注册跟踪一个过程（闭包或内建过程）。
-pub fn trace_add(proc: &Value, label: String) -> Result<(), String> {
-    match trace_key(proc) {
-        Some(k) => {
-            TRACED.with(|t| t.borrow_mut().insert(k, label));
-            Ok(())
-        }
-        None => Err(format!("trace: not a procedure: {}", write_to_string(proc))),
-    }
-}
-
-/// 取消对一个过程的跟踪；返回是否之前在跟踪。
-pub fn trace_remove(proc: &Value) -> bool {
-    match trace_key(proc) {
-        Some(k) => TRACED.with(|t| t.borrow_mut().remove(&k).is_some()),
-        None => false,
-    }
-}
-
-pub fn trace_clear() {
-    TRACED.with(|t| t.borrow_mut().clear());
-}
-
-fn trace_label_of(proc: &Value) -> Option<String> {
-    let k = trace_key(proc)?;
-    TRACED.with(|t| t.borrow().get(&k).cloned())
-}
-
-/// 当前续延栈上的 TraceReturn 帧数 = 被跟踪调用的嵌套深度。
-fn trace_depth(cont: &Cont) -> usize {
-    let mut n = 0;
-    let mut cur = cont;
-    while let Some(f) = cur {
-        if matches!(f.kind, ContKind::TraceReturn { .. }) {
-            n += 1;
-        }
-        cur = &f.parent;
-    }
-    n
-}
+pub use trace::{trace_add, trace_clear, trace_remove};
+use trace::{trace_depth, trace_label_of};
 
 // ---------------------------------------------------------------------------
 // Procedure application
